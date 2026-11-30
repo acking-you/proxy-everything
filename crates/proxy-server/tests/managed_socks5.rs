@@ -212,6 +212,25 @@ fn restartable_address() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// Binds an address the stopped server was listening on. Linux CI has
+/// refused this bind right after the listener closed, so it is retried for a
+/// moment before the test gives up.
+async fn rebind(address: SocketAddr) -> TcpListener {
+    let give_up = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => return listener,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < give_up =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("{address} stayed unavailable after the server stopped: {error}"),
+        }
+    }
+}
+
 struct Echo {
     address: SocketAddr,
     cancel: CancellationToken,
@@ -930,7 +949,7 @@ async fn failed_restore_keeps_management_available_and_can_retry() {
         .serve_at(restartable_address(), WireProtocol::Legacy)
         .await;
     server.stop().await;
-    let occupied = TcpListener::bind(enabled.config.listen).await.unwrap();
+    let occupied = rebind(enabled.config.listen).await;
     let server = Server::start(dir.path()).await;
     let failed = server
         .change(ControlOp::GetSocks5Status, WireProtocol::V3)
