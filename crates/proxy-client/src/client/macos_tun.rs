@@ -74,6 +74,16 @@ fn legacy_dns_server() -> std::net::IpAddr {
     super::tun::DEFAULT_DIRECT_TUN_DNS_FALLBACK
 }
 
+impl HelperConfig {
+    /// Resolver for the physical and process-bypass route.
+    ///
+    /// A message from before the field existed carries one resolver for both
+    /// roles, so it keeps that behaviour.
+    pub fn direct_dns_fallback(&self) -> std::net::IpAddr {
+        self.direct_dns_fallback.unwrap_or(self.dns_server)
+    }
+}
+
 fn legacy_fake_ip() -> bool {
     true
 }
@@ -601,6 +611,41 @@ mod tests {
             assert_eq!(round_trip.fake_ip, enabled);
             assert_eq!(round_trip.direct_dns_fallback, Some(legacy_dns_server()));
         }
+    }
+
+    #[test]
+    fn helper_messages_of_every_version_resolve_both_dns_roles() {
+        let base = serde_json::json!({
+            "local_port": 1080, "mtu": 1500, "ipv6_enabled": false,
+            "udp_enabled": false, "udp_direct_fallback": false
+        });
+        let roles = |extra: serde_json::Value| {
+            let mut message = base.clone();
+            for (key, value) in extra.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            let config: HelperConfig = serde_json::from_value(message).unwrap();
+            (
+                config.dns_server.to_string(),
+                config.direct_dns_fallback().to_string(),
+            )
+        };
+        let pair = |proxied: &str, direct: &str| (proxied.to_owned(), direct.to_owned());
+
+        // Before the resolver was configurable: one built-in resolver.
+        assert_eq!(roles(serde_json::json!({})), pair("223.5.5.5", "223.5.5.5"));
+        // 0.6.18: one resolver, sent explicitly, serves both roles.
+        assert_eq!(
+            roles(serde_json::json!({"fake_ip": false, "dns_server": "10.20.30.53"})),
+            pair("10.20.30.53", "10.20.30.53")
+        );
+        // Current: the automatic portal resolver and its separate fallback.
+        assert_eq!(
+            roles(serde_json::json!({
+                "fake_ip": false, "dns_server": "1.1.1.1", "direct_dns_fallback": "223.5.5.5"
+            })),
+            pair("1.1.1.1", "223.5.5.5")
+        );
     }
 
     #[test]

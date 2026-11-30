@@ -410,6 +410,20 @@ impl TunConfig {
         self.direct_dns_fallback
     }
 
+    /// The address tun2proxy resolves through the proxy.
+    ///
+    /// Without Fake-IP it is the upstream of the TUN DNS portal. With Fake-IP
+    /// the portal answers locally and this address is used only to recover
+    /// the real destination of proxied UDP, so that path keeps the resolver it
+    /// has always used instead of following the portal default.
+    pub fn proxied_dns_addr(&self) -> IpAddr {
+        if self.fake_ip {
+            self.direct_dns_fallback
+        } else {
+            self.dns_server
+        }
+    }
+
     #[cfg(target_os = "macos")]
     pub fn with_direct_dns_fallback(mut self, fallback: IpAddr) -> Self {
         self.direct_dns_fallback = fallback;
@@ -873,12 +887,7 @@ async fn run_with_ready_inner(
         // DNS stays inside the proxy even when ordinary UDP is disabled.
         // tun2proxy handles explicitly bypassed DNS on the physical interface.
         dns: config.dns_mode(),
-        // Fake-IP retains its old resolver for OS advertisement and destination recovery.
-        dns_addr: if config.fake_ip {
-            config.direct_dns_fallback()
-        } else {
-            config.dns_server
-        },
+        dns_addr: config.proxied_dns_addr(),
         direct_dns_fallback: Some(config.direct_dns_fallback()),
         udp_strategy: tun_udp_strategy(config.udp_enabled, config.udp_direct_fallback),
         ipv6_enabled: config.ipv6_enabled,
@@ -926,6 +935,8 @@ async fn run_with_ready_inner(
         ipv6_enabled = config.ipv6_enabled,
         udp_strategy = ?args.udp_strategy,
         dns = ?args.dns,
+        dns_addr = %args.dns_addr,
+        direct_dns_fallback = %config.direct_dns_fallback(),
         virtual_dns_portals = ?args.virtual_dns_portals,
         route_bypass = ?route_bypass,
         bypass_processes = ?args.bypass_process,

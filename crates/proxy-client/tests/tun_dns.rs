@@ -131,6 +131,35 @@ fn real_tun_uses_cloudflare_without_changing_direct_fallback() {
     }
 }
 
+#[test]
+fn proxied_and_direct_resolvers_keep_their_roles() {
+    // (explicit resolver, fake-IP, proxied resolver, direct fallback)
+    let cases = [
+        (None, false, "1.1.1.1", "223.5.5.5"),
+        (None, true, "223.5.5.5", "223.5.5.5"),
+        (Some("10.20.30.53"), false, "10.20.30.53", "10.20.30.53"),
+        (Some("10.20.30.53"), true, "10.20.30.53", "10.20.30.53"),
+        // A value saved by an earlier release is an explicit choice.
+        (Some("223.5.5.5"), false, "223.5.5.5", "223.5.5.5"),
+    ];
+    for (explicit, fake_ip, proxied, direct) in cases {
+        let config = TunConfig::new(Vec::<String>::new())
+            .unwrap()
+            .with_fake_ip(fake_ip)
+            .with_dns_server_override(explicit.map(|server| server.parse().unwrap()));
+        assert_eq!(
+            config.proxied_dns_addr().to_string(),
+            proxied,
+            "proxied resolver for {explicit:?}, fake_ip={fake_ip}"
+        );
+        assert_eq!(
+            config.direct_dns_fallback().to_string(),
+            direct,
+            "direct fallback for {explicit:?}, fake_ip={fake_ip}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_listener_forces_dns_through_remote_without_forcing_other_traffic() {
     use proxy_client::client::auto_proxy::PROXY_CACHE;
