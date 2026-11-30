@@ -121,7 +121,8 @@ struct StartConfig {
     set_system_proxy: bool,
     allow_lan: bool,
     /// How node hostnames are resolved: the text form, or its entries. A UI
-    /// that sends none leaves the choice to `ENDPOINT_DNS`, else the default.
+    /// that sends none keeps the process policy: the last one a start or the
+    /// `endpoint_dns` operation set, else `ENDPOINT_DNS`, else the default.
     #[serde(default)]
     endpoint_dns: Option<EndpointDnsSpec>,
 }

@@ -130,9 +130,11 @@ endpoint coalesce onto one in-flight dial while keeping their own deadlines: an
 individual caller timing out or cancelling does not abort the dial for other
 waiting callers, and cancelling the last waiter aborts the dial immediately.
 Dialing races addresses the way TCP does: IPv4 and IPv6 interleaved, a 250 ms
-stagger, 4 s per attempt and 16 dials at once. If every cached address fails
-for any reason but a rejected `SECRET_KEY`, DNS is refreshed once within the
-same 10 s acquisition deadline. A node with a single ingress lets every
+stagger, 4 s per attempt and 16 dials at once. The node's name is resolved
+first, under the [endpoint DNS](endpoint-dns.md) budget; the 10 s acquisition
+deadline starts once its addresses are known. If every cached address fails
+for any reason but a rejected `SECRET_KEY`, DNS is refreshed once within that
+deadline. A node with a single ingress lets every
 address finish, so one address that fails TLS does not hide another that is
 the node. Application bytes are never replayed; only acquisition
 before handing a stream to the caller can retry on a fresh connection, including

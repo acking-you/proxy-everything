@@ -215,10 +215,10 @@ pub(crate) enum Rejection {
 
 /// Whether the message is long enough to hold the records its header counts.
 ///
-/// The decoder reserves space for every counted record before reading any, so
-/// a twelve-byte datagram claiming 65535 records in each section would cost
-/// megabytes. A question takes at least five bytes and a record eleven, both
-/// with the root name.
+/// The decoder reserves space for every counted question before reading any,
+/// so a twelve-byte datagram claiming 65535 of them would cost megabytes. A
+/// question takes at least five bytes and a record eleven, both with the
+/// root name.
 fn counts_fit(bytes: &[u8]) -> bool {
     const HEADER: usize = 12;
     const MIN_QUESTION: usize = 5;
