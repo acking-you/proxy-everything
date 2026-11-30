@@ -162,9 +162,12 @@ endpoint_dns = ["https://203.0.113.53/dns-query", "encrypted"]
 
 `http-proxy-server` takes `--endpoint-dns` or `ENDPOINT_DNS`; omitting both
 keeps the build default. The FFI `start` map accepts optional `endpoint_dns`
-(text or entry list). Handle-free JSON
+(text or entry list); a `start` without it keeps the policy the process
+already has, and an invalid one fails the start without changing it.
+Handle-free JSON
 `{"operation":"endpoint_dns","action":"get"|"check"|"set",...}` reads, dry-runs
-or replaces the process policy. Packet-tunnel configs accept optional
+or replaces the process policy; `set` without a policy goes back to
+`ENDPOINT_DNS`, then the build default. Packet-tunnel configs accept optional
 `endpointDns`. The macOS privileged TUN helper receives the GUI's policy in
 `HelperConfig.endpoint_dns` so it resolves `remote_host` under the same rules.
 
@@ -209,7 +212,7 @@ sent to public DoH.
 | macOS GUI + privileged helper | The helper receives `endpoint_dns` and applies it before resolving `remote_host`. Both sides hold the capture guard for the helper session. |
 | Apple Network Extension / packet tunnel | Provider sockets are exempt in the kernel; optional `endpointDns` applies before the first lookup. No capture guard (nothing rewrites the provider's port 53). |
 | Android | App excluded from VPN; platform resolver is plaintext on the underlying network. `ENDPOINT_DNS` / FFI `endpoint_dns` still govern node lookups. |
-| Store builds (`no-external-geo`) | Default stays `system`; DoH presets are not contacted unless the user configures them explicitly in a non-Store build. |
+| Store builds (`no-external-geo`) | Only the default differs: it stays `system`, so nothing is sent to a third-party resolver unless a policy that names one (`auto`, `encrypted`, a URL) is configured explicitly through `ENDPOINT_DNS`, FFI `endpoint_dns` or `endpointDns`. The Store app offers no such setting. |
 
 `udp://` under desktop TUN is still answered by the physical relay; the client
 warns and recommends `https://` / `auto` / `encrypted`. App-level DoH/DoT
@@ -244,6 +247,23 @@ operations / `endpointDns` on the packet-tunnel config.
   public DoH.
 - **DoH can be blocked** by address or SNI; then authenticated resolution fails
   and `auto` falls back under its rules.
+- **A listed policy does not remember a dead resolver.** `auto` benches one
+  that failed; a list tries its resolvers again on every uncached lookup. With
+  `encrypted,system` where the DoH addresses are blackholed, each such lookup
+  spends the whole 5-second network budget before the system resolver is
+  asked, and connections to that host wait behind it. Callers with a shorter
+  timeout of their own must resolve first, as the relay health check does.
+- **After a failed connection `auto` adds the platform resolver's addresses**
+  to an authenticated answer unless injection was observed, and adds its
+  private-range addresses even then. That keeps split-horizon and NAT64
+  networks working, and it means an attacker who can both reset the
+  connection to the real address and answer plaintext DNS alone can add an
+  address of its own. A native node still authenticates itself; an external
+  proxy's password would be sent to that address.
+- **Answers from DoH and `udp://` resolvers list IPv4 first**, where the
+  platform resolver orders by RFC 6724. A node whose IPv4 address is
+  blackholed while IPv6 works pays the 250 ms address stagger on each new
+  connection.
 
 ## Verification
 

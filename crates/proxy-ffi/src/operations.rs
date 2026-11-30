@@ -156,6 +156,15 @@ fn describe_endpoint_dns(policy: &EndpointDnsPolicy) -> Value {
     })
 }
 
+/// Applies the policy a start request names. The policy is the process's:
+/// a start that names none keeps the one in effect, which the `endpoint_dns`
+/// operation may have set and another running handle may be resolving under.
+fn apply_start_endpoint_dns(policy: Option<EndpointDnsPolicy>) {
+    if let Some(policy) = policy {
+        proxy_core::transport::set_endpoint_dns(policy);
+    }
+}
+
 fn endpoint_dns(request: EndpointDnsRequest) -> Result<Value, String> {
     let invalid = |error: ParsePolicyError| format!("Invalid endpoint DNS policy: {error}");
     let policy = match request {
@@ -331,9 +340,13 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
     let code = unsafe {
         match request {
             Request::Start { config } => {
-                // Before the proxy can dial the node. An invalid policy fails
-                // the start instead of leaving another one in effect.
-                proxy_core::transport::apply_endpoint_dns(config.endpoint_dns.as_ref())
+                // An invalid policy fails the start instead of leaving
+                // another one in effect.
+                let endpoint_dns = config
+                    .endpoint_dns
+                    .as_ref()
+                    .map(EndpointDnsSpec::parse)
+                    .transpose()
                     .map_err(|error| format!("Invalid endpoint DNS policy: {error}"))?;
                 let host = string(config.server_host)?;
                 let key = optional(config.session_key)?;
@@ -371,6 +384,9 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                     },
                     tun_fake_ip: config.tun_fake_ip.into(),
                 };
+                // Once nothing above can refuse the request, and before the
+                // proxy can dial the node.
+                apply_start_endpoint_dns(endpoint_dns);
                 crate::proxy_start_v8(handle, &ffi)
             }
             Request::SwitchUpstream {
@@ -897,6 +913,21 @@ mod endpoint_dns_tests {
         })
         .unwrap_err();
         assert!(error.starts_with("Invalid endpoint DNS policy:"), "{error}");
+        assert_eq!(
+            proxy_core::transport::endpoint_dns().unwrap(),
+            EndpointDnsPolicy::auto()
+        );
+
+        // A start that names no policy keeps the one this operation set;
+        // one that names a policy replaces it.
+        let strict = EndpointDnsPolicy::encrypted();
+        endpoint_dns(EndpointDnsRequest::Set {
+            policy: Some(strict.to_spec()),
+        })
+        .unwrap();
+        apply_start_endpoint_dns(None);
+        assert_eq!(proxy_core::transport::endpoint_dns().unwrap(), strict);
+        apply_start_endpoint_dns(Some(EndpointDnsPolicy::auto()));
         assert_eq!(
             proxy_core::transport::endpoint_dns().unwrap(),
             EndpointDnsPolicy::auto()

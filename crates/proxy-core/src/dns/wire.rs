@@ -213,11 +213,35 @@ pub(crate) enum Rejection {
     BrokenAliases,
 }
 
+/// Whether the message is long enough to hold the records its header counts.
+///
+/// The decoder reserves space for every counted record before reading any, so
+/// a twelve-byte datagram claiming 65535 records in each section would cost
+/// megabytes. A question takes at least five bytes and a record eleven, both
+/// with the root name.
+fn counts_fit(bytes: &[u8]) -> bool {
+    const HEADER: usize = 12;
+    const MIN_QUESTION: usize = 5;
+    const MIN_RECORD: usize = 11;
+    let Some(([_, _, _, _, qd0, qd1, an0, an1, ns0, ns1, ar0, ar1], body)) =
+        bytes.split_first_chunk::<HEADER>()
+    else {
+        return false;
+    };
+    let count = |high: &u8, low: &u8| usize::from(u16::from_be_bytes([*high, *low]));
+    let questions = count(qd0, qd1) * MIN_QUESTION;
+    let records = (count(an0, an1) + count(ns0, ns1) + count(ar0, ar1)) * MIN_RECORD;
+    questions + records <= body.len()
+}
+
 /// Matches `bytes` to `query` and extracts the answer for the queried name.
 ///
 /// A two-question query may be answered with only its first question echoed:
 /// resolvers that accept the shape need not repeat the redundant second one.
 pub(crate) fn parse(query: &Query, bytes: &[u8]) -> Result<Response, Rejection> {
+    if !counts_fit(bytes) {
+        return Err(Rejection::Undecodable);
+    }
     let message = Message::from_vec(bytes).map_err(|_| Rejection::Undecodable)?;
     let header = &message.metadata;
     if header.message_type != MessageType::Response
@@ -694,6 +718,34 @@ pub(crate) mod tests {
         for (case, bytes) in cases {
             assert_eq!(parse(&query, &bytes), Err(Rejection::Undecodable), "{case}");
         }
+    }
+
+    #[test]
+    fn record_counts_must_fit_the_message() {
+        let header = |counts: [u16; 4]| {
+            let mut bytes = vec![0, 0, 0x81, 0x80];
+            bytes.extend(counts.into_iter().flat_map(u16::to_be_bytes));
+            bytes
+        };
+        assert!(!counts_fit(&[0; 11]));
+        assert!(counts_fit(&header([0, 0, 0, 0])));
+        // One root-name question and one root-name record: 5 + 11 bytes.
+        let mut exact = header([1, 1, 0, 0]);
+        exact.extend([0; 16]);
+        assert!(counts_fit(&exact));
+        exact.pop();
+        assert!(!counts_fit(&exact));
+        // Every section counted, as an OPT record in the additional one is.
+        let mut sections = header([1, 1, 1, 1]);
+        sections.extend([0; 5 + 3 * 11]);
+        assert!(counts_fit(&sections));
+        assert!(!counts_fit(&header([0, u16::MAX, u16::MAX, u16::MAX])));
+
+        // Real responses, including the truncated and padded ones, still parse.
+        let query = Query::new(&name("node.example"), Family::V4, 7, Layout::Padded);
+        let reply = addresses_reply(&query, &[v4([203, 0, 113, 7])]);
+        assert!(counts_fit(&reply));
+        assert!(parse(&query, &reply).is_ok());
     }
 
     #[test]

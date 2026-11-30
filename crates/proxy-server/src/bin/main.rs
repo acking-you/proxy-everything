@@ -45,8 +45,9 @@ struct Cli {
     /// [optional] How relay-target hostnames are resolved: auto (the default:
     /// built-in DNS-over-HTTPS, then the system resolver unless forged answers
     /// are seen), system, or a comma-separated list of encrypted, https:// DoH
-    /// URLs and udp://IP, which fails closed unless it ends in system
-    #[arg(long, value_name = "POLICY", env = "ENDPOINT_DNS")]
+    /// URLs and udp://IP, which fails closed unless it ends in system. Without
+    /// the option, the ENDPOINT_DNS environment variable applies
+    #[arg(long, value_name = "POLICY")]
     endpoint_dns: Option<EndpointDnsPolicy>,
 }
 
@@ -54,8 +55,16 @@ struct Cli {
 async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
     init_tracing();
-    if let Some(policy) = cli.endpoint_dns.clone() {
-        proxy_core::transport::set_endpoint_dns(policy);
+    match cli.endpoint_dns.clone() {
+        Some(policy) => proxy_core::transport::set_endpoint_dns(policy),
+        // The library reads ENDPOINT_DNS itself and takes a blank value as
+        // unset. An invalid one stops the server here, where it can be seen,
+        // instead of failing every relay lookup later.
+        None => {
+            proxy_core::transport::endpoint_dns().map_err(|error| {
+                error.into_io(std::io::ErrorKind::InvalidInput, "invalid ENDPOINT_DNS")
+            })?;
+        }
     }
     unsafe {
         std::env::set_var("SERVER_PORT", cli.port.to_string());

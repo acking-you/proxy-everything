@@ -216,6 +216,10 @@ pub fn set_endpoint_dns(policy: EndpointDnsPolicy) {
 /// Applies the policy a configuration carries. Without one, lookups go back
 /// to the `ENDPOINT_DNS` environment variable, else to
 /// [`EndpointDnsPolicy::default`]. A spec that does not parse changes nothing.
+///
+/// For a configuration that is the whole truth about the process, such as the
+/// one a TUN helper or packet tunnel is started with. A caller that shares
+/// the process with others applies only a policy it was actually given.
 pub fn apply_endpoint_dns(
     spec: Option<&EndpointDnsSpec>,
 ) -> std::result::Result<(), ParsePolicyError> {
