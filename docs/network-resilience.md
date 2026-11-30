@@ -535,8 +535,8 @@ resolved addresses). A single 10-second stream-acquisition deadline spans both
 candidates, reserving at most 4 seconds for the first candidate and passing the
 remaining budget to the second. Concurrent callers coalesce in-flight dials per
 `(node, dialed_port)` with independent waiter deadlines; TLS, certificate, ALPN,
-and application-authentication rejections fail immediately without trying
-standby. Already-opened streams stay on their original QUIC connection with zero
+and application-authentication rejections on the primary fail immediately
+without trying standby; a standby that rejects falls back to the primary. Already-opened streams stay on their original QUIC connection with zero
 application-layer replay, and dual-UDP failure never falls back to TCP. Existing
 stream migration across server UDP ports remains out of scope for Phase 1.
 

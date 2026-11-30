@@ -209,7 +209,9 @@ async fn spawn_ingress(
                 _ = cancel.cancelled() => break,
                 packet = front.recv_from(&mut buffer) => match packet {
                     Ok(packet) => packet,
-                    Err(_) => break,
+                    // Windows reports an ICMP rejection of an earlier send
+                    // here; the forwarder has to outlive it.
+                    Err(_) => continue,
                 },
             };
             task_control.client_datagrams.fetch_add(1, Ordering::SeqCst);

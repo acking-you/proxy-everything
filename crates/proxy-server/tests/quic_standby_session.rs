@@ -98,8 +98,13 @@ async fn scenario() {
     });
 
     // 1. Relay health probe (`UpstreamAddress::probe`) succeeds via standby when primary is down.
+    //    The relay gives a health check three seconds, less than a session waits on a silent
+    //    primary, so the probe cannot try them in turn.
     let node_a_addr = UpstreamAddress::parse(&format!("quic://localhost:{primary_a}")).unwrap();
-    node_a_addr.probe().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), node_a_addr.probe())
+        .await
+        .expect("the standby answers within the relay's health-check timeout")
+        .unwrap();
 
     // 2. Both Legacy and V3 wire protocols succeed for TCP and SOCKS5 UDP over standby without
     //    framing changes.
@@ -149,6 +154,7 @@ async fn scenario() {
     //    B cleanly
     // without inheriting Node A's standby state, and switching back to Node A reuses Node A's
     // standby.
+    let before_b = quic::selector_stats();
     runtime::set_server_endpoint("quic://localhost".into(), quic_b_port);
     let chosen_b = runtime::server_endpoint();
     let mut stream_b = get_tcp_proxy_stream_with_protocol(
@@ -167,6 +173,12 @@ async fn scenario() {
     stream_b.read_exact(&mut out_b).await.unwrap();
     assert_eq!(&out_b, b"node-b");
     drop(stream_b);
+    let after_b = quic::selector_stats();
+    assert_eq!(
+        after_b.standby_dials, before_b.standby_dials,
+        "node B has no standby and must not inherit node A's"
+    );
+    assert_eq!(after_b.primary_dials, before_b.primary_dials + 1);
 
     runtime::set_server_endpoint("quic://localhost".into(), primary_a);
     let chosen_a = runtime::server_endpoint();
@@ -186,6 +198,12 @@ async fn scenario() {
     stream_a.read_exact(&mut out_a).await.unwrap();
     assert_eq!(&out_a, b"node-a");
     drop(stream_a);
+    let after_a = quic::selector_stats();
+    assert_eq!(
+        (after_a.primary_dials, after_a.standby_dials),
+        (after_b.primary_dials, after_b.standby_dials),
+        "node A keeps its pooled standby connection and dials nothing"
+    );
 
     // 4. Both ingresses down -> probe fails cleanly.
     drop_standby_a.store(true, Ordering::SeqCst);
@@ -247,7 +265,9 @@ async fn spawn_udp_ingress(
                 _ = cancel.cancelled() => break,
                 pkt = front.recv_from(&mut buf) => match pkt {
                     Ok(pkt) => pkt,
-                    Err(_) => break,
+                    // Windows reports an ICMP rejection of an earlier send
+                    // here; the forwarder has to outlive it.
+                    Err(_) => continue,
                 },
             };
             if drop_all.load(Ordering::SeqCst) {

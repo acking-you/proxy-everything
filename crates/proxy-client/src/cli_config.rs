@@ -400,8 +400,11 @@ impl Drop for SystemProxyGuard {
 
 /// Merge and validate per-node QUIC standby rules (`CLI > TOML > PROXY_QUIC_STANDBY`).
 ///
-/// An explicit empty `--quic-standby ""` clears lower-priority rules for rollback.
-/// `quic_standby_port` applies to the configured primary `endpoint` and requires QUIC.
+/// Within the configuration file and within the command line, the standby
+/// port of the configured `endpoint` wins over a rule for the same node. An
+/// explicit empty `--quic-standby ""` clears every rule from the file and the
+/// environment for rollback; only `--quic-standby-port` can add one back.
+/// A standby port applies to the configured primary `endpoint` and requires QUIC.
 pub fn resolve_quic_standby_rules(
     endpoint: Option<&proxy_core::upstream::UpstreamAddress>,
     cli_standby_port: Option<u16>,
@@ -441,17 +444,7 @@ pub fn resolve_quic_standby_rules(
         }
     }
 
-    if let Some(raw) = cli_standby {
-        if raw.trim().is_empty() {
-            merged.clear();
-        } else {
-            for rule in StandbyRule::parse_list(raw).context("invalid --quic-standby")? {
-                merged.insert((rule.host().to_owned(), rule.primary_port().get()), rule);
-            }
-        }
-    }
-
-    if let Some(standby_port) = cli_standby_port.or(config_standby_port) {
+    let endpoint_rule = |standby_port: u16| -> Result<StandbyRule> {
         let Some(endpoint) = endpoint else {
             bail!("quic_standby_port requires server_host");
         };
@@ -459,12 +452,51 @@ pub fn resolve_quic_standby_rules(
             endpoint.carrier == Carrier::Quic,
             "quic_standby_port requires the QUIC transport (`quic://` or `--transport quic`)"
         );
-        let rule = StandbyRule::new(&endpoint.host, endpoint.port, standby_port)
-            .context("invalid quic_standby_port")?;
+        StandbyRule::new(&endpoint.host, endpoint.port, standby_port)
+            .context("invalid quic_standby_port")
+    };
+    let insert = |merged: &mut std::collections::BTreeMap<_, _>, rule: StandbyRule| {
         merged.insert((rule.host().to_owned(), rule.primary_port().get()), rule);
+    };
+
+    if let Some(standby_port) = config_standby_port {
+        insert(&mut merged, endpoint_rule(standby_port)?);
+    }
+
+    if let Some(raw) = cli_standby {
+        if raw.trim().is_empty() {
+            merged.clear();
+        } else {
+            for rule in StandbyRule::parse_list(raw).context("invalid --quic-standby")? {
+                insert(&mut merged, rule);
+            }
+        }
+    }
+
+    if let Some(standby_port) = cli_standby_port {
+        insert(&mut merged, endpoint_rule(standby_port)?);
     }
 
     Ok(merged.into_values().collect())
+}
+
+/// `--quic-standby` rules in the shape of the `quic_standby` table, so that
+/// saving the command line to a configuration file keeps them. Rules that do
+/// not parse are left out here; [`resolve_quic_standby_rules`] reports them.
+pub fn quic_standby_table(raw: &str) -> std::collections::BTreeMap<String, u16> {
+    proxy_core::quic::StandbyRule::parse_list(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rule| {
+            let (host, port) = (rule.host(), rule.primary_port());
+            let target = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            (target, rule.standby_port().get())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -509,6 +541,55 @@ mod quic_standby_config_tests {
         )
         .unwrap();
         assert!(cleared.is_empty());
+    }
+
+    #[test]
+    fn command_line_rules_outrank_the_configured_standby_port() {
+        let quic = UpstreamAddress::parse("quic://west.example:10811").unwrap();
+        let standby_of = |rules: Vec<proxy_core::quic::StandbyRule>| {
+            rules
+                .iter()
+                .map(|rule| (rule.host().to_owned(), rule.standby_port().get()))
+                .collect::<Vec<_>>()
+        };
+        let resolve = |cli_port, cli_rules| {
+            standby_of(
+                resolve_quic_standby_rules(
+                    Some(&quic),
+                    cli_port,
+                    Some(10815),
+                    cli_rules,
+                    &BTreeMap::new(),
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+
+        assert_eq!(resolve(None, None), [("west.example".to_owned(), 10815)]);
+        // A rule on the command line replaces the file's port for that node.
+        assert_eq!(
+            resolve(None, Some("west.example:10811=10900")),
+            [("west.example".to_owned(), 10900)]
+        );
+        // Rollback also disables the port the file configures.
+        assert!(resolve(None, Some("")).is_empty());
+        assert_eq!(
+            resolve(Some(10816), Some("")),
+            [("west.example".to_owned(), 10816)]
+        );
+    }
+
+    #[test]
+    fn command_line_rules_are_saved_as_the_configuration_table() {
+        let table = quic_standby_table("West.Example:10811=10812, [2001:db8::1]:10811=10813");
+        assert_eq!(table.get("west.example:10811"), Some(&10812));
+        assert_eq!(table.get("[2001:db8::1]:10811"), Some(&10813));
+        for (target, standby) in &table {
+            proxy_core::quic::StandbyRule::parse(&format!("{target}={standby}")).unwrap();
+        }
+        assert!(quic_standby_table("").is_empty());
+        assert!(quic_standby_table("not a rule").is_empty());
     }
 
     #[test]

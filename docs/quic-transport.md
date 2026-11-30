@@ -47,9 +47,14 @@ http-proxy-cli -s quic://proxy.example:10811 --quic-standby-port 10812 -c 1080
   optional `quic_ca = "/path/to/ca.pem"`, `quic_standby_port = 10812`, or per-node
   `quic_standby = { "proxy.example:10811" = 10812 }`.
 - `--quic-standby` or `PROXY_QUIC_STANDBY="proxy.example:10811=10812"` (comma-separated
-  `host:primary=standby` rules; an empty string clears rules) applies per logical
+  `host:primary=standby` rules) applies per logical
   node across the CLI, relays and the app's native library without changing
-  node discovery or UI settings. Both UDP ports must converge to the same QUIC
+  node discovery or UI settings. The command line overrides the TOML file,
+  which overrides `PROXY_QUIC_STANDBY`; in the file and on the command line,
+  the standby port of the configured server wins over a rule for the same
+  node. `--quic-standby ""` drops every rule from the file and the
+  environment, so only `--quic-standby-port` on the same command line can
+  still add one. Both UDP ports must converge to the same QUIC
   service and return datagrams from the port the client dialed (for example via
   stateful `nftables`/`iptables` `REDIRECT`).
 - `--transport` overrides the address's scheme. A port in the address overrides
@@ -126,8 +131,10 @@ individual caller timing out or cancelling does not abort the dial for other
 waiting callers, and cancelling the last waiter aborts the dial immediately.
 Dialing races addresses the way TCP does: IPv4 and IPv6 interleaved, a 250 ms
 stagger, 4 s per attempt and 16 dials at once. If every cached address fails
-with a retryable transport error, DNS is refreshed once within the same 10 s
-acquisition deadline. Application bytes are never replayed; only acquisition
+for any reason but a rejected `SECRET_KEY`, DNS is refreshed once within the
+same 10 s acquisition deadline. A node with a single ingress lets every
+address finish, so one address that fails TLS does not hide another that is
+the node. Application bytes are never replayed; only acquisition
 before handing a stream to the caller can retry on a fresh connection, including
 a connection closing between pool checkout and stream opening before its monitor
 runs. Pool identity, selector state and application authentication use the same
@@ -137,8 +144,8 @@ credential and trust snapshots throughout a negotiation.
 port, a separate node selector tracks ingress preference per runtime, canonical
 host, primary/standby port pair, standby configuration generation, credential
 digest and trust generation; physical pool entries remain keyed by the actual
-dialed port. While the primary ingress is healthy, standby is never dialed or
-probed. Within a caller's single 10 s stream-acquisition deadline, a cold or
+dialed port. While the primary ingress is healthy, new sessions never dial
+standby. Within a caller's single 10 s stream-acquisition deadline, a cold or
 reconnecting dial reserves up to 4 s for the first candidate and gives the
 remaining budget to the alternate ingress. When a pooled primary connection is
 isolated for stalled ACK progress, new sessions stop using it and try standby
@@ -148,8 +155,12 @@ after both TLS certificate/ALPN verification and application HMAC authentication
 succeed, stays preferred while its pooled connection remains healthy (avoiding
 flap when the primary port recovers intermittently), probes primary again after
 idle pool eviction, and reverses immediately if standby itself faults. TLS,
-certificate, hostname, ALPN and application authentication errors return
-immediately without trying standby. When both UDP ingresses fail, subsequent
+certificate, hostname, ALPN and application authentication errors on the
+primary return immediately without trying standby, and stop the node's other
+addresses so a stalled one cannot turn the rejection into a timeout. A standby
+that rejects, for example a port never forwarded to this node, does not block
+the primary: the session goes on to it, and the rejection is reported only if
+the primary fails too. When both UDP ingresses fail, subsequent
 rounds for that node are paced with capped jittered backoff (0.5–2 s) without
 affecting other nodes or falling back to TCP. Clearing the standby configuration
 restores single-port behavior for new sessions.
@@ -184,8 +195,10 @@ per stream and 8 MiB per connection, the send window is 8 MiB, and the handshake
 buffer is 4 MiB. Unidirectional streams and datagrams are disabled.
 
 **Health probes.** Relay health checks of `quic://` targets dial and
-authenticate a fresh connection (using configured standby fallback if the
-primary UDP port is unreachable), then close it. Opening a stream on a pooled
+authenticate a fresh connection, then close it. A node with a standby is
+dialed on both ingresses at once and is healthy if either answers: the relay
+gives a check three seconds, less than a session waits on a silent primary.
+A probe does not change which ingress new sessions prefer. Opening a stream on a pooled
 connection would succeed locally and prove nothing.
 
 **Shutdown.** Stopping the client or server closes its connections and waits

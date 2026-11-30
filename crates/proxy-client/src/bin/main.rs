@@ -115,7 +115,11 @@ impl Cli {
             transport: self.transport.clone(),
             quic_ca: self.quic_ca.clone(),
             quic_standby_port: self.quic_standby_port,
-            quic_standby: Default::default(),
+            quic_standby: self
+                .quic_standby
+                .as_deref()
+                .map(proxy_client::cli_config::quic_standby_table)
+                .unwrap_or_default(),
             server_port: self.server_port,
             client_port: self.client_port,
             listen_host: self.listen_host.clone(),

@@ -520,6 +520,19 @@ enum Checkout {
     Dialing(DialWaiter),
 }
 
+/// What a TLS, ALPN or configuration rejection from one address does to the
+/// attempts on the node's other addresses.
+#[derive(Clone, Copy)]
+enum OnRejection {
+    /// Let the other addresses finish: any of them may still be the node.
+    /// A node with one ingress has always been dialed this way.
+    KeepRacing,
+    /// Stop at once. A stalled sibling address would outlast the first
+    /// candidate's slice and turn the rejection into a timeout, which is
+    /// retried on the alternate ingress.
+    Abort,
+}
+
 fn pool_status(entry: &PoolEntry) -> PoolStatus {
     let state = entry.lock();
     match state.connection.as_ref() {
@@ -563,8 +576,13 @@ fn retire_connection(entry: &PoolEntry, id: usize) {
     drop(evicted);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "immutable identity snapshots passed down explicitly"
+)]
 fn checkout_or_dial(
     ingress: Ingress,
+    on_rejection: OnRejection,
     entry: &PoolEntry,
     host: &str,
     port: u16,
@@ -611,6 +629,7 @@ fn checkout_or_dial(
         tx,
         DialSpec {
             ingress,
+            on_rejection,
             host: host.to_owned(),
             port,
             addresses: Arc::clone(addresses),
@@ -628,11 +647,33 @@ fn checkout_or_dial(
 
 struct DialSpec {
     ingress: Ingress,
+    on_rejection: OnRejection,
     host: String,
     port: u16,
     addresses: Arc<[IpAddr]>,
     config: quinn::ClientConfig,
     credential: Credential,
+}
+
+/// Frees the dial slot if the dial task ends without publishing an outcome.
+/// Waiters then see the channel close, and the next session starts a new dial
+/// instead of joining one that will never finish.
+struct InFlightSlot<'a> {
+    entry: &'a PoolEntry,
+    dial: &'a Arc<InFlightDial>,
+}
+
+impl Drop for InFlightSlot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.entry.lock();
+        if state
+            .inflight
+            .as_ref()
+            .is_some_and(|slot| Arc::ptr_eq(&slot.dial, self.dial))
+        {
+            state.inflight = None;
+        }
+    }
 }
 
 async fn run_inflight_dial(
@@ -641,6 +682,10 @@ async fn run_inflight_dial(
     tx: watch::Sender<Option<DialOutcome>>,
     spec: DialSpec,
 ) {
+    let _slot = InFlightSlot {
+        entry: &entry,
+        dial: &dial,
+    };
     let outcome = tokio::select! {
         biased;
         _ = dial.cancel.cancelled() => return,
@@ -648,6 +693,7 @@ async fn run_inflight_dial(
             CONNECT_TIMEOUT,
             dial_shared(
                 spec.ingress,
+                spec.on_rejection,
                 &spec.host,
                 spec.port,
                 &spec.addresses,
@@ -820,8 +866,10 @@ pub async fn connect(host: &str, port: u16) -> io::Result<QuicStream> {
             .await
             .map_err(|_| SharedDialError::timeout().into_io_error())??;
     match connect_addresses_until(host, port, &addresses, deadline).await {
+        // A cached address can also have been reassigned to a peer that fails
+        // TLS, so only a rejected key rules out stale DNS.
         Err(error)
-            if classify_error(&error).is_retryable()
+            if classify_error(&error) != FailureKind::Authentication
                 && host.parse::<IpAddr>().is_err()
                 && Instant::now() < deadline =>
         {
@@ -863,7 +911,8 @@ async fn connect_addresses_until(
     // even if configuration changes while waiting for a slot or handshake.
     let credential = Credential::snapshot();
     let runtime = tokio::runtime::Handle::current().id();
-    if let Ok(normalized_host) = selector::normalize_node_host(host)
+    if !standby_table.is_empty()
+        && let Ok(normalized_host) = selector::normalize_node_host(host)
         && let Some(standby_port) = standby_table.lookup(&normalized_host, port)
     {
         return connect_dual_until(
@@ -938,6 +987,7 @@ async fn connect_single_until(
         }
         let shared = match checkout_or_dial(
             Ingress::Primary,
+            OnRejection::KeepRacing,
             entry,
             host,
             port,
@@ -1125,9 +1175,10 @@ async fn connect_dual_until(
         Err(error) => error,
     };
 
-    if !err0.kind.is_retryable() || Instant::now() >= deadline {
+    if !cand0.failure_allows_alternate(err0.kind) || Instant::now() >= deadline {
         return Err(err0.into_io_error());
     }
+    let rejected_standby = !err0.kind.is_retryable();
 
     tracing::warn!(
         carrier = "quic",
@@ -1173,6 +1224,11 @@ async fn connect_dual_until(
     if !err1.kind.is_retryable() {
         return Err(err1.into_io_error());
     }
+    if rejected_standby {
+        // The primary is only unreachable; the rejection is what needs fixing.
+        selector.note_all_failed(Instant::now());
+        return Err(selector::dual_failure_error(err1, err0, true));
+    }
 
     selector.note_all_failed(Instant::now());
     let (primary_err, standby_err, final_is_standby) = match cand0 {
@@ -1206,7 +1262,16 @@ async fn dial_or_checkout_until(
         if Instant::now() >= dial_deadline {
             return Err(SharedDialError::timeout());
         }
-        match checkout_or_dial(ingress, entry, host, port, addresses, config, credential) {
+        match checkout_or_dial(
+            ingress,
+            OnRejection::Abort,
+            entry,
+            host,
+            port,
+            addresses,
+            config,
+            credential,
+        ) {
             Checkout::Pooled(shared) => match open_stream_on(entry, shared, overall_deadline).await
             {
                 Ok(stream) => return Ok((stream, false)),
@@ -1240,6 +1305,11 @@ async fn dial_or_checkout_until(
 
 /// Confirm that an authenticated peer answers, without opening a session.
 /// A pooled connection cannot prove this: opening a stream on it is local.
+///
+/// A node with a standby ingress answers if either ingress does. Both are
+/// dialed at once, so a silent primary does not use up the caller's own
+/// timeout before the standby is tried, and the probe leaves the preference
+/// of new sessions alone.
 pub async fn probe(host: &str, port: u16) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let addresses =
@@ -1249,105 +1319,72 @@ pub async fn probe(host: &str, port: u16) -> io::Result<()> {
     let trust = trust()?;
     let standby_table = selector::standby()?;
     let credential = Credential::snapshot();
-    if let Ok(normalized_host) = selector::normalize_node_host(host)
-        && let Some(standby_port) = standby_table.lookup(&normalized_host, port)
-    {
-        let runtime = tokio::runtime::Handle::current().id();
-        let selector = selector::selector(SelectorKey {
-            runtime,
-            host: normalized_host,
-            primary_port: port,
-            standby_port: standby_port.get(),
-            standby_generation: standby_table.generation,
-            credential: credential.digest,
-            trust_generation: trust.generation,
-        });
-        let (order, _) = selector.plan(Instant::now(), PoolStatus::Empty, PoolStatus::Empty);
-        let port_for = |ingress: Ingress| match ingress {
-            Ingress::Primary => port,
-            Ingress::Standby => standby_port.get(),
-        };
-        let [cand0, cand1] = order;
-        let cand0_deadline = deadline.min(Instant::now() + selector::FIRST_CANDIDATE_BUDGET);
-        let err0 = match tokio::time::timeout_at(
-            cand0_deadline,
-            dial_shared(
-                cand0,
+    let dial = |ingress: Ingress, port: u16| {
+        let (addresses, config, credential) = (&addresses, &trust.config, &credential);
+        async move {
+            let dialed = dial_shared(
+                ingress,
+                OnRejection::KeepRacing,
                 host,
-                port_for(cand0),
-                &addresses,
-                &trust.config,
-                &credential,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(shared)) => {
-                shared.connection.close(0u32.into(), b"probe");
-                return Ok(());
+                port,
+                addresses,
+                config,
+                credential,
+            );
+            match tokio::time::timeout_at(deadline, dialed).await {
+                Ok(Ok(shared)) => {
+                    shared.connection.close(0u32.into(), b"probe");
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(SharedDialError::timeout()),
             }
-            Ok(Err(error)) => error,
-            Err(_) => SharedDialError::timeout(),
-        };
-        if !err0.kind.is_retryable() || Instant::now() >= deadline {
-            return Err(err0.into_io_error());
         }
-        return match tokio::time::timeout_at(
-            deadline,
-            dial_shared(
-                cand1,
-                host,
-                port_for(cand1),
-                &addresses,
-                &trust.config,
-                &credential,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(shared)) => {
-                shared.connection.close(0u32.into(), b"probe");
-                Ok(())
-            }
-            Ok(Err(err1)) if !err1.kind.is_retryable() => Err(err1.into_io_error()),
-            Ok(Err(err1)) => {
-                let (p_err, s_err, final_is_standby) = match cand0 {
-                    Ingress::Primary => (err0, err1, true),
-                    Ingress::Standby => (err1, err0, false),
-                };
-                Err(selector::dual_failure_error(p_err, s_err, final_is_standby))
-            }
-            Err(_) => {
-                let timeout = SharedDialError::timeout();
-                let (p_err, s_err, final_is_standby) = match cand0 {
-                    Ingress::Primary => (err0, timeout, true),
-                    Ingress::Standby => (timeout, err0, false),
-                };
-                Err(selector::dual_failure_error(p_err, s_err, final_is_standby))
-            }
-        };
-    }
+    };
+    let standby_port = if standby_table.is_empty() {
+        None
+    } else {
+        selector::normalize_node_host(host)
+            .ok()
+            .and_then(|normalized| standby_table.lookup(&normalized, port))
+    };
+    let Some(standby_port) = standby_port else {
+        return dial(Ingress::Primary, port)
+            .await
+            .map_err(SharedDialError::into_io_error);
+    };
 
-    let shared = tokio::time::timeout_at(
-        deadline,
-        dial_shared(
-            Ingress::Primary,
-            host,
-            port,
-            &addresses,
-            &trust.config,
-            &credential,
-        ),
-    )
-    .await
-    .map_err(|_| SharedDialError::timeout().into_io_error())?
-    .map_err(SharedDialError::into_io_error)?;
-    shared.connection.close(0u32.into(), b"probe");
-    Ok(())
+    let primary = dial(Ingress::Primary, port);
+    let standby = dial(Ingress::Standby, standby_port.get());
+    tokio::pin!(primary, standby);
+    let (mut primary_error, mut standby_error) = (None, None);
+    loop {
+        tokio::select! {
+            result = &mut primary, if primary_error.is_none() => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => primary_error = Some(error),
+            },
+            result = &mut standby, if standby_error.is_none() => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => standby_error = Some(error),
+            },
+        }
+        if let (Some(primary), Some(standby)) = (&primary_error, &standby_error) {
+            // A rejection names what has to be fixed; otherwise the standby,
+            // which a session would have tried last, says why none got through.
+            let final_is_standby = primary.kind.is_retryable();
+            return Err(selector::dual_failure_error(
+                primary.clone(),
+                standby.clone(),
+                final_is_standby,
+            ));
+        }
+    }
 }
 
 async fn dial_shared(
     ingress: Ingress,
+    on_rejection: OnRejection,
     host: &str,
     port: u16,
     addresses: &[IpAddr],
@@ -1361,43 +1398,38 @@ async fn dial_shared(
     selector::record_dial(ingress);
     let started = Instant::now();
     // TCP's staggered, family-interleaved race; no application data is sent
-    // until a handshake has won. A terminal TLS/config rejection aborts sibling
-    // address attempts immediately so dual-stack stalls cannot mask TLS errors.
-    let terminal_abort = CancellationToken::new();
-    let terminal_error: std::sync::Mutex<Option<SharedDialError>> = std::sync::Mutex::new(None);
+    // until a handshake has won. The first rejection is kept: it describes the
+    // failure better than a later timeout on another address.
+    let abort = CancellationToken::new();
+    let rejection: Mutex<Option<SharedDialError>> = Mutex::new(None);
+    let race = crate::transport::race_addresses(addresses, port, false, |address| {
+        let (abort, rejection) = (&abort, &rejection);
+        async move {
+            handshake_classified(address, host, config)
+                .await
+                .map_err(|error| {
+                    if !error.kind.is_retryable() {
+                        rejection.lock().get_or_insert_with(|| error.clone());
+                        match on_rejection {
+                            OnRejection::KeepRacing => {}
+                            OnRejection::Abort => abort.cancel(),
+                        }
+                    }
+                    error.into_carrier_io_error()
+                })
+        }
+    });
     let raced = tokio::select! {
         biased;
-        _ = terminal_abort.cancelled() => Err(io::Error::other("terminal QUIC dial rejection")),
-        result = crate::transport::race_addresses(addresses, port, false, |address| {
-            let terminal_abort = terminal_abort.clone();
-            let terminal_error = &terminal_error;
-            async move {
-                match handshake_classified(address, host, config).await {
-                    Ok(pair) => Ok(pair),
-                    Err(error) => {
-                        if !error.kind.is_retryable() {
-                            let mut slot = terminal_error.lock().unwrap_or_else(|p| p.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(error.clone());
-                            }
-                            terminal_abort.cancel();
-                        }
-                        Err(error.into_carrier_io_error())
-                    }
-                }
-            }
-        }) => result,
+        _ = abort.cancelled() => Err(io::Error::other("QUIC dial rejected")),
+        result = race => result,
     };
     let (connection, owner) = match raced {
         Ok(pair) => pair,
-        Err(last_io) => {
-            if let Some(terminal) = terminal_error
-                .into_inner()
-                .unwrap_or_else(|p| p.into_inner())
-            {
-                return Err(terminal);
-            }
-            return Err(SharedDialError::from_io(classify_error(&last_io), last_io));
+        Err(last_error) => {
+            return Err(rejection.into_inner().unwrap_or_else(|| {
+                SharedDialError::from_io(classify_error(&last_error), last_error)
+            }));
         }
     };
     if let Err(error) = authenticate_classified(&connection, &credential.key, false).await {

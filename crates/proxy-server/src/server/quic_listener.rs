@@ -50,7 +50,8 @@ pub(super) async fn run(
                         _ = cancel.cancelled() => return,
                         result = AuthenticatedConnection::accept(incoming, endpoint, &key) => match result {
                             Ok(connection) => connection,
-                            Err(error) => { tracing::debug!(carrier = "quic", %error, "QUIC connection rejected"); return; }
+                            // The error's own text is written for a dialing client; the cause says why this peer was refused.
+                            Err(error) => { tracing::debug!(carrier = "quic", error = %proxy_core::util::error_report(&error), "QUIC connection rejected"); return; }
                         }
                     };
                     drop(handshake);

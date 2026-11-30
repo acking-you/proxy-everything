@@ -286,8 +286,14 @@ async fn both_ingresses_unreachable_bounded_dials_no_tcp_fallback_and_node_isola
     let b_primary = node_b.primary.port();
     let b_standby = node_b.standby.port();
 
-    // Bind a TCP listener to verify QUIC failure never triggers silent TCP fallback.
-    let tcp_canary = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    // TCP listeners on the node's own port numbers: a silent TCP fallback
+    // would connect to one of them. A port another process holds is skipped.
+    let mut tcp_canaries = Vec::new();
+    for port in [a_primary, a_standby] {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            tcp_canaries.push(listener);
+        }
+    }
 
     quic::configure_standby([
         StandbyRule::new("localhost", a_primary, a_standby).unwrap(),
@@ -316,17 +322,20 @@ async fn both_ingresses_unreachable_bounded_dials_no_tcp_fallback_and_node_isola
     );
     assert_eq!(stats_after.primary_dials - stats_before.primary_dials, 1);
     assert_eq!(stats_after.standby_dials - stats_before.standby_dials, 1);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), tcp_canary.accept())
-            .await
-            .is_err(),
-        "QUIC dual-ingress failure must never fall back to TCP"
-    );
+    for canary in &tcp_canaries {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), canary.accept())
+                .await
+                .is_err(),
+            "QUIC dual-ingress failure must never fall back to TCP"
+        );
+    }
 
     // Node A is now in all-failed backoff; verify rapid short-deadline burst does zero extra dials
     // while Node B remains completely unthrottled and independent!
     let burst_before = quic::selector_stats();
-    for _ in 0..10 {
+    // The burst has to end well inside the 500 ms the first backoff lasts.
+    for _ in 0..4 {
         let res = tokio::time::timeout(
             Duration::from_millis(40),
             quic::connect("localhost", a_primary),

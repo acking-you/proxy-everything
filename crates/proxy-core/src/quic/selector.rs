@@ -128,7 +128,15 @@ impl StandbyRule {
         }
         let mut rules = Vec::new();
         for item in raw.split(',') {
-            rules.push(Self::parse(item)?);
+            rules.push(Self::parse(item).map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    RuleError {
+                        entry: item.trim().into(),
+                        source,
+                    },
+                )
+            })?);
         }
         let _ = build_standby_map(rules.iter().cloned())?;
         Ok(rules)
@@ -144,6 +152,25 @@ impl StandbyRule {
 
     pub fn standby_port(&self) -> NonZeroU16 {
         self.standby_port
+    }
+}
+
+/// Names the entry of a rule list that did not parse.
+#[derive(Debug)]
+struct RuleError {
+    entry: Box<str>,
+    source: io::Error,
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid QUIC standby rule `{}`", self.entry)
+    }
+}
+
+impl StdError for RuleError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -170,6 +197,14 @@ pub(super) struct StandbyTable {
 }
 
 impl StandbyTable {
+    /// Whether no node has a standby ingress, which is the common case and
+    /// lets callers skip normalizing the host.
+    pub fn is_empty(&self) -> bool {
+        self.by_node.is_empty()
+    }
+
+    // A scan over the handful of configured nodes avoids allocating an owned
+    // key for every lookup.
     pub fn lookup(&self, normalized_host: &str, primary_port: u16) -> Option<NonZeroU16> {
         self.by_node.iter().find_map(|((host, port), standby)| {
             (*port == primary_port && host.as_ref() == normalized_host).then_some(*standby)
@@ -433,20 +468,9 @@ pub(super) fn dual_failure_error(
     } else {
         &primary_failure
     };
-    let kind = if primary_failure.kind == FailureKind::Timeout
-        || standby_failure.kind == FailureKind::Timeout
-    {
-        // When the shared deadline ends a dual-ingress attempt after an earlier
-        // unreachable candidate, Timeout describes why acquisition stopped; if the
-        // final candidate failed immediately with Unreachable, keep Unreachable.
-        if chosen.kind == FailureKind::Timeout {
-            FailureKind::Timeout
-        } else {
-            chosen.kind
-        }
-    } else {
-        chosen.kind
-    };
+    // The candidate tried last says why acquisition stopped: the shared
+    // deadline, or an ingress that failed at once.
+    let kind = chosen.kind;
     let io_kind = if kind == FailureKind::Timeout {
         io::ErrorKind::TimedOut
     } else {
@@ -635,6 +659,16 @@ impl Ingress {
             Self::Standby => Self::Primary,
         }
     }
+
+    /// Whether the other ingress may be tried after this one failed first.
+    ///
+    /// A rejection is final on the primary: the standby must not hide a
+    /// certificate or key problem there. A standby that rejects, for example
+    /// a port that was never forwarded to this node, must not keep new
+    /// sessions from a primary that works.
+    pub const fn failure_allows_alternate(self, kind: FailureKind) -> bool {
+        kind.is_retryable() || matches!(self, Self::Standby)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,7 +693,7 @@ pub(super) struct SelectorKey {
 enum Preference {
     Primary,
     PrimaryFaulted { id: usize },
-    Standby { id: usize, sticky_until: Instant },
+    Standby { sticky_until: Instant },
     StandbyFaulted { id: usize },
 }
 
@@ -717,10 +751,7 @@ impl SelectorState {
                 };
                 ([Ingress::Standby, Ingress::Primary], retire)
             }
-            Preference::Standby {
-                id: _,
-                sticky_until,
-            } => match standby_status {
+            Preference::Standby { sticky_until } => match standby_status {
                 PoolStatus::Healthy => ([Ingress::Standby, Ingress::Primary], None),
                 PoolStatus::Faulted(fault_id) => {
                     inner.preference = Preference::StandbyFaulted { id: fault_id };
@@ -766,7 +797,15 @@ impl SelectorState {
             (Ingress::Standby, Preference::Standby { .. }) => {
                 inner.preference = Preference::StandbyFaulted { id: conn_id };
             }
-            _ => {}
+            // The fault is on an ingress new sessions already avoid, or is
+            // already recorded.
+            (
+                Ingress::Primary | Ingress::Standby,
+                Preference::Primary
+                | Preference::PrimaryFaulted { .. }
+                | Preference::Standby { .. }
+                | Preference::StandbyFaulted { .. },
+            ) => {}
         }
     }
 
@@ -803,10 +842,7 @@ impl SelectorState {
                         | Preference::PrimaryFaulted { .. }
                         | Preference::StandbyFaulted { .. } => (false, now + STANDBY_STICKY),
                     };
-                    inner.preference = Preference::Standby {
-                        id: conn_id,
-                        sticky_until,
-                    };
+                    inner.preference = Preference::Standby { sticky_until };
                     (!was_standby, false)
                 }
             }
@@ -912,6 +948,45 @@ mod tests {
             "duplicate logical node entries must be rejected"
         );
         assert!(StandbyRule::parse_list("a.example:10811=10812,").is_err());
+    }
+
+    #[test]
+    fn only_a_rejecting_primary_stops_the_alternate_ingress() {
+        let kinds = [
+            FailureKind::Timeout,
+            FailureKind::Unreachable,
+            FailureKind::Tls,
+            FailureKind::Authentication,
+            FailureKind::AdmissionClosed,
+            FailureKind::InvalidConfig,
+        ];
+        for kind in kinds {
+            assert_eq!(
+                Ingress::Primary.failure_allows_alternate(kind),
+                kind.is_retryable(),
+                "primary, {kind}"
+            );
+            assert!(
+                Ingress::Standby.failure_allows_alternate(kind),
+                "standby, {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rule_list_names_the_entry_that_does_not_parse() {
+        let error = StandbyRule::parse_list("a.example:10811=10812, b.example:10811=oops")
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "invalid QUIC standby rule `b.example:10811=oops`"
+        );
+        assert_eq!(
+            error.source().unwrap().to_string(),
+            "invalid QUIC standby port"
+        );
     }
 
     #[test]
