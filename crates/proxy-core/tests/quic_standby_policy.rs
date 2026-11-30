@@ -213,6 +213,53 @@ async fn tls_and_authentication_rejections_and_generation_updates() {
     assert!(restored_at.elapsed() < Duration::from_secs(1));
     drop(on_primary);
 
+    // A probe fails on a primary that rejects this client even though the standby answers:
+    // sessions stop at that rejection, so a health check must not call the node usable.
+    let rejecting_primary = Arc::new(EndpointOwner(
+        quinn::Endpoint::server(
+            quic::server_config(CERT, KEY).unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap(),
+    ));
+    let rejecting_port = rejecting_primary.0.local_addr().unwrap().port();
+    let rejecting_owner = Arc::clone(&rejecting_primary);
+    let rejecting_server = tokio::spawn(async move {
+        while let Some(incoming) = rejecting_owner.0.accept().await {
+            let _ = AuthenticatedConnection::accept(
+                incoming,
+                Arc::clone(&rejecting_owner),
+                OTHER_SECRET.as_bytes(),
+            )
+            .await;
+        }
+    });
+    quic::configure_standby([StandbyRule::new("localhost", rejecting_port, standby_port).unwrap()])
+        .unwrap();
+    let dials_before_probe = quic::selector_stats();
+    let probe_err = quic::probe("localhost", rejecting_port)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        quic::classify_error(&probe_err),
+        FailureKind::Authentication
+    );
+    let dials_after_probe = quic::selector_stats();
+    assert_eq!(
+        (
+            dials_after_probe.primary_dials,
+            dials_after_probe.standby_dials
+        ),
+        (
+            dials_before_probe.primary_dials,
+            dials_before_probe.standby_dials
+        ),
+        "a probe is not a session dial"
+    );
+    rejecting_primary.0.close(0u32.into(), b"done");
+    rejecting_server.await.unwrap();
+
     // 4. Configuration and trust generation updates do not inherit old standby preference, and
     //    in-flight dials from an older generation cannot overwrite a newer configuration.
     quic::shutdown_clients().await;
