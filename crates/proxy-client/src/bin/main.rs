@@ -8,7 +8,7 @@ use clap::Parser;
 use comfy_table::{Cell, Color, Table, presets};
 use proxy_client::cli_config::{
     Config, DEFAULT_CONFIG_TEMPLATE, SystemProxyGuard, find_config, get_data_dir,
-    get_default_config_path,
+    get_default_config_path, resolve_quic_standby_rules,
 };
 use proxy_client::client::tun::{TunConfig, TunVirtualDnsState, running_process_names};
 use proxy_client::client::{ClientConfig, ClientRuntimeConfig, serve_client_until_shutdown};
@@ -30,6 +30,12 @@ struct Cli {
     /// Additional PEM CA for QUIC; default trust is the Mozilla root store.
     #[arg(long, env = "PROXY_QUIC_CA")]
     quic_ca: Option<PathBuf>,
+    /// Standby UDP port for the configured QUIC server node.
+    #[arg(long, value_name = "PORT")]
+    quic_standby_port: Option<u16>,
+    /// Per-node QUIC standby UDP ports (`host:primary=standby`, comma-separated).
+    #[arg(long, value_name = "RULES")]
+    quic_standby: Option<String>,
     /// [optional] How node and upstream-proxy hostnames are resolved: auto (the
     /// default: built-in DNS-over-HTTPS, then the system resolver unless forged
     /// answers are seen), system, or a comma-separated list of encrypted,
@@ -115,6 +121,12 @@ impl Cli {
             server_host: self.server_host.clone(),
             transport: self.transport.clone(),
             quic_ca: self.quic_ca.clone(),
+            quic_standby_port: self.quic_standby_port,
+            quic_standby: self
+                .quic_standby
+                .as_deref()
+                .map(proxy_client::cli_config::quic_standby_table)
+                .unwrap_or_default(),
             endpoint_dns: self.endpoint_dns.as_ref().map(|spec| {
                 spec.split(',')
                     .map(str::trim)
@@ -164,6 +176,8 @@ impl Cli {
         self.controller_port.is_some()
             || self.transport.is_some()
             || self.quic_ca.is_some()
+            || self.quic_standby_port.is_some()
+            || self.quic_standby.is_some()
             || self.endpoint_dns.is_some()
             || self.server_host.is_some()
             || self.server_port.is_some()
@@ -311,7 +325,7 @@ async fn main() -> Result<()> {
     if let Some(ca) = cli.quic_ca.as_ref().or(config.quic_ca.as_ref()) {
         proxy_core::quic::configure_trust(Some(ca))?;
     }
-    let (server_host, selected_server_port) = match server_host {
+    let resolved_endpoint = match server_host {
         Some(host) => {
             let mut endpoint = proxy_core::upstream::UpstreamAddress::from_host(
                 &host,
@@ -327,8 +341,30 @@ async fn main() -> Result<()> {
                     _ => return Err(anyhow!("transport must be tcp or quic")),
                 };
             }
-            (Some(endpoint.qualified_host()), Some(endpoint.port))
+            Some(endpoint)
         }
+        None => None,
+    };
+    let env_quic_standby = match std::env::var("PROXY_QUIC_STANDBY") {
+        Ok(val) => Some(val),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("PROXY_QUIC_STANDBY must be valid UTF-8");
+        }
+    };
+    let standby_rules = resolve_quic_standby_rules(
+        resolved_endpoint.as_ref(),
+        cli.quic_standby_port,
+        config.quic_standby_port,
+        cli.quic_standby.as_deref(),
+        &config.quic_standby,
+        env_quic_standby.as_deref(),
+    )?;
+    if !standby_rules.is_empty() || cli.quic_standby.is_some() || env_quic_standby.is_some() {
+        proxy_core::quic::configure_standby(standby_rules)?;
+    }
+    let (server_host, selected_server_port) = match resolved_endpoint {
+        Some(endpoint) => (Some(endpoint.qualified_host()), Some(endpoint.port)),
         None => (None, None),
     };
 
@@ -591,11 +627,7 @@ async fn main() -> Result<()> {
             .with_udp_enabled(enable_udp)
             .with_udp_direct_fallback(tun_udp_direct_fallback)
             .with_fake_ip(cli.tun_fake_ip.or(config.tun_fake_ip).unwrap_or(false))
-            .with_dns_server(
-                cli.tun_dns_server
-                    .or(config.tun_dns_server)
-                    .unwrap_or(proxy_client::client::tun::DEFAULT_TUN_DNS_SERVER),
-            )
+            .with_dns_server_override(cli.tun_dns_server.or(config.tun_dns_server))
             .with_virtual_dns_state(virtual_dns);
         Some(match tun_endpoint {
             Some((host, port)) => config.with_remote_endpoint(host, port),
