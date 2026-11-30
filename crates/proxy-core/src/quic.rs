@@ -51,6 +51,10 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// keep-alive never pings on behalf of an idle client.
 const POOL_LINGER: Duration = Duration::from_secs(30);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a probe waits for the primary once the standby has answered. A
+/// primary that rejects this client does so within a handshake, about when
+/// the standby answers; one that stays silent is what the standby is for.
+const PROBE_PRIMARY_GRACE: Duration = Duration::from_millis(300);
 const AUTH_FAILED: VarInt = VarInt::from_u32(2);
 
 fn transport(
@@ -686,6 +690,9 @@ async fn run_inflight_dial(
         entry: &entry,
         dial: &dial,
     };
+    // Probes dial too; only a session's dial is counted, so that the standby
+    // count keeps meaning failover.
+    selector::record_dial(spec.ingress);
     let outcome = tokio::select! {
         biased;
         _ = dial.cancel.cancelled() => return,
@@ -1306,10 +1313,11 @@ async fn dial_or_checkout_until(
 /// Confirm that an authenticated peer answers, without opening a session.
 /// A pooled connection cannot prove this: opening a stream on it is local.
 ///
-/// A node with a standby ingress answers if either ingress does. Both are
-/// dialed at once, so a silent primary does not use up the caller's own
-/// timeout before the standby is tried, and the probe leaves the preference
-/// of new sessions alone.
+/// A node with a standby ingress is dialed on both at once, so a silent
+/// primary does not use up the caller's own timeout before the standby is
+/// tried. It answers if either ingress does, unless the primary rejects this
+/// client: sessions stop at that rejection, so the node is not usable. The
+/// probe leaves the preference of new sessions alone.
 pub async fn probe(host: &str, port: u16) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let addresses =
@@ -1357,27 +1365,46 @@ pub async fn probe(host: &str, port: u16) -> io::Result<()> {
     let primary = dial(Ingress::Primary, port);
     let standby = dial(Ingress::Standby, standby_port.get());
     tokio::pin!(primary, standby);
-    let (mut primary_error, mut standby_error) = (None, None);
+    let mut primary_error = None;
+    let mut standby_result = None;
+    // Once the standby has answered, how long a primary that has not may
+    // still reject.
+    let mut primary_grace = None;
     loop {
+        let grace = primary_grace;
+        let grace_over = async move {
+            match grace {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            biased;
             result = &mut primary, if primary_error.is_none() => match result {
                 Ok(()) => return Ok(()),
+                Err(error) if !error.kind.is_retryable() => return Err(error.into_io_error()),
                 Err(error) => primary_error = Some(error),
             },
-            result = &mut standby, if standby_error.is_none() => match result {
-                Ok(()) => return Ok(()),
-                Err(error) => standby_error = Some(error),
+            result = &mut standby, if standby_result.is_none() => {
+                if result.is_ok() {
+                    primary_grace = Some(Instant::now() + PROBE_PRIMARY_GRACE);
+                }
+                standby_result = Some(result);
             },
+            () = grace_over => return Ok(()),
         }
-        if let (Some(primary), Some(standby)) = (&primary_error, &standby_error) {
-            // A rejection names what has to be fixed; otherwise the standby,
-            // which a session would have tried last, says why none got through.
-            let final_is_standby = primary.kind.is_retryable();
-            return Err(selector::dual_failure_error(
-                primary.clone(),
-                standby.clone(),
-                final_is_standby,
-            ));
+        match (&primary_error, &standby_result) {
+            (Some(_), Some(Ok(()))) => return Ok(()),
+            // The standby, which a session would have tried last, says why
+            // none got through.
+            (Some(primary), Some(Err(standby))) => {
+                return Err(selector::dual_failure_error(
+                    primary.clone(),
+                    standby.clone(),
+                    true,
+                ));
+            }
+            (None, _) | (_, None) => {}
         }
     }
 }
@@ -1395,7 +1422,6 @@ async fn dial_shared(
         .acquire()
         .await
         .map_err(|err| SharedDialError::from_io(FailureKind::Unreachable, io::Error::other(err)))?;
-    selector::record_dial(ingress);
     let started = Instant::now();
     // TCP's staggered, family-interleaved race; no application data is sent
     // until a handshake has won. The first rejection is kept: it describes the

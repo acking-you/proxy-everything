@@ -196,9 +196,11 @@ buffer is 4 MiB. Unidirectional streams and datagrams are disabled.
 
 **Health probes.** Relay health checks of `quic://` targets dial and
 authenticate a fresh connection, then close it. A node with a standby is
-dialed on both ingresses at once and is healthy if either answers: the relay
-gives a check three seconds, less than a session waits on a silent primary.
-A probe does not change which ingress new sessions prefer. Opening a stream on a pooled
+dialed on both ingresses at once: the relay gives a check three seconds, less
+than a session waits on a silent primary. It is healthy if either answers,
+unless the primary rejects the client's certificate check or key, which also
+ends every session. A probe does not change which ingress new sessions
+prefer and is not counted in the dial statistics. Opening a stream on a pooled
 connection would succeed locally and prove nothing.
 
 **Shutdown.** Stopping the client or server closes its connections and waits
