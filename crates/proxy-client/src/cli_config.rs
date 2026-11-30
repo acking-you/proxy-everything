@@ -459,7 +459,12 @@ pub fn resolve_quic_standby_rules(
         merged.insert((rule.host().to_owned(), rule.primary_port().get()), rule);
     };
 
-    if let Some(standby_port) = config_standby_port {
+    // A rollback discards the file's port unread: it may be a rollback to
+    // TCP, which that port would be refused for.
+    let rollback = cli_standby.is_some_and(|raw| raw.trim().is_empty());
+    if let Some(standby_port) = config_standby_port
+        && !rollback
+    {
         insert(&mut merged, endpoint_rule(standby_port)?);
     }
 
@@ -572,8 +577,22 @@ mod quic_standby_config_tests {
             resolve(None, Some("west.example:10811=10900")),
             [("west.example".to_owned(), 10900)]
         );
-        // Rollback also disables the port the file configures.
+        // Rollback also disables the port the file configures, including
+        // when it goes back to TCP, where that port alone is an error.
         assert!(resolve(None, Some("")).is_empty());
+        let tcp = UpstreamAddress::parse("west.example:1081").unwrap();
+        let file_port_over_tcp = |cli_rules| {
+            resolve_quic_standby_rules(
+                Some(&tcp),
+                None,
+                Some(10815),
+                cli_rules,
+                &BTreeMap::new(),
+                None,
+            )
+        };
+        assert!(file_port_over_tcp(None).is_err());
+        assert!(file_port_over_tcp(Some("")).unwrap().is_empty());
         assert_eq!(
             resolve(Some(10816), Some("")),
             [("west.example".to_owned(), 10816)]

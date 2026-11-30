@@ -13,6 +13,7 @@ use arc_swap::ArcSwapOption;
 use moka::sync::Cache;
 use parking_lot::Mutex;
 use rand::RngExt;
+use snafu::Snafu;
 use tokio::time::Instant;
 
 use crate::upstream::{Carrier, UpstreamAddress};
@@ -156,22 +157,11 @@ impl StandbyRule {
 }
 
 /// Names the entry of a rule list that did not parse.
-#[derive(Debug)]
+#[derive(Debug, Snafu)]
+#[snafu(display("invalid QUIC standby rule `{entry}`"))]
 struct RuleError {
     entry: Box<str>,
     source: io::Error,
-}
-
-impl fmt::Display for RuleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid QUIC standby rule `{}`", self.entry)
-    }
-}
-
-impl StdError for RuleError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(&self.source)
-    }
 }
 
 fn build_standby_map(
