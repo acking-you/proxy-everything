@@ -867,11 +867,11 @@ impl Credential {
 /// stream or payload is never retried; a failed dial sends no application byte,
 /// so it is retried once against refreshed DNS within the shared acquisition deadline.
 pub async fn connect(host: &str, port: u16) -> io::Result<QuicStream> {
+    // The endpoint lookup has a budget of its own, which a strict DNS policy
+    // can spend in full. Inside the acquisition deadline it would take the
+    // time the second ingress is promised.
+    let addresses = crate::transport::resolve_endpoint_addresses(host).await?;
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let addresses =
-        tokio::time::timeout_at(deadline, crate::transport::resolve_host_addresses(host))
-            .await
-            .map_err(|_| SharedDialError::timeout().into_io_error())??;
     match connect_addresses_until(host, port, &addresses, deadline).await {
         // A cached address can also have been reassigned to a peer that fails
         // TLS, so only a rejected key rules out stale DNS.
@@ -880,9 +880,11 @@ pub async fn connect(host: &str, port: u16) -> io::Result<QuicStream> {
                 && host.parse::<IpAddr>().is_err()
                 && Instant::now() < deadline =>
         {
-            let Ok(refreshed) =
-                tokio::time::timeout_at(deadline, crate::transport::refresh_host_addresses(host))
-                    .await
+            let Ok(refreshed) = tokio::time::timeout_at(
+                deadline,
+                crate::transport::refresh_endpoint_addresses(host),
+            )
+            .await
             else {
                 return Err(error);
             };
@@ -1319,11 +1321,11 @@ async fn dial_or_checkout_until(
 /// client: sessions stop at that rejection, so the node is not usable. The
 /// probe leaves the preference of new sessions alone.
 pub async fn probe(host: &str, port: u16) -> io::Result<()> {
+    // The endpoint lookup has a budget of its own, which a strict DNS policy
+    // can spend in full. Inside the acquisition deadline it would take the
+    // time the second ingress is promised.
+    let addresses = crate::transport::resolve_endpoint_addresses(host).await?;
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let addresses =
-        tokio::time::timeout_at(deadline, crate::transport::resolve_host_addresses(host))
-            .await
-            .map_err(|_| SharedDialError::timeout().into_io_error())??;
     let trust = trust()?;
     let standby_table = selector::standby()?;
     let credential = Credential::snapshot();

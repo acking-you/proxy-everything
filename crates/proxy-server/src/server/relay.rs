@@ -11,7 +11,6 @@ use proxy_core::relay::{
     ExternalProxyTarget, LoadBalanceAlgo, LoadBalancer, RelayConfig, RelayRoute, RelayStatus,
     ResolvedTarget, UpstreamTarget, create_balancer,
 };
-use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 const HEALTHY_PING_INTERVAL: Duration = Duration::from_secs(60 * 3);
@@ -312,19 +311,36 @@ impl RelayManager {
     }
 }
 
+/// Resolves a target's name before its ping is timed.
+///
+/// Name resolution has its own budget, and a strict endpoint DNS policy with
+/// an unreachable resolver spends more of it than [`PING_TIMEOUT`]. Inside the
+/// ping that lookup would be cancelled every time and never cached, leaving
+/// the target unhealthy with no session to resolve it either. The answer is
+/// cached, so the timed ping measures only the target.
+async fn resolves(host: &str) -> bool {
+    proxy_core::transport::resolve_endpoint_addresses(host)
+        .await
+        .is_ok()
+}
+
 async fn ping_target(target: &proxy_core::relay::TargetStatus) -> bool {
     if let Ok(endpoint) = proxy_core::upstream::UpstreamAddress::parse(&target.addr) {
-        return matches!(
-            tokio::time::timeout(PING_TIMEOUT, endpoint.probe()).await,
-            Ok(Ok(()))
-        );
+        return resolves(&endpoint.host).await
+            && matches!(
+                tokio::time::timeout(PING_TIMEOUT, endpoint.probe()).await,
+                Ok(Ok(()))
+            );
     }
     let Ok(proxy) = ExternalProxyTarget::parse(&target.addr) else {
         return false;
     };
+    if !resolves(&proxy.host).await {
+        return false;
+    }
     let result = tokio::time::timeout(
         PING_TIMEOUT,
-        TcpStream::connect((proxy.host.as_str(), proxy.port)),
+        proxy_core::transport::connect_tcp_endpoint(&proxy.host, proxy.port),
     )
     .await;
     match result {

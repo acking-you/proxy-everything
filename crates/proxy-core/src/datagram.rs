@@ -408,7 +408,7 @@ async fn create_socks5_datagram_relay_inner(
         "starting upstream SOCKS5 UDP ASSOCIATE handshake"
     );
 
-    let mut control = crate::transport::get_tcp_stream(
+    let mut control = crate::transport::get_tcp_endpoint_stream(
         proxy.host.as_str(),
         proxy.port,
         "connect SOCKS5 UDP upstream",
@@ -820,7 +820,17 @@ async fn resolve_relay_address(
     control_peer: Option<SocketAddr>,
     local_udp_addr: SocketAddr,
 ) -> crate::Result<SocketAddr> {
-    let mut candidates = address.resolve().await?;
+    let mut candidates = match address {
+        DatagramAddress::Ip(_) => address.resolve().await?,
+        // The relay is part of the external proxy, so its name is resolved
+        // the way the proxy's own name was.
+        DatagramAddress::Domain(host, port) => crate::transport::resolve_endpoint_addresses(host)
+            .await
+            .map_err(|source| upstream_io("resolve the SOCKS5 UDP relay", source))?
+            .iter()
+            .map(|address| SocketAddr::new(*address, *port))
+            .collect(),
+    };
     for candidate in &mut candidates {
         if candidate.ip().is_unspecified()
             && let Some(peer) = control_peer
