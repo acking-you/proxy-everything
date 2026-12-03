@@ -1,8 +1,9 @@
 # Releasing
 
 Native binaries and libraries are built here; the apps are built in
-`Proxy-UI/Proxy-UI-Flutter`. Tags, pushes and remote releases are the
-maintainer's call. Local packaging and verification rules are in
+`Proxy-UI/Proxy-UI-Flutter`. For a new public release, merge the Flutter change to `main`, pin that merged
+commit in the native PR, and merge the native PR to `dev`. Run the two
+workflows below in order. Local packaging and verification rules are in
 [AGENTS.md](../AGENTS.md#releases-and-packaging).
 
 ## 1. Native artifacts
@@ -23,7 +24,9 @@ Dispatch `ui/flutter/.github/workflows/build.yaml` from `main` in
 `Proxy-UI/Proxy-UI-Flutter` with the native `lib_version`, a new UI
 `release_tag`, and `create_release=true`. The workflow checks native input
 hashes before building the desktop and Android packages. The publication job
-verifies the package matrix and signs the shared Ed25519 update manifest.
+verifies the universal macOS DMG, Windows x64 installer and portable ZIP,
+Linux x64 archive and three Android APKs, then signs the shared Ed25519
+update manifest. Check both public releases, source commits and asset hashes.
 
 ## 3. Android signing and updates
 
@@ -48,4 +51,5 @@ build number. Each APK must have a greater effective code than the installed
 APK for that ABI to upgrade in place. The workflow checks the certificate,
 package, native library, ABI, version name and effective version code.
 
-iOS packages are built and signed locally.
+The native CI matrix includes iOS static libraries. For an iOS app delivery,
+build and sign the IPA locally as described in [iOS development](ios-development.md).

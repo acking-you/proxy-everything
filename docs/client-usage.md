@@ -10,7 +10,7 @@ To connect individual applications, run `http-proxy-cli --local-only -s <server-
 
 On the Windows, Linux and standalone macOS dashboards, open **Local proxy → ⋮ → Start local port only**. Your next ordinary connection uses the saved LAN and system proxy settings. Choose **Stop and restore network settings** to stop the current listener and TUN, wait for teardown and replay pending recovery records. The same menu works while disconnected.
 
-After an interrupted system-proxy session, run `http-proxy-cli --restore-system-settings` as the user who started it. This command exits after recovery. If another client still owns the settings, stop that client first. A failed restore keeps its record for retry. On macOS, the desktop app can request administrator access to restore TUN DNS. For a standalone CLI session started with `sudo`, use `sudo http-proxy-cli --restore-system-settings` to replay its record.
+After an interrupted system-proxy session, run `http-proxy-cli --restore-system-settings` as the user who started it. This command exits after recovery. If another client still owns the settings, stop that client first. A failed restore keeps its record for retry. On macOS, the desktop app can request administrator access to restore TUN DNS and the IPv4 forwarding setting. For a standalone CLI session started with `sudo`, use `sudo http-proxy-cli --restore-system-settings` to replay its record.
 
 ## CLI Options
 

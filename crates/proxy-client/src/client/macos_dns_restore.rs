@@ -1,19 +1,6 @@
-//! Crash-safe restore point for the macOS network settings TUN mode changes.
-//!
-//! Enabling TUN repoints the primary service's DNS and `/etc/resolv.conf` at the
-//! tunnel gateway. Ordinary teardown puts both back, and losing the control
-//! socket makes the helper do the same, so the ordinary paths are covered.
-//!
-//! What is not covered is the helper dying without running any code: `kill -9`,
-//! a panic in a signal-unsafe place, or power loss. The machine is then left
-//! resolving through a gateway that no longer exists, which looks exactly like
-//! "the network is broken" to the user and cannot be repaired by restarting the
-//! application, because nothing remembers what the settings used to be.
-//!
-//! The root CLI and privileged helper share a locked restore record under
-//! `/private/var/db`. Both record the physical service before setup and
-//! clear the record after restoring the service and resolver file. Explicit
-//! recovery can replay a record left by an interrupted process.
+//! Restore the service DNS, resolver file and IPv4 forwarding setting changed
+//! by macOS TUN setup. The root CLI and privileged helper share a locked
+//! record that survives a worker exit or a failed restore.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -45,6 +32,9 @@ pub struct DnsRestorePoint {
     pub servers: Option<Vec<String>>,
     /// Previous `/etc/resolv.conf` bytes, when it could be read.
     pub resolv_conf: Option<Vec<u8>>,
+    /// Older DNS-only records did not capture the kernel forwarding flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_forwarding: Option<bool>,
 }
 
 impl DnsRestorePoint {
@@ -61,42 +51,29 @@ impl DnsRestorePoint {
         Ok(())
     }
 
-    /// Capture the current DNS configuration of the primary network service.
-    ///
-    /// Returns `None` when the primary service cannot be determined, or when the
-    /// live configuration is already a tunnel resolver. Recording the latter
-    /// would be worse than recording nothing: a "restore" to the tunnel gateway
-    /// leaves the user exactly as broken, while an absent record at least lets a
-    /// later clean teardown or a manual DHCP reset take effect.
-    ///
-    /// This is reachable in practice — a previous session that failed to restore,
-    /// or another VPN owning the resolver — so it is a real case, not a
-    /// theoretical one.
+    /// Capture the physical service before tun2proxy changes its settings.
     pub fn capture() -> Option<Self> {
         let service_id = primary_service_id()?;
         let service_name = service_name(&service_id)?;
         let servers = configured_dns_servers(&service_name).ok()?;
-        if let Some(servers) = &servers
-            && servers.iter().any(|server| is_tunnel_resolver(server))
-        {
-            log::warn!(
-                "not recording a DNS restore point: the live resolvers {servers:?} are already a \
-                 tunnel gateway"
-            );
-            return None;
-        }
         let resolv_conf = Some(std::fs::read(RESOLV_CONF).ok()?);
         Some(Self {
             service_id,
             service_name: Some(service_name),
             servers,
             resolv_conf,
+            ipv4_forwarding: Some(ipv4_forwarding().ok()?),
         })
     }
 
-    /// Replay each changed DNS setting independently. macOS can restore the
-    /// service while the generated resolver file still points at the tunnel.
     pub fn apply(&self) -> io::Result<()> {
+        // Try both even when one setting fails. The journal remains retryable.
+        let dns = self.restore_dns();
+        let forwarding = self.ipv4_forwarding.map(restore_forwarding).transpose();
+        dns.and(forwarding.map(|_| ()))
+    }
+
+    fn restore_dns(&self) -> io::Result<()> {
         // Resolve the recorded service again because it may have been renamed
         // or another service may have become primary since capture.
         let service_name = service_name(&self.service_id)
@@ -115,10 +92,12 @@ impl DnsRestorePoint {
             run_networksetup(&arguments)?;
         }
 
-        if let Some(contents) = &self.resolv_conf
-            && std::fs::read(RESOLV_CONF)? != *contents
-        {
-            std::fs::write(RESOLV_CONF, contents)?;
+        if let Some(contents) = &self.resolv_conf {
+            match std::fs::read(RESOLV_CONF) {
+                Ok(current) if current == *contents => {}
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => std::fs::write(RESOLV_CONF, contents)?,
+            }
         }
         Ok(())
     }
@@ -173,9 +152,9 @@ fn restore_legacy(uid: Uid) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Routes have finished teardown. Only the recorded DNS settings need another attempt.
+/// Routes have finished teardown. Only the recorded network settings need another attempt.
 #[derive(Debug, snafu::Snafu)]
-#[snafu(display("DNS restoration pending: {source}"))]
+#[snafu(display("Network settings restoration pending: {source}"))]
 pub struct PendingDnsRestore {
     pub source: io::Error,
 }
@@ -212,6 +191,7 @@ impl DnsJournal {
 
     pub fn begin() -> io::Result<Self> {
         let journal = Self::system_lock()?;
+        tun2proxy::validate_macos_capture_routes()?;
         journal.restore()?;
         DnsRestorePoint::capture()
             .ok_or_else(|| {
@@ -244,22 +224,35 @@ pub fn recover(uid: Uid) -> io::Result<bool> {
     Ok(restore_legacy(uid)? || current)
 }
 
-/// The TUN subnet `tproxy-config` assigns, as its first three octets.
-///
-/// Mirrors `tproxy_config::TUN_IPV4` (`10.0.0.33`) and `TUN_GATEWAY`
-/// (`10.0.0.1`). Duplicated rather than depended upon: this crate does not link
-/// `tproxy-config`, and pulling it in for two constants is not worth it. The
-/// values are part of that crate's public API and have been stable across it.
-const TUN_SUBNET_PREFIX: [u8; 3] = [10, 0, 0];
+fn ipv4_forwarding() -> io::Result<bool> {
+    match run_capture("/usr/sbin/sysctl", &["-n", "net.inet.ip.forwarding"])
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => Err(io::Error::other("cannot read net.inet.ip.forwarding")),
+    }
+}
 
-/// Whether `server` is the TUN gateway rather than a real resolver.
-///
-/// Anything inside the tunnel's own subnet counts: the gateway is what TUN setup
-/// installs, and a resolver there is only reachable while the tunnel is up.
-fn is_tunnel_resolver(server: &str) -> bool {
-    match server.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(address)) => address.octets()[..3] == TUN_SUBNET_PREFIX,
-        _ => false,
+fn restore_forwarding(enabled: bool) -> io::Result<()> {
+    if ipv4_forwarding()? == enabled {
+        return Ok(());
+    }
+    let setting = if enabled {
+        "net.inet.ip.forwarding=1"
+    } else {
+        "net.inet.ip.forwarding=0"
+    };
+    if std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-w", setting])
+        .output()?
+        .status
+        .success()
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other("cannot restore net.inet.ip.forwarding"))
     }
 }
 
@@ -388,6 +381,7 @@ mod tests {
             service_name: Some("Wi-Fi".to_string()),
             servers: Some(vec!["192.168.1.1".to_string()]),
             resolv_conf: Some(b"nameserver 192.168.1.1\n".to_vec()),
+            ipv4_forwarding: Some(false),
         }
     }
 
@@ -405,23 +399,13 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"damaged");
     }
 
-    /// A tunnel gateway must never be recorded as the value to restore, or the
-    /// "recovery" would reinstate the broken state.
     #[test]
-    fn tunnel_resolvers_are_recognized() {
-        assert!(is_tunnel_resolver("10.0.0.1"), "the TUN gateway");
-        assert!(is_tunnel_resolver("10.0.0.33"), "the TUN interface address");
-        assert!(
-            is_tunnel_resolver("10.0.0.53"),
-            "anything in the TUN subnet"
-        );
-        assert!(!is_tunnel_resolver("192.168.1.1"));
-        assert!(!is_tunnel_resolver("8.8.8.8"));
-        assert!(
-            !is_tunnel_resolver("10.1.0.1"),
-            "a different 10/8 subnet is a real resolver"
-        );
-        assert!(!is_tunnel_resolver("not-an-address"));
+    fn old_dns_record_preserves_private_resolvers_without_touching_forwarding() {
+        let record: DnsRestorePoint =
+            serde_json::from_str(r#"{"service_id":"id","servers":["10.0.0.1","10.0.0.53"]}"#)
+                .unwrap();
+        assert_eq!(record.servers.unwrap(), ["10.0.0.1", "10.0.0.53"]);
+        assert_eq!(record.ipv4_forwarding, None);
     }
 
     /// The live capture must describe this machine, so a restore can act on it.
@@ -429,8 +413,7 @@ mod tests {
     #[test]
     fn capture_describes_the_primary_service() {
         let Some(captured) = DnsRestorePoint::capture() else {
-            // Either no primary service, or DNS is currently a tunnel gateway —
-            // both are refusals by design, so there is nothing to assert.
+            // Offline hosts have no primary service.
             return;
         };
         assert!(!captured.service_id.is_empty());
@@ -445,9 +428,9 @@ mod tests {
             configured_dns_servers(captured.service_name.as_deref().unwrap()).unwrap(),
             captured.servers
         );
-        // And it must never be the thing we are protecting against.
-        if let Some(servers) = &captured.servers {
-            assert!(!servers.iter().any(|server| is_tunnel_resolver(server)));
-        }
+        assert_eq!(
+            captured.ipv4_forwarding.unwrap(),
+            ipv4_forwarding().unwrap()
+        );
     }
 }

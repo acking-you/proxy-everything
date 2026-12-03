@@ -16,13 +16,9 @@ mod platform;
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
-enum Record {
-    Current(Saved<platform::Snapshot>),
+enum Record<T> {
+    Current { platform_proxy: T },
     Legacy(legacy::LegacyRestorePoint),
-}
-#[derive(Deserialize, Serialize)]
-struct Saved<T> {
-    platform_proxy: T,
 }
 
 struct Journal {
@@ -47,8 +43,10 @@ impl Journal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             result => result?,
         };
-        match serde_json::from_slice(&bytes).context("read saved system proxy settings")? {
-            Record::Current(saved) => saved.platform_proxy.restore()?,
+        match serde_json::from_slice::<Record<platform::Snapshot>>(&bytes)
+            .context("read saved system proxy settings")?
+        {
+            Record::Current { platform_proxy } => platform_proxy.restore()?,
             Record::Legacy(snapshot) => snapshot.apply()?,
         }
         fs::remove_file(&self.path)?;
@@ -61,7 +59,7 @@ impl Journal {
         )?;
         serde_json::to_writer(
             &mut tmp,
-            &Saved {
+            &Record::Current {
                 platform_proxy: snapshot,
             },
         )?;

@@ -856,7 +856,7 @@ pub async fn run_with_ready(
     let result = run_with_ready_inner(local_port, config, shutdown_token, ready, None).await;
     #[cfg(target_os = "macos")]
     if let Err(source) = journal.restore() {
-        // Keep a route teardown failure terminal. A DNS-only failure can be
+        // Keep a route teardown failure terminal. A journaled settings failure can be
         // retried from the journal after the privileged worker exits.
         if result.as_ref().is_err_and(|e| {
             e.get_ref()

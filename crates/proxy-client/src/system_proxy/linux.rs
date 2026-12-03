@@ -83,23 +83,41 @@ fn kde_tool(write: bool, kde6: bool) -> &'static str {
 }
 impl Snapshot {
     pub(super) fn capture() -> Result<Self> {
-        // GIO is the runtime backing the gsettings executable used below.
-        let gio = unsafe { Library::new("libgio-2.0.so.0") }?;
+        let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .split(':')
+            .any(|d| d == "KDE");
+        // Plasma can run without the optional GNOME schemas. Configure GTK
+        // applications too when their settings backend is installed.
+        let has_gnome = if is_kde {
+            match run("gsettings", &["list-schemas"]) {
+                Ok(schemas) => schemas.lines().any(|schema| schema == ROOT),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    false
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            true
+        };
         let mut gnome = Vec::new();
-        for (schema, key) in gnome_keys() {
-            ensure!(
-                run("gsettings", &["writable", &schema, key])? == "true",
-                "system proxy key is read-only"
-            );
-            gnome.push(user_value(&gio, &schema, key)?);
+        if has_gnome {
+            let gio = unsafe { Library::new("libgio-2.0.so.0") }?;
+            for (schema, key) in gnome_keys() {
+                ensure!(
+                    run("gsettings", &["writable", &schema, key])? == "true",
+                    "system proxy key is read-only"
+                );
+                gnome.push(user_value(&gio, &schema, key)?);
+            }
         }
         let kde6 = std::env::var("KDE_SESSION_VERSION").as_deref() == Ok("6");
         let mut kde = None;
-        if std::env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .split(':')
-            .any(|d| d == "KDE")
-        {
+        if is_kde {
             let mut values = [const { None }; 4];
             for (slot, key) in values.iter_mut().zip(KDE_KEYS) {
                 let read = |default| {
@@ -129,7 +147,8 @@ impl Snapshot {
 
     fn apply(&self, port: Option<u16>) -> Result<()> {
         ensure!(
-            self.gnome.len() == gnome_keys().count(),
+            self.gnome.len() == gnome_keys().count()
+                || (self.gnome.is_empty() && self.kde.is_some()),
             "invalid GNOME proxy snapshot"
         );
         for ((schema, key), old) in gnome_keys().zip(&self.gnome) {

@@ -596,7 +596,9 @@ fn proxy_start_inner(
     let allow_lan = allow_lan && !local_only;
     // System-hosted tunnel builds must reject desktop capture even if an old
     // UI/config reaches FFI.
-    if cfg!(feature = "network-extension") && (enable_tun || config.set_system_proxy != 0) {
+    if cfg!(feature = "network-extension")
+        && (local_only || enable_tun || config.set_system_proxy != 0)
+    {
         return ProxyResult::InvalidParam;
     }
 
