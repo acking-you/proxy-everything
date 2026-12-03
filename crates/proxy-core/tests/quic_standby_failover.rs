@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{DualIngressHarness, FaultMode, SECRET};
+use common::{DualIngressHarness, ECHO_ONLY, FaultMode, REPORT_RECEIPTS, SECRET};
 use proxy_core::quic::{self, FailureKind, StandbyRule};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -133,8 +133,11 @@ async fn baseline_single_ingress_black_hole_and_healthy_comparison(logs: &LogCap
     let standby_port = harness.standby.port();
 
     // Warm single-port baseline: p50/p95 stream open and 8 MiB echo throughput.
-    let warm_root = quic::connect("localhost", primary_port).await.unwrap();
+    let mut warm_root = quic::connect("localhost", primary_port).await.unwrap();
     let _ = harness.connections_rx.recv().await.unwrap();
+    warm_root.write_all(&[ECHO_ONLY, 0x5a]).await.unwrap();
+    assert_eq!(warm_root.read_u8().await.unwrap(), 0x5a);
+    assert!(harness.received_rx.try_recv().is_err());
     let (single_p50_us, single_p95_us, single_mib_s) =
         measure_stream_latencies_and_throughput(primary_port).await;
     drop(warm_root);
@@ -168,7 +171,7 @@ async fn baseline_single_ingress_black_hole_and_healthy_comparison(logs: &LogCap
     quic::shutdown_clients().await;
     let mut original = quic::connect("localhost", primary_port).await.unwrap();
     let _old_server = harness.connections_rx.recv().await.unwrap();
-    original.write_u8(10).await.unwrap();
+    original.write_all(&[REPORT_RECEIPTS, 10]).await.unwrap();
     assert_eq!(original.read_u8().await.unwrap(), 10);
     assert_eq!(harness.received_rx.recv().await, Some(10));
 
@@ -233,6 +236,7 @@ async fn cold_start_and_active_stream_failover_with_flapping_and_rollback(logs: 
          {cold_acquire:?}"
     );
     let marker = b"SENSITIVE_PAYLOAD_MARKER:https://secret-origin.example/private";
+    cold_stream.write_u8(ECHO_ONLY).await.unwrap();
     cold_stream.write_all(marker).await.unwrap();
     let mut echoed = vec![0u8; marker.len()];
     cold_stream.read_exact(&mut echoed).await.unwrap();
@@ -273,7 +277,10 @@ async fn cold_start_and_active_stream_failover_with_flapping_and_rollback(logs: 
     let mut recovered_primary = quic::connect("localhost", primary_port).await.unwrap();
     let _primary_server = harness.connections_rx.recv().await.unwrap();
     assert_eq!(recovered_primary.peer_addr().port(), primary_port);
-    recovered_primary.write_u8(21).await.unwrap();
+    recovered_primary
+        .write_all(&[REPORT_RECEIPTS, 21])
+        .await
+        .unwrap();
     assert_eq!(recovered_primary.read_u8().await.unwrap(), 21);
     assert_eq!(harness.received_rx.recv().await, Some(21));
 
@@ -308,7 +315,10 @@ async fn cold_start_and_active_stream_failover_with_flapping_and_rollback(logs: 
             standby_replacement.connection_id()
         );
     }
-    standby_replacement.write_u8(23).await.unwrap();
+    standby_replacement
+        .write_all(&[REPORT_RECEIPTS, 23])
+        .await
+        .unwrap();
     assert_eq!(standby_replacement.read_u8().await.unwrap(), 23);
     assert_eq!(harness.received_rx.recv().await, Some(23));
     println!(
@@ -361,7 +371,7 @@ async fn slow_backend_and_old_connection_primary_rescue(logs: &LogCapture) {
     let standby_before = quic::selector_stats().standby_dials;
     let mut slow_stream = quic::connect("localhost", slow_primary).await.unwrap();
     let _ = slow_harness.connections_rx.recv().await.unwrap();
-    slow_stream.write_u8(41).await.unwrap();
+    slow_stream.write_all(&[REPORT_RECEIPTS, 41]).await.unwrap();
     assert_eq!(slow_stream.read_u8().await.unwrap(), 41);
     assert_eq!(quic::selector_stats().standby_dials, standby_before);
     drop(slow_stream);
@@ -378,7 +388,7 @@ async fn slow_backend_and_old_connection_primary_rescue(logs: &LogCapture) {
 
     let mut original = quic::connect("localhost", primary_port).await.unwrap();
     let _old_server = harness.connections_rx.recv().await.unwrap();
-    original.write_u8(51).await.unwrap();
+    original.write_all(&[REPORT_RECEIPTS, 51]).await.unwrap();
     assert_eq!(original.read_u8().await.unwrap(), 51);
     assert_eq!(harness.received_rx.recv().await, Some(51));
 
@@ -400,7 +410,7 @@ async fn slow_backend_and_old_connection_primary_rescue(logs: &LogCapture) {
         "primary rescue after standby timeout must complete inside the 10s budget, got \
          {rescue_elapsed:?}"
     );
-    rescued.write_u8(53).await.unwrap();
+    rescued.write_all(&[REPORT_RECEIPTS, 53]).await.unwrap();
     assert_eq!(rescued.read_u8().await.unwrap(), 53);
     assert_eq!(harness.received_rx.recv().await, Some(53));
     println!("old-connection fault + standby down -> primary rescue={rescue_elapsed:?}");
@@ -418,7 +428,7 @@ async fn measure_stream_latencies_and_throughput(port: u16) -> (u64, u64, f64) {
         let t = Instant::now();
         let mut s = quic::connect("localhost", port).await.unwrap();
         samples_us.push(t.elapsed().as_micros() as u64);
-        s.write_all(b"ok").await.unwrap();
+        s.write_all(&[ECHO_ONLY, b'o', b'k']).await.unwrap();
         let mut pong = [0u8; 2];
         s.read_exact(&mut pong).await.unwrap();
         assert_eq!(&pong, b"ok");
@@ -430,6 +440,7 @@ async fn measure_stream_latencies_and_throughput(port: u16) -> (u64, u64, f64) {
     let total_bytes: usize = 4 * 1024 * 1024;
     let payload = vec![0x5au8; 64 * 1024];
     let mut stream = quic::connect("localhost", port).await.unwrap();
+    stream.write_u8(ECHO_ONLY).await.unwrap();
     let (mut recv, mut send) = tokio::io::split(&mut stream);
     let started = Instant::now();
     tokio::join!(
