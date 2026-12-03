@@ -55,6 +55,7 @@ pub struct ProxyHandle {
     pub(crate) runtime: Runtime,
     pub(crate) cancel_token: Option<CancellationToken>,
     pub(crate) drain: ListenerDrain,
+    local_only: bool,
     listener_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) running: Arc<AtomicBool>,
     pub(crate) local_port: u16,
@@ -87,14 +88,26 @@ struct TunOutboundPolicy {
 #[derive(Default)]
 struct TunLifecycle {
     cancel_token: Option<CancellationToken>,
-    stopped: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
-    failure: Option<String>,
+    stopped: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    failure: Option<io::Error>,
 }
 
 impl TunLifecycle {
     async fn stop(&mut self, timeout: Option<std::time::Duration>) -> Result<bool, String> {
+        #[cfg(target_os = "macos")]
+        if self
+            .failure
+            .as_ref()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|e| e.is::<proxy_client::client::macos_dns_restore::PendingDnsRestore>())
+        {
+            proxy_client::client::macos_tun::recover_dns()
+                .await
+                .map_err(|e| e.to_string())?;
+            self.failure = None;
+        }
         if let Some(error) = &self.failure {
-            return Err(error.clone());
+            return Err(error.to_string());
         }
         let active = self.cancel_token.is_some() || self.stopped.is_some();
         if let Some(token) = &self.cancel_token {
@@ -108,10 +121,13 @@ impl TunLifecycle {
                 None => stopped.await,
             };
             self.stopped = None;
-            if let Err(message) = result.unwrap_or_else(|_| {
-                Err("TUN worker ended without confirming route and DNS cleanup".to_string())
+            if let Err(error) = result.unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "TUN worker ended without confirming route and DNS cleanup",
+                ))
             }) {
-                self.failure = Some(message.clone());
+                let message = error.to_string();
+                self.failure = Some(error);
                 return Err(message);
             }
         }
@@ -139,6 +155,7 @@ pub extern "C" fn proxy_create() -> *mut ProxyHandle {
         runtime,
         cancel_token: None,
         drain: ListenerDrain::default(),
+        local_only: false,
         listener_task: None,
         running: Arc::new(AtomicBool::new(false)),
         local_port: 0,
@@ -181,6 +198,7 @@ pub unsafe extern "C" fn proxy_start(
         handle,
         config,
         StartOptions {
+            local_only: false,
             enable_udp: false,
             enable_tun: false,
             tun_udp_direct_fallback: true,
@@ -226,6 +244,7 @@ pub unsafe extern "C" fn proxy_start_v2(
         handle,
         &legacy_config,
         StartOptions {
+            local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: false,
             tun_udp_direct_fallback: true,
@@ -277,6 +296,7 @@ pub unsafe extern "C" fn proxy_start_v3(
         handle,
         &legacy_config,
         StartOptions {
+            local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
             tun_udp_direct_fallback: true,
@@ -326,6 +346,7 @@ pub unsafe extern "C" fn proxy_start_v4(
         handle,
         &legacy_config,
         StartOptions {
+            local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
             tun_udp_direct_fallback: config.tun_udp_direct_fallback != 0,
@@ -375,6 +396,7 @@ pub unsafe extern "C" fn proxy_start_v5(
         handle,
         &legacy_config,
         StartOptions {
+            local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
             tun_udp_direct_fallback: config.tun_udp_direct_fallback != 0,
@@ -404,7 +426,7 @@ pub unsafe extern "C" fn proxy_start_v7(
     else {
         return ProxyResult::InvalidParam;
     };
-    start_with_protocol(handle, &config.base, protocol, true)
+    start_with_protocol(handle, &config.base, protocol, true, false)
 }
 
 /// Start with an explicit TUN DNS policy. V1-V7 keep their historical Fake-IP behavior.
@@ -419,7 +441,14 @@ pub unsafe extern "C" fn proxy_start_v8(
     if handle.is_null() || config.is_null() {
         return ProxyResult::InvalidParam;
     }
-    let config = unsafe { &*config };
+    start_v8(handle, unsafe { &*config }, false)
+}
+
+pub(crate) fn start_v8(
+    handle: *mut ProxyHandle,
+    config: &ProxyConfigV8,
+    local_only: bool,
+) -> ProxyResult {
     let Ok(protocol) =
         proxy_core::secure_transport::WireProtocol::from_version(config.base.wire_protocol)
     else {
@@ -428,7 +457,13 @@ pub unsafe extern "C" fn proxy_start_v8(
     if !matches!(config.tun_fake_ip, 0 | 1) {
         return ProxyResult::InvalidParam;
     }
-    start_with_protocol(handle, &config.base.base, protocol, config.tun_fake_ip != 0)
+    start_with_protocol(
+        handle,
+        &config.base.base,
+        protocol,
+        config.tun_fake_ip != 0,
+        local_only,
+    )
 }
 
 /// Set the resolver IP used by the next TUN session before starting the proxy.
@@ -473,6 +508,7 @@ fn start_with_protocol(
     config: &ProxyConfigV5,
     protocol: proxy_core::secure_transport::WireProtocol,
     tun_fake_ip: bool,
+    local_only: bool,
 ) -> ProxyResult {
     let legacy_config = ProxyConfig {
         server_host: config.server_host,
@@ -494,6 +530,7 @@ fn start_with_protocol(
         handle,
         &legacy_config,
         StartOptions {
+            local_only,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
             tun_udp_direct_fallback: config.tun_udp_direct_fallback != 0,
@@ -530,6 +567,7 @@ fn parse_process_names(value: *const c_char) -> Result<Vec<String>, ProxyResult>
 }
 
 struct StartOptions {
+    local_only: bool,
     enable_udp: bool,
     enable_tun: bool,
     tun_udp_direct_fallback: bool,
@@ -545,6 +583,7 @@ fn proxy_start_inner(
     options: StartOptions,
 ) -> ProxyResult {
     let StartOptions {
+        local_only,
         enable_udp,
         enable_tun,
         tun_udp_direct_fallback,
@@ -553,9 +592,13 @@ fn proxy_start_inner(
         wire_protocol,
         tun_fake_ip,
     } = options;
+    let enable_tun = enable_tun && !local_only;
+    let allow_lan = allow_lan && !local_only;
     // System-hosted tunnel builds must reject desktop capture even if an old
     // UI/config reaches FFI.
-    if cfg!(feature = "network-extension") && (enable_tun || config.set_system_proxy != 0) {
+    if cfg!(feature = "network-extension")
+        && (local_only || enable_tun || config.set_system_proxy != 0)
+    {
         return ProxyResult::InvalidParam;
     }
 
@@ -569,7 +612,17 @@ fn proxy_start_inner(
         return ProxyResult::AlreadyRunning;
     }
 
-    if unsafe { proxy_stop(handle) } == ProxyResult::RuntimeError {
+    if local_only {
+        // A previous session keeps its token until all system cleanup succeeds.
+        // Starting a loopback listener must never perform that recovery implicitly.
+        if handle.cancel_token.is_some() {
+            record_error(
+                handle,
+                "Stop and restore the previous session before starting a local-only listener",
+            );
+            return ProxyResult::RuntimeError;
+        }
+    } else if unsafe { proxy_stop(handle) } == ProxyResult::RuntimeError {
         return ProxyResult::RuntimeError;
     }
 
@@ -616,7 +669,9 @@ fn proxy_start_inner(
             return ProxyResult::RuntimeError;
         }
     };
-    if let Some(cache_dir) = &cache_dir {
+    if let Some(cache_dir) = &cache_dir
+        && !local_only
+    {
         if let Err(error) = crate::disk_log::configure(&cache_dir.join("logs")) {
             send_log(
                 4,
@@ -640,6 +695,20 @@ fn proxy_start_inner(
         }
     }
 
+    let temporary_cache = match local_only.then(tempfile::tempdir).transpose() {
+        Ok(directory) => directory,
+        Err(error) => {
+            record_error(
+                handle,
+                &format!("Cannot create the temporary listener cache: {error}"),
+            );
+            return ProxyResult::RuntimeError;
+        }
+    };
+    let cache_dir = temporary_cache
+        .as_ref()
+        .map(|directory| directory.path().to_owned())
+        .or(cache_dir);
     if let Ok(mut stored) = handle.cache_dir.lock() {
         *stored = cache_dir.clone();
     }
@@ -648,7 +717,7 @@ fn proxy_start_inner(
     let local_port = config.local_port;
     let reverse_geo = config.reverse_geo != 0;
     let enable_auto_proxy = config.auto_proxy != 0;
-    let set_system_proxy = config.set_system_proxy != 0;
+    let set_system_proxy = !local_only && config.set_system_proxy != 0;
     let listen_host = local_listen_host(allow_lan);
 
     proxy_core::secure_transport::set_wire_protocol(wire_protocol);
@@ -734,6 +803,16 @@ fn proxy_start_inner(
         }
     };
 
+    let local_port = match listener.local_addr() {
+        Ok(address) => address.port(),
+        Err(error) => {
+            record_error(
+                handle,
+                &format!("Cannot read the bound listener address: {error}"),
+            );
+            return ProxyResult::RuntimeError;
+        }
+    };
     // Set system proxy only after local listener is confirmed available.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
@@ -790,7 +869,9 @@ fn proxy_start_inner(
     });
 
     // Spawn proxy task using existing client logic
+    handle.local_only = local_only;
     handle.listener_task = Some(handle.runtime.spawn(async move {
+        let _temporary_cache = temporary_cache;
         let connections = TaskTracker::new();
         tracing::info!(
             local_port,
@@ -823,7 +904,9 @@ fn proxy_start_inner(
         tun_running_cleanup.store(false, Ordering::Release);
         force_proxy_cleanup.store(false, Ordering::Release);
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if let Ok(mut guard) = system_proxy_cleanup.lock() {
+        if let Ok(mut guard) = system_proxy_cleanup.lock()
+            && guard.as_mut().is_none_or(|lease| lease.restore().is_ok())
+        {
             *guard = None;
         }
         running_flag.store(false, Ordering::SeqCst);
@@ -1033,6 +1116,13 @@ pub unsafe extern "C" fn proxy_start_tun(
     };
     let handle = unsafe { &*handle };
     clear_last_error(handle);
+    if handle.local_only {
+        record_error(
+            handle,
+            "Stop the local-only listener before enabling traffic capture",
+        );
+        return ProxyResult::InvalidParam;
+    }
     if !handle.running.load(Ordering::Acquire) || handle.local_port == 0 {
         record_error(
             handle,
@@ -1341,26 +1431,26 @@ where
 
         let result = runner(local_port, config, shutdown_token, Some(setup_sender)).await;
         let setup_succeeded = readiness_task.await.unwrap_or(false);
-        let cleanup_error = result
-            .as_ref()
-            .err()
-            .filter(|error| {
-                error.get_ref().is_some_and(|inner| {
-                    inner.is::<proxy_client::client::tun::TunNetworkTeardownError>()
-                })
+        let cleanup_failed = result.as_ref().is_err_and(|error| {
+            error.get_ref().is_some_and(|inner| {
+                #[cfg(target_os = "macos")]
+                if inner.is::<proxy_client::client::macos_dns_restore::PendingDnsRestore>() {
+                    return true;
+                }
+                inner.is::<proxy_client::client::tun::TunNetworkTeardownError>()
             })
-            .map(ToString::to_string);
+        });
         // A stop followed immediately by a new start can leave the old async
         // task finishing after the replacement has begun. Only the current
         // generation may clear shared state for loop prevention.
-        if cleanup_error.is_none() && generation_state.load(Ordering::Acquire) == generation {
+        if !cleanup_failed && generation_state.load(Ordering::Acquire) == generation {
             running.store(false, Ordering::Release);
             force_proxy.store(false, Ordering::Release);
             if let Ok(mut bypass) = bypass_cleanup.lock() {
                 *bypass = None;
             }
         }
-        match result {
+        match &result {
             Ok(sessions) => {
                 tracing::info!(
                     sessions_at_shutdown = sessions,
@@ -1379,7 +1469,11 @@ where
             }
             Err(error) => tracing::error!(%error, "TUN traffic capture setup failed"),
         }
-        let _ = stopped_sender.send(cleanup_error.map_or(Ok(()), Err));
+        let _ = stopped_sender.send(if cleanup_failed {
+            result.map(|_| ())
+        } else {
+            Ok(())
+        });
     });
 
     let readiness = handle
@@ -1512,9 +1606,9 @@ pub extern "C" fn proxy_is_elevated() -> c_int {
 ///
 /// `Drop` handles ordinary shutdown, but nothing runs when the process is
 /// killed from Task Manager, crashes, or is cut short by a logoff, and the
-/// machine is then left pointing at a listener that no longer exists. Call this
-/// once at startup, and from a Windows session-end handler where the UI thread
-/// may never be scheduled again.
+/// machine can be left pointing at a listener that no longer exists. Only an
+/// abandoned lease is replayed during recovery. On Windows this export also
+/// releases the process's own lease at session end.
 ///
 /// Returns 1 when leftover settings were restored, 0 otherwise. Safe to call
 /// repeatedly and when nothing was left behind.
@@ -1526,6 +1620,11 @@ pub extern "C" fn proxy_restore_system_proxy() -> c_int {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     {
+        // Older Windows runners use this export for WM_ENDSESSION too.
+        #[cfg(windows)]
+        if proxy_client::system_proxy::release_process_proxy().unwrap_or(false) {
+            return 1;
+        }
         let restored = proxy_client::cli_config::restore_orphaned_system_proxy();
         if restored {
             send_log(3, "Restored a system proxy left behind by a previous run");
@@ -1636,6 +1735,22 @@ pub unsafe extern "C" fn proxy_stop(handle: *mut ProxyHandle) -> ProxyResult {
         .block_on(proxy_core::quic::shutdown_clients());
     crate::disk_log::flush();
 
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let Ok(mut guard) = handle.system_proxy_guard.lock() else {
+            return ProxyResult::RuntimeError;
+        };
+        if let Some(lease) = guard.as_mut()
+            && let Err(error) = lease.restore()
+        {
+            record_error(
+                handle,
+                &format!("System proxy restoration pending: {error:#}"),
+            );
+            return ProxyResult::RuntimeError;
+        }
+        *guard = None;
+    }
     if handle.cancel_token.take().is_some() {
         handle.running.store(false, Ordering::SeqCst);
         handle.tun_running.store(false, Ordering::Release);
@@ -1648,14 +1763,6 @@ pub unsafe extern "C" fn proxy_stop(handle: *mut ProxyHandle) -> ProxyResult {
         }
         if let Ok(mut tun_bypass) = handle.tun_bypass.lock() {
             *tun_bypass = None;
-        }
-
-        // Clear system proxy guard to restore system proxy settings
-        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        {
-            if let Ok(mut guard) = handle.system_proxy_guard.lock() {
-                *guard = None;
-            }
         }
 
         if worker_failed {
@@ -1866,7 +1973,7 @@ mod tests {
             ..Default::default()
         };
         sender
-            .send(Err("route restoration failed".to_string()))
+            .send(Err(io::Error::other("route restoration failed")))
             .unwrap();
         assert_eq!(
             lifecycle.stop(None).await.unwrap_err(),

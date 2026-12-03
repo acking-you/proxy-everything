@@ -14,6 +14,11 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
+// Each test echo stream starts with a mode byte. QUIC read boundaries do not
+// identify receipt messages: even a multi-megabyte transfer can yield one byte.
+pub const ECHO_ONLY: u8 = 0;
+pub const REPORT_RECEIPTS: u8 = 1;
+
 pub const CERT: &[u8] = include_bytes!("../fixtures/quic-cert.pem");
 pub const KEY: &[u8] = include_bytes!("../fixtures/quic-key.pem");
 pub const SECRET: &str = "0123456789abcdef0123456789abcdef";
@@ -131,14 +136,22 @@ impl DualIngressHarness {
                                         let Ok(mut stream) = stream else { break };
                                         let received = received.clone();
                                         streams.spawn(async move {
+                                            let report_receipts = match stream.read_u8().await {
+                                                Ok(REPORT_RECEIPTS) => true,
+                                                Ok(ECHO_ONLY) => false,
+                                                Err(_) => return,
+                                                Ok(mode) => panic!("unknown echo stream mode {mode}"),
+                                            };
                                             let mut chunk = [0u8; 16384];
                                             while let Ok(n) = stream.read(&mut chunk).await {
                                                 if n == 0 {
                                                     let _ = stream.shutdown().await;
                                                     break;
                                                 }
-                                                if n == 1 {
-                                                    let _ = received.send(chunk[0]);
+                                                if report_receipts {
+                                                    for &byte in &chunk[..n] {
+                                                        let _ = received.send(byte);
+                                                    }
                                                 }
                                                 if !response_delay.is_zero() {
                                                     tokio::time::sleep(response_delay).await;

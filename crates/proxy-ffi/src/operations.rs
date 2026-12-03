@@ -30,6 +30,7 @@ enum Request {
         mtu: u16,
     },
     StopTun,
+    RestoreSystemSettings,
     Stop,
     Destroy,
     Latency {
@@ -120,6 +121,8 @@ struct StartConfig {
     secure_transport: bool,
     set_system_proxy: bool,
     allow_lan: bool,
+    #[serde(default)]
+    local_only: bool,
     /// How node hostnames are resolved: the text form, or its entries. A UI
     /// that sends none keeps the process policy: the last one a start or the
     /// `endpoint_dns` operation set, else `ENDPOINT_DNS`, else the default.
@@ -195,6 +198,7 @@ impl Request {
                 | Self::Socks5Endpoint { .. }
                 | Self::QuicEndpoints { .. }
                 | Self::HttpLatency { .. }
+                | Self::RestoreSystemSettings
                 | Self::ConfigureLogs { .. }
                 | Self::FlushLogs
                 | Self::SiteRules { .. }
@@ -388,7 +392,7 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 // Once nothing above can refuse the request, and before the
                 // proxy can dial the node.
                 apply_start_endpoint_dns(endpoint_dns);
-                crate::proxy_start_v8(handle, &ffi)
+                crate::handle::start_v8(handle, &ffi, config.local_only)
             }
             Request::SwitchUpstream {
                 server_host,
@@ -408,6 +412,22 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                     let _ = (tun_fd, mtu);
                     return Err("Android TUN is unavailable on this platform".into());
                 }
+            }
+            Request::RestoreSystemSettings => {
+                #[cfg(all(
+                    any(target_os = "macos", target_os = "windows", target_os = "linux"),
+                    not(feature = "network-extension")
+                ))]
+                return crate::runtime::control()
+                    .ok_or("control runtime unavailable")?
+                    .block_on(proxy_client::system_proxy::restore_system_settings())
+                    .map(|restored| json!({"restored": restored}))
+                    .map_err(|error| format!("{error:#}"));
+                #[cfg(not(all(
+                    any(target_os = "macos", target_os = "windows", target_os = "linux"),
+                    not(feature = "network-extension")
+                )))]
+                return Err("Desktop system recovery is unavailable in this build".into());
             }
             Request::StopTun => crate::proxy_stop_tun(handle),
             Request::Stop => crate::proxy_stop(handle),

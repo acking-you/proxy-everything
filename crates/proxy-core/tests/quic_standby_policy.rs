@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{CERT, DualIngressHarness, FaultMode, KEY, SECRET};
+use common::{CERT, DualIngressHarness, FaultMode, KEY, REPORT_RECEIPTS, SECRET};
 use proxy_core::config::runtime::set_secret_key;
 use proxy_core::quic::{self, AuthenticatedConnection, EndpointOwner, FailureKind, StandbyRule};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -90,7 +90,7 @@ async fn concurrent_coalescing_and_early_cancellation() {
             None => shared_conn_id = Some(stream.connection_id()),
             Some(expected) => assert_eq!(stream.connection_id(), expected),
         }
-        stream.write_u8(7).await.unwrap();
+        stream.write_all(&[REPORT_RECEIPTS, 7]).await.unwrap();
         assert_eq!(stream.read_u8().await.unwrap(), 7);
         let _ = harness.received_rx.recv().await;
     }
@@ -404,7 +404,7 @@ async fn both_ingresses_unreachable_bounded_dials_no_tcp_fallback_and_node_isola
         b_started.elapsed() < Duration::from_secs(1),
         "failure backoff on Node A must not throttle Node B"
     );
-    b_stream.write_u8(99).await.unwrap();
+    b_stream.write_all(&[REPORT_RECEIPTS, 99]).await.unwrap();
     assert_eq!(b_stream.read_u8().await.unwrap(), 99);
     assert_eq!(node_b.received_rx.recv().await, Some(99));
     drop(b_stream);

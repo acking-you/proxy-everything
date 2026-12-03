@@ -58,13 +58,14 @@ add the server as a node, and connect. Per-platform notes are in [client usage](
 Download `http-proxy-cli` from the [releases](https://github.com/acking-you/proxy-everything/releases):
 
 ```bash
+./http-proxy-cli -s YOUR_SERVER -c 7890 --local-only         # loopback listener for this run
 ./http-proxy-cli -s YOUR_SERVER -c 7890 --set-system-proxy   # TCP
 ./http-proxy-cli -s quic://YOUR_SERVER:10811 -c 7890         # QUIC
 ./http-proxy-cli -s YOUR_SERVER -c 7890 --tun                # capture all traffic (administrator)
 ./http-proxy-cli -s YOUR_SERVER -c 7890 --endpoint-dns encrypted   # resolve the server over DoH
 ```
 
-Without `--set-system-proxy`, point applications at `127.0.0.1:7890` (HTTP or
+With `--local-only`, point applications at `127.0.0.1:7890` (HTTP or
 SOCKS5). Options, TOML configuration, SOCKS5 UDP and TUN are covered in
 [client usage](docs/client-usage.md).
 

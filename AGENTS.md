@@ -176,15 +176,19 @@ cargo fmt --manifest-path deps/tun2proxy/Cargo.toml -- --check
 
 ## Releases and packaging
 
-Every package handed to a user is an upgradeable release, even for local
-testing. "Publish" means verified, versioned local artifacts unless the user
-explicitly asks for a tag, push or upload. The CI release flow is described in
-[docs/releasing.md](docs/releasing.md).
+A request to publish a new version authorizes the companion PRs, merges and
+GitHub Actions release workflows in [docs/releasing.md](docs/releasing.md).
+Publish the verified native release from `dev`, then the signed desktop and
+Android release from the Flutter repository's `main`. Follow both runs through
+publication and verify the downloadable assets and their manifests. A request
+for a local build or package stays local. Packages handed to a user for local
+testing also need an upgradeable version.
 
-Android releases use the dedicated `android-release` GitHub environment on
-the Flutter repository's `main` branch. iOS packages are built and signed
-locally. Use the approved Android signing key through that environment's
-secret and keep it out of source, logs and artifacts.
+CI produces the universal macOS DMG, Windows x64 installer and portable ZIP,
+Linux x64 archive and three signed Android APKs. Keep the established Android
+signing key in the dedicated `android-release` environment on Flutter `main`.
+CI also publishes native iOS libraries. Signed iOS apps use the separate
+local signing flow when requested.
 
 ### Android
 
@@ -244,8 +248,7 @@ fvm flutter build apk --release --target-platform android-arm64 --split-per-abi
 - Run the relevant Rust checks plus FVM analyze and tests before packaging. A
   successful compile alone is not release verification.
 - Never commit APKs, ZIPs, `ui/flutter/build/` or `ui/flutter/native/`.
-- Never tag, push, create a remote release or upload artifacts unless the user
-  explicitly asks for that action.
+- Only the release workflows publish the shared release assets and update manifest.
 
 ## Git and submodules
 

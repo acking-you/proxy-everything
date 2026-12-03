@@ -6,7 +6,11 @@
 2. Run: `http-proxy-cli -s <server-ip> -c <local-port> --set-system-proxy`
 3. Done! The `--set-system-proxy` flag auto-configures your OS proxy.
 
-Without `--set-system-proxy`, manually configure system proxy to `127.0.0.1:<local-port>`.
+To connect individual applications, run `http-proxy-cli --local-only -s <server-ip> -c <local-port>` and point their HTTP or SOCKS5 settings at `127.0.0.1:<local-port>`. You can also use `--local-only -f <profile.toml>`. This run reads the profile, binds loopback and skips system proxy, TUN and controller setup. Ctrl+C closes the listener.
+
+On the Windows, Linux and standalone macOS dashboards, open **Local proxy → ⋮ → Start local port only**. Your next ordinary connection uses the saved LAN and system proxy settings. Choose **Stop and restore network settings** to stop the current listener and TUN, wait for teardown and replay pending recovery records. The same menu works while disconnected.
+
+After an interrupted system-proxy session, run `http-proxy-cli --restore-system-settings` as the user who started it. This command exits after recovery. If another client still owns the settings, stop that client first. A failed restore keeps its record for retry. On macOS, the desktop app can request administrator access to restore TUN DNS and the IPv4 forwarding setting. For a standalone CLI session started with `sudo`, use `sudo http-proxy-cli --restore-system-settings` to replay its record.
 
 ## CLI Options
 
@@ -21,6 +25,8 @@ Without `--set-system-proxy`, manually configure system proxy to `127.0.0.1:<loc
 | `--quic-standby <RULES>` | Per-node QUIC standby ports (`host:primary=standby`, comma-separated; also `PROXY_QUIC_STANDBY`). An empty value drops the rules from the config file and the environment |
 | `--endpoint-dns <POLICY>` | How the server and upstream-proxy hostnames are resolved: `auto` (default: DoH first), `system`, `encrypted`, or a list ending in `system` for plaintext fallback. See [Endpoint DNS](endpoint-dns.md) |
 | `-k, --key` | 32-byte encryption key |
+| `--local-only` | Start only the loopback listener for this session using the profile read-only |
+| `--restore-system-settings` | Apply pending desktop network recovery records and exit |
 | `--set-system-proxy` | Auto-set OS proxy (Linux/macOS/Windows) |
 | `--reverse-geo` | Reverse geo logic: proxy CN, direct others |
 | `-m, --msg-key` | Enable random message key |
