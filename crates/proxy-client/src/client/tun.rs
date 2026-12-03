@@ -843,7 +843,32 @@ pub async fn run_with_ready(
     shutdown_token: CancellationToken,
     ready: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) -> io::Result<usize> {
-    run_with_ready_inner(local_port, config, shutdown_token, ready, None).await
+    #[cfg(target_os = "macos")]
+    let journal = match super::macos_dns_restore::DnsJournal::begin() {
+        Ok(journal) => journal,
+        Err(error) => {
+            if let Some(ready) = ready {
+                let _ = ready.send(Err(error.to_string()));
+            }
+            return Err(error);
+        }
+    };
+    let result = run_with_ready_inner(local_port, config, shutdown_token, ready, None).await;
+    #[cfg(target_os = "macos")]
+    if let Err(source) = journal.restore() {
+        // Keep a route teardown failure terminal. A DNS-only failure can be
+        // retried from the journal after the privileged worker exits.
+        if result.as_ref().is_err_and(|e| {
+            e.get_ref()
+                .is_some_and(|e| e.is::<TunNetworkTeardownError>())
+        }) {
+            return result;
+        }
+        return Err(io::Error::other(
+            super::macos_dns_restore::PendingDnsRestore { source },
+        ));
+    }
+    result
 }
 
 /// Forward an Android/iOS TUN interface that was established by the platform

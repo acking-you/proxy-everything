@@ -41,7 +41,7 @@ mod macos {
     use std::io;
     use std::path::PathBuf;
 
-    use proxy_client::client::macos_dns_restore::{DnsRestorePoint, restore_orphaned_dns};
+    use proxy_client::client::macos_dns_restore;
     use proxy_client::client::macos_tun::{
         HelperConfig, HelperEvent, HelperLogLevel, HelperRequest,
     };
@@ -137,6 +137,14 @@ mod macos {
             ));
         }
 
+        if socket_path == "--restore-dns" {
+            let uid = std::env::args()
+                .nth(2)
+                .and_then(|value| value.parse::<u32>().ok())
+                .ok_or_else(|| io::Error::other("missing desktop user id"))?;
+            return macos_dns_restore::recover(nix::unistd::Uid::from_raw(uid)).map(|_| ());
+        }
+
         // This process terminates every captured flow on the device, so it is
         // the most descriptor-hungry part of TUN mode. It uses the `log` facade
         // rather than `init_tracing`, so the limit is raised explicitly here.
@@ -205,13 +213,6 @@ mod macos {
         let shutdown_token = CancellationToken::new();
         install_signal_handlers(shutdown_token.clone());
 
-        // Repair a previous helper that was killed before it could restore DNS.
-        // This runs before setup changes anything, so the record it consumes
-        // still describes the user's own settings rather than ours.
-        if let Some(directory) = helper_state_dir(&config) {
-            restore_orphaned_dns(&directory);
-        }
-
         let tun_config = build_tun_config(&config).await?;
 
         // Share the live policy with the reader task so updates apply to the
@@ -262,23 +263,6 @@ mod macos {
             socket_token.cancel();
         });
 
-        // Record the DNS settings before the TUN session repoints them, so a
-        // helper that is killed without unwinding can still be recovered from.
-        // Teardown discards this; only an abnormal exit leaves it behind.
-        let dns_state_dir = helper_state_dir(&config);
-        let dns_restore_point = dns_state_dir.as_deref().and_then(|directory| {
-            let record = DnsRestorePoint::capture()?;
-            match record.store(directory) {
-                Ok(()) => Some(record),
-                Err(error) => {
-                    log::warn!(
-                        "DNS settings will not be recoverable after an abnormal exit: {error}"
-                    );
-                    None
-                }
-            }
-        });
-
         let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
 
         // Forward readiness as soon as it is known so the application can settle
@@ -303,29 +287,34 @@ mod macos {
         )
         .await;
 
-        match &result {
-            Ok(sessions) => log::info!("TUN forwarding stopped with {sessions} sessions remaining"),
-            Err(error) => log::error!("TUN forwarding failed: {error}"),
-        }
-
-        // Teardown has run, so the recorded settings are back and the record is
-        // only a liability. Apply it first if teardown left DNS pointing at the
-        // tunnel anyway — a failed restore is exactly what this record is for.
-        if let (Some(directory), Some(record)) =
-            (dns_state_dir.as_deref(), dns_restore_point.as_ref())
-        {
-            if record.differs_from_current() {
-                log::warn!("DNS was not restored by teardown; applying the recorded settings");
-                if let Err(error) = record.apply() {
-                    log::error!("could not restore the recorded DNS settings: {error}");
+        let event = match &result {
+            Ok(sessions) => {
+                log::info!("TUN forwarding stopped with {sessions} sessions remaining");
+                HelperEvent::Stopped
+            }
+            Err(error)
+                if let Some(pending) = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<macos_dns_restore::PendingDnsRestore>()) =>
+            {
+                HelperEvent::DnsRestorePending {
+                    message: pending.source.to_string(),
                 }
             }
-            DnsRestorePoint::discard(directory);
-        }
-
-        // Routes and DNS are already restored by the time `run_with_ready`
-        // returns, so this tells the application it is safe to start again.
-        send_event(&writer, HelperEvent::Stopped).await;
+            Err(error)
+                if error.get_ref().is_some_and(|e| {
+                    e.is::<proxy_client::client::tun::TunNetworkTeardownError>()
+                }) =>
+            {
+                HelperEvent::CleanupFailed {
+                    message: error.to_string(),
+                }
+            }
+            Err(error) => HelperEvent::Failed {
+                message: error.to_string(),
+            },
+        };
+        send_event(&writer, event).await;
         if let Ok(mut writer) = writer.try_lock() {
             let _ = writer.shutdown().await;
         }
@@ -333,8 +322,7 @@ mod macos {
     }
 
     /// Directory this helper keeps its own state in, when the application named
-    /// a cache directory. Both the fake-IP journal and the DNS restore point
-    /// live here, and root owns both.
+    /// a cache directory for fake-IP mappings.
     fn helper_state_dir(config: &HelperConfig) -> Option<PathBuf> {
         let cache_dir = config.cache_dir.as_ref()?;
         let directory = PathBuf::from(cache_dir).join(HELPER_STATE_SUBDIR);

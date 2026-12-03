@@ -10,6 +10,7 @@ name = "http_proxy"
 crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
+tempfile.workspace = true
 snafu.workspace = true
 futures.workspace = true
 galaxy-geometry = { path = "../galaxy-geometry" }

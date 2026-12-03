@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use comfy_table::{Cell, Color, Table, presets};
 use proxy_client::cli_config::{
     Config, DEFAULT_CONFIG_TEMPLATE, SystemProxyGuard, find_config, get_data_dir,
@@ -109,6 +109,12 @@ struct Cli {
     /// [optional] Use local GeoIP database instead of ip-api.com API
     #[arg(long, env = "USE_LOCAL_GEOIP")]
     use_local_geoip: bool,
+    /// Open only the loopback proxy for this run, using the existing profile read-only.
+    #[arg(long, conflicts_with_all = ["tun", "set_system_proxy", "controller_port", "listen_host", "restore_system_settings"])]
+    local_only: bool,
+    /// Restore a previous run's system proxy settings and exit.
+    #[arg(long, exclusive = true)]
+    restore_system_settings: bool,
     /// [optional] Set OS system proxy to local client port (Linux/macOS/Windows)
     #[arg(long)]
     set_system_proxy: bool,
@@ -242,12 +248,35 @@ fn parse_bool_env(value: &str) -> Option<bool> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli: Cli = Cli::parse();
+    let mut command = Cli::command();
+    // Recovery is independent of startup preferences, including invalid values
+    // inherited from the environment. Explicit conflicting flags still error.
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--restore-system-settings")
+    {
+        command = command.mut_args(|arg| arg.env(None::<&str>));
+    }
+    let cli =
+        Cli::from_arg_matches_mut(&mut command.get_matches()).unwrap_or_else(|error| error.exit());
 
     #[cfg(windows)]
     if let Some(parent_pid) = cli.elevated_console_pid {
         tun2proxy::windows_elevation::attach_to_parent_console(parent_pid)
             .context("Failed to reconnect the elevated client to its original console")?;
+    }
+
+    if cli.restore_system_settings {
+        let restored = proxy_client::system_proxy::restore_system_settings().await?;
+        println!(
+            "{}",
+            if restored {
+                "Restored previous system network settings."
+            } else {
+                "No pending system network settings."
+            }
+        );
+        return Ok(());
     }
 
     if cli.tun_list_processes {
@@ -271,6 +300,8 @@ async fn main() -> Result<()> {
         Config::load(path)?
     } else if let Some(path) = find_config() {
         Config::load(&path)?
+    } else if cli.local_only {
+        cli.to_config()
     } else if cli.has_args() {
         // Save CLI args to config file
         let config = cli.to_config();
@@ -369,7 +400,8 @@ async fn main() -> Result<()> {
     };
 
     let reverse_geo = cli.reverse_geo || config.reverse_geo.unwrap_or(false);
-    let do_set_system_proxy = cli.set_system_proxy || config.set_system_proxy.unwrap_or(false);
+    let do_set_system_proxy =
+        !cli.local_only && (cli.set_system_proxy || config.set_system_proxy.unwrap_or(false));
     let enable_auto_proxy = cli
         .auto_proxy
         .or(config.auto_proxy)
@@ -388,7 +420,7 @@ async fn main() -> Result<()> {
                 .and_then(|v| parse_bool_env(&v))
         })
         .unwrap_or(false);
-    let enable_tun = cli.tun || config.tun.unwrap_or(false);
+    let enable_tun = !cli.local_only && (cli.tun || config.tun.unwrap_or(false));
     let tun_udp_direct_fallback = cli
         .tun_udp_direct_fallback
         .or(config.tun_udp_direct_fallback)
@@ -597,22 +629,20 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // RAII: proxy is disabled automatically when _guard is dropped
-    let _guard = if do_set_system_proxy {
-        SystemProxyGuard::new(client_port)
-    } else {
-        None
-    };
-
     let tun_endpoint = upstream_proxy
         .as_ref()
         .map(|proxy| (proxy.host.clone(), proxy.port))
         .or_else(|| server_host.clone().map(|host| (host, server_port)));
-    let cache_dir = match get_data_dir() {
-        Ok(directory) => Some(directory),
-        Err(error) => {
-            tracing::warn!(%error, "persistent client state is unavailable");
-            None
+    let temporary_cache = cli.local_only.then(tempfile::tempdir).transpose()?;
+    let cache_dir = if let Some(directory) = &temporary_cache {
+        Some(directory.path().to_owned())
+    } else {
+        match get_data_dir() {
+            Ok(directory) => Some(directory),
+            Err(error) => {
+                tracing::warn!(%error, "persistent client state is unavailable");
+                None
+            }
         }
     };
     let tun = if enable_tun {
@@ -638,10 +668,11 @@ async fn main() -> Result<()> {
     };
     // Website rules live beside the profile. An external upstream carries
     // every connection to a third party, so it has no native route to choose.
-    let site_rules = if upstream_mode {
+    let profile = cli.config.clone().or_else(find_config);
+    let site_rules = if upstream_mode || (cli.local_only && profile.is_none()) {
         None
     } else {
-        let profile = match cli.config.clone().or_else(find_config) {
+        let profile = match profile {
             Some(profile) => profile,
             None => get_default_config_path()?,
         };
@@ -664,17 +695,24 @@ async fn main() -> Result<()> {
         drain: None,
     };
     let env_listen_host = std::env::var("LISTEN_HOST").ok();
-    let listen_host = cli
-        .listen_host
-        .as_deref()
-        .or(config.listen_host.as_deref())
-        .or(env_listen_host.as_deref())
-        .unwrap_or(if upstream_mode {
-            "127.0.0.1"
-        } else {
-            "0.0.0.0"
-        });
-    let controller_port = cli.controller_port.or(config.controller_port);
+    let listen_host = if cli.local_only {
+        "127.0.0.1"
+    } else {
+        cli.listen_host
+            .as_deref()
+            .or(config.listen_host.as_deref())
+            .or(env_listen_host.as_deref())
+            .unwrap_or(if upstream_mode {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            })
+    };
+    let controller_port = if cli.local_only {
+        None
+    } else {
+        cli.controller_port.or(config.controller_port)
+    };
     let controller_rules = match (controller_port, site_rules) {
         (Some(_), None) => bail!("The local controller requires a native proxy upstream"),
         (port, rules) => port.zip(rules),
@@ -682,7 +720,11 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind((listen_host, client_port))
         .await
         .with_context(|| format!("bind the local proxy to {listen_host}:{client_port}"))?;
-    match controller_rules {
+    let bound_port = listener.local_addr()?.port();
+    let guard = do_set_system_proxy
+        .then(|| SystemProxyGuard::try_new(bound_port))
+        .transpose()?;
+    let result = match controller_rules {
         Some((port, rules)) => {
             controller::run(
                 port,
@@ -696,7 +738,11 @@ async fn main() -> Result<()> {
         None => serve_client_until_shutdown(listener, Some(client_config))
             .await
             .context("local proxy failed"),
+    };
+    if let Some(mut guard) = guard {
+        guard.restore()?;
     }
+    result
 }
 
 #[cfg(test)]

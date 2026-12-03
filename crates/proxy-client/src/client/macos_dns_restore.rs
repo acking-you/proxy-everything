@@ -10,18 +10,19 @@
 //! "the network is broken" to the user and cannot be repaired by restarting the
 //! application, because nothing remembers what the settings used to be.
 //!
-//! So the previous values are written to disk before they are changed, and any
-//! record found at startup is applied and deleted. This mirrors
-//! [`crate::cli_config`]'s system-proxy restore point, which solves the same
-//! problem for the same reason.
-//!
-//! The record lives beside the helper's other state rather than in a shared
-//! temporary directory: it is replayed by a root process, so a file any local
-//! user could write would be an escalation vector.
+//! The root CLI and privileged helper share a locked restore record under
+//! `/private/var/db`. Both record the physical service before setup and
+//! clear the record after restoring the service and resolver file. Explicit
+//! recovery can replay a record left by an interrupted process.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::Mode;
+use nix::unistd::{Uid, UnlinkatFlags, User, unlinkat};
 use serde::{Deserialize, Serialize};
 
 /// File name inside the helper's state directory.
@@ -51,40 +52,13 @@ impl DnsRestorePoint {
         state_dir.join(RECORD_FILE)
     }
 
-    /// Persist this record so a helper that dies without unwinding can still be
-    /// recovered from on the next run.
-    pub fn store(&self, state_dir: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(state_dir)?;
-        let path = Self::path(state_dir);
-        let encoded = serde_json::to_vec(self).map_err(io::Error::other)?;
-        std::fs::write(&path, encoded)?;
-        // Root writes this and root replays it; keep it unreadable to others so
-        // the values cannot be tampered with between runs.
-        let permissions = std::os::unix::fs::PermissionsExt::from_mode(0o600);
-        let _ = std::fs::set_permissions(&path, permissions);
+    fn store(&self, directory: &Path) -> io::Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut tmp, self)?;
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(Self::path(directory))?;
         Ok(())
-    }
-
-    /// Remove a stored record, after a successful restore or a clean teardown.
-    pub fn discard(state_dir: &Path) {
-        let _ = std::fs::remove_file(Self::path(state_dir));
-    }
-
-    /// Read and delete any stored record.
-    ///
-    /// Deleting first is deliberate: a record that cannot be applied must not be
-    /// retried on every subsequent launch.
-    pub fn take(state_dir: &Path) -> Option<Self> {
-        let path = Self::path(state_dir);
-        let contents = std::fs::read(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        match serde_json::from_slice(&contents) {
-            Ok(record) => Some(record),
-            Err(error) => {
-                log::warn!("ignoring a damaged DNS restore point: {error}");
-                None
-            }
-        }
     }
 
     /// Capture the current DNS configuration of the primary network service.
@@ -100,8 +74,8 @@ impl DnsRestorePoint {
     /// theoretical one.
     pub fn capture() -> Option<Self> {
         let service_id = primary_service_id()?;
-        let service_name = primary_service_name();
-        let servers = configured_dns_servers(service_name.as_deref());
+        let service_name = service_name(&service_id)?;
+        let servers = configured_dns_servers(&service_name).ok()?;
         if let Some(servers) = &servers
             && servers.iter().any(|server| is_tunnel_resolver(server))
         {
@@ -111,81 +85,163 @@ impl DnsRestorePoint {
             );
             return None;
         }
-        let resolv_conf = std::fs::read(RESOLV_CONF).ok();
+        let resolv_conf = Some(std::fs::read(RESOLV_CONF).ok()?);
         Some(Self {
             service_id,
-            service_name,
+            service_name: Some(service_name),
             servers,
             resolv_conf,
         })
     }
 
-    /// Whether this record still describes the live configuration.
-    ///
-    /// Used to skip a restore when something else already put DNS back, so a
-    /// leftover record cannot overwrite newer settings.
-    pub fn differs_from_current(&self) -> bool {
-        configured_dns_servers(self.service_name.as_deref()) != self.servers
-    }
-
-    /// Put the recorded configuration back.
+    /// Replay each changed DNS setting independently. macOS can restore the
+    /// service while the generated resolver file still points at the tunnel.
     pub fn apply(&self) -> io::Result<()> {
-        let Some(service_name) = self.service_name.as_deref() else {
-            return Err(io::Error::other(
-                "the recorded network service has no name; DNS cannot be restored through \
-                 networksetup",
-            ));
-        };
+        // Resolve the recorded service again because it may have been renamed
+        // or another service may have become primary since capture.
+        let service_name = service_name(&self.service_id)
+            .ok_or_else(|| io::Error::other("the recorded network service is unavailable"))?;
 
         // `networksetup` needs the literal "Empty" to clear an override, which is
         // how a DHCP-provided resolver is put back.
-        let mut arguments = vec!["-setdnsservers", service_name];
+        let mut arguments = vec!["-setdnsservers", service_name.as_str()];
         match &self.servers {
             Some(servers) if !servers.is_empty() => {
                 arguments.extend(servers.iter().map(String::as_str));
             }
             _ => arguments.push("Empty"),
         }
-        run_networksetup(&arguments)?;
+        if configured_dns_servers(&service_name)? != self.servers {
+            run_networksetup(&arguments)?;
+        }
 
-        if let Some(contents) = &self.resolv_conf {
-            // Best effort: macOS regenerates this file, so a failure here is not
-            // worth failing the whole restore over.
-            if let Err(error) = std::fs::write(RESOLV_CONF, contents) {
-                log::warn!("could not restore {RESOLV_CONF}: {error}");
-            }
+        if let Some(contents) = &self.resolv_conf
+            && std::fs::read(RESOLV_CONF)? != *contents
+        {
+            std::fs::write(RESOLV_CONF, contents)?;
         }
         Ok(())
     }
 }
 
-/// Apply and clear a restore point left behind by a helper that never unwound.
-///
-/// Returns `true` when a record was found and applied.
-pub fn restore_orphaned_dns(state_dir: &Path) -> bool {
-    let Some(record) = DnsRestorePoint::take(state_dir) else {
-        return false;
-    };
-    if !record.differs_from_current() {
-        log::info!("a DNS restore point was left behind but the live settings already match it");
-        return false;
+// Shared by the root CLI and privileged GUI helper. Its parent is owned by
+// root, independent of the profile or socket supplied by the unprivileged UI.
+const JOURNAL_DIR: &str = "/private/var/db/com.cipherrelay.tun";
+
+fn legacy_directory(uid: Uid) -> io::Result<PathBuf> {
+    let user = User::from_uid(uid)?.ok_or_else(|| io::Error::other("unknown desktop user"))?;
+    Ok(user
+        .dir
+        .join("Library/Application Support/com.proxyui.proxyUi/tun-helper"))
+}
+
+pub fn pending(uid: Uid) -> io::Result<bool> {
+    Ok(DnsRestorePoint::path(Path::new(JOURNAL_DIR)).try_exists()?
+        || DnsRestorePoint::path(&legacy_directory(uid)?).try_exists()?)
+}
+
+// Older helpers wrote a root-owned journal inside the user's profile. The
+// user can move the containing directory. Pin its descriptor and verify both
+// owners before replaying or unlinking the single, fixed journal filename.
+fn restore_legacy(uid: Uid) -> io::Result<bool> {
+    let path = legacy_directory(uid)?;
+    if !DnsRestorePoint::path(&path).try_exists()? {
+        return Ok(false);
     }
-    match record.apply() {
-        Ok(()) => {
-            log::info!(
-                "restored DNS settings left behind by a previous TUN session on `{}`",
-                record.service_name.as_deref().unwrap_or(&record.service_id)
-            );
-            flush_dns_cache();
-            true
-        }
-        Err(error) => {
-            log::error!(
-                "could not restore the DNS settings left by a previous TUN session: {error}"
-            );
-            false
-        }
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let directory = File::from(open(&path, flags | OFlag::O_DIRECTORY, Mode::empty())?);
+    let meta = directory.metadata()?;
+    if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other("untrusted legacy DNS journal directory"));
     }
+    let file = File::from(openat(
+        &directory,
+        RECORD_FILE,
+        flags | OFlag::O_NONBLOCK,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o077 != 0 || meta.len() > 1024 * 1024 {
+        return Err(io::Error::other("untrusted legacy DNS journal"));
+    }
+    // A running old helper has no journal lock. Do not take its DNS away.
+    tun2proxy::validate_macos_capture_routes()?;
+    let record: DnsRestorePoint = serde_json::from_reader(file.take(1024 * 1024))?;
+    record.apply()?;
+    unlinkat(&directory, RECORD_FILE, UnlinkatFlags::NoRemoveDir)?;
+    flush_dns_cache();
+    Ok(true)
+}
+
+/// Routes have finished teardown. Only the recorded DNS settings need another attempt.
+#[derive(Debug, snafu::Snafu)]
+#[snafu(display("DNS restoration pending: {source}"))]
+pub struct PendingDnsRestore {
+    pub source: io::Error,
+}
+
+pub struct DnsJournal {
+    directory: PathBuf,
+    _lock: File,
+}
+impl DnsJournal {
+    fn lock(directory: &Path) -> io::Result<Self> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("dns-restore.lock"))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        Ok(Self {
+            directory: directory.to_owned(),
+            _lock: lock,
+        })
+    }
+
+    fn system_lock() -> io::Result<Self> {
+        let directory = Path::new(JOURNAL_DIR);
+        match std::fs::create_dir(directory) {
+            // Ordinary users need to check whether authorization is needed.
+            Ok(()) => std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        Self::lock(directory)
+    }
+
+    pub fn begin() -> io::Result<Self> {
+        let journal = Self::system_lock()?;
+        journal.restore()?;
+        DnsRestorePoint::capture()
+            .ok_or_else(|| {
+                io::Error::other("cannot record the physical network service DNS before TUN setup")
+            })?
+            .store(&journal.directory)?;
+        Ok(journal)
+    }
+
+    pub fn restore(&self) -> io::Result<bool> {
+        let path = DnsRestorePoint::path(&self.directory);
+        let bytes = match std::fs::read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        let record: DnsRestorePoint = serde_json::from_slice(&bytes)?;
+        record.apply()?;
+        std::fs::remove_file(path)?;
+        flush_dns_cache();
+        Ok(true)
+    }
+}
+
+pub fn recover(uid: Uid) -> io::Result<bool> {
+    if !pending(uid)? {
+        return Ok(false);
+    }
+    let journal = DnsJournal::system_lock()?;
+    let current = journal.restore()?;
+    Ok(restore_legacy(uid)? || current)
 }
 
 /// The TUN subnet `tproxy-config` assigns, as its first three octets.
@@ -213,43 +269,46 @@ fn primary_service_id() -> Option<String> {
     scutil_field(&dictionary, "PrimaryService")
 }
 
-/// Friendly name of the primary service, as `networksetup` refers to it.
-fn primary_service_name() -> Option<String> {
-    let interface = query_scutil("show State:/Network/Global/IPv4")
-        .and_then(|dictionary| scutil_field(&dictionary, "PrimaryInterface"))?;
-    // Map the BSD device (en0) to the service name (Wi-Fi).
-    let listing = run_capture("networksetup", &["-listnetworkserviceorder"])?;
-    let mut current_service = None;
-    for line in listing.lines() {
-        if let Some(rest) = line.split_once(") ").map(|(_, rest)| rest) {
-            current_service = Some(rest.trim().to_string());
-        }
-        if line.contains(&format!("Device: {interface})")) {
-            return current_service;
-        }
+/// Resolve the service by its persistent identifier, even after a primary switch.
+fn service_name(id: &str) -> Option<String> {
+    if id.len() != 36
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return None;
     }
-    None
+    let dictionary = query_scutil(&format!("show Setup:/Network/Service/{id}"))?;
+    scutil_field(&dictionary, "UserDefinedName")
 }
 
 /// Resolvers currently overridden on `service_name`, or `None` when it uses DHCP.
-fn configured_dns_servers(service_name: Option<&str>) -> Option<Vec<String>> {
-    let service_name = service_name?;
-    let output = run_capture("networksetup", &["-getdnsservers", service_name])?;
+fn configured_dns_servers(service_name: &str) -> io::Result<Option<Vec<String>>> {
+    let output = run_capture("/usr/sbin/networksetup", &["-getdnsservers", service_name])
+        .ok_or_else(|| io::Error::other("cannot read network service DNS settings"))?;
     // The command reports a sentence rather than an empty list when unset.
     if output.contains("aren't any DNS Servers set") {
-        return None;
+        return Ok(None);
     }
     let servers = output
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && line.parse::<std::net::IpAddr>().is_ok())
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    (!servers.is_empty()).then_some(servers)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.parse::<std::net::IpAddr>()
+                .map(|_| line.to_owned())
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if servers.is_empty() {
+        return Err(io::Error::other("empty DNS query response"));
+    }
+    Ok(Some(servers))
 }
 
 fn run_networksetup(arguments: &[&str]) -> io::Result<()> {
-    let output = std::process::Command::new("networksetup")
+    let output = std::process::Command::new("/usr/sbin/networksetup")
+        .env("LC_ALL", "C")
         .args(arguments)
         .output()?;
     if output.status.success() {
@@ -269,6 +328,7 @@ fn run_networksetup(arguments: &[&str]) -> io::Result<()> {
 
 fn run_capture(program: &str, arguments: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program)
+        .env("LC_ALL", "C")
         .args(arguments)
         .output()
         .ok()?;
@@ -283,7 +343,7 @@ fn query_scutil(query: &str) -> Option<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new("scutil")
+    let mut child = Command::new("/usr/sbin/scutil")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -310,10 +370,10 @@ fn scutil_field(dictionary: &str, key: &str) -> Option<String> {
 }
 
 fn flush_dns_cache() {
-    let _ = std::process::Command::new("dscacheutil")
+    let _ = std::process::Command::new("/usr/bin/dscacheutil")
         .arg("-flushcache")
         .status();
-    let _ = std::process::Command::new("killall")
+    let _ = std::process::Command::new("/usr/bin/killall")
         .args(["-HUP", "mDNSResponder"])
         .status();
 }
@@ -331,48 +391,18 @@ mod tests {
         }
     }
 
-    /// A record that cannot be applied must not be retried forever, so `take`
-    /// removes the file before the caller gets a chance to fail.
     #[test]
-    fn a_record_is_removed_when_it_is_read() {
-        let dir = std::env::temp_dir().join(format!("dns-restore-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        assert!(DnsRestorePoint::take(&dir).is_none(), "nothing stored yet");
-
-        sample().store(&dir).unwrap();
-        assert!(DnsRestorePoint::path(&dir).exists());
-
-        assert_eq!(DnsRestorePoint::take(&dir), Some(sample()));
-        assert!(
-            !DnsRestorePoint::path(&dir).exists(),
-            "reading must consume the record"
-        );
-        assert!(DnsRestorePoint::take(&dir).is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_damaged_record_is_discarded_rather_than_replayed() {
-        let dir = std::env::temp_dir().join(format!("dns-restore-bad-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(DnsRestorePoint::path(&dir), b"{ not json").unwrap();
-
-        assert!(DnsRestorePoint::take(&dir).is_none());
-        assert!(!DnsRestorePoint::path(&dir).exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn discard_is_safe_when_nothing_was_stored() {
-        let dir = std::env::temp_dir().join(format!("dns-restore-empty-{}", std::process::id()));
-        DnsRestorePoint::discard(&dir);
-        sample().store(&dir).unwrap();
-        DnsRestorePoint::discard(&dir);
-        assert!(!DnsRestorePoint::path(&dir).exists());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn pending_dns_is_exclusive_and_survives_an_unreadable_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = DnsJournal::lock(dir.path()).unwrap();
+        assert!(DnsJournal::lock(dir.path()).is_err());
+        assert!(!lease.restore().unwrap());
+        sample().store(dir.path()).unwrap();
+        assert!(sample().store(dir.path()).is_err());
+        let path = DnsRestorePoint::path(dir.path());
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(lease.restore().is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"damaged");
     }
 
     /// A tunnel gateway must never be recorded as the value to restore, or the
@@ -411,7 +441,10 @@ mod tests {
             "expected a networksetup service name for the primary interface"
         );
         // Whatever is configured now must compare equal to itself.
-        assert!(!captured.differs_from_current());
+        assert_eq!(
+            configured_dns_servers(captured.service_name.as_deref().unwrap()).unwrap(),
+            captured.servers
+        );
         // And it must never be the thing we are protecting against.
         if let Some(servers) = &captured.servers {
             assert!(!servers.iter().any(|server| is_tunnel_resolver(server)));

@@ -103,6 +103,10 @@ pub enum HelperEvent {
     Ready,
     /// Setup failed; the helper exits after sending this.
     Failed { message: String },
+    /// Forwarding ended, but privileged network teardown failed.
+    CleanupFailed { message: String },
+    /// Routes are back, but the saved DNS record still needs replay.
+    DnsRestorePending { message: String },
     /// Routes and DNS have been restored.
     Stopped,
     /// Bounded diagnostic records from the process that owns packet forwarding.
@@ -249,14 +253,32 @@ async fn spawn_privileged_helper(helper: &Path, socket_path: &Path) -> io::Resul
         shell_quote(&helper.to_string_lossy()),
         shell_quote(&socket_path.to_string_lossy())
     );
+    run_authorized_helper(&command).await
+}
+
+/// Only request privileges when there is a root-owned DNS journal to replay.
+pub async fn recover_dns() -> io::Result<bool> {
+    let uid = nix::unistd::Uid::current();
+    if !super::macos_dns_restore::pending(uid)? {
+        return Ok(false);
+    }
+    if is_root() {
+        return super::macos_dns_restore::recover(uid);
+    }
+    let command = format!(
+        "{} --restore-dns {uid}",
+        shell_quote(&helper_path()?.to_string_lossy())
+    );
+    run_authorized_helper(&command).await?;
+    Ok(true)
+}
+
+async fn run_authorized_helper(command: &str) -> io::Result<()> {
     let script = format!(
         "do shell script \"({})\" with administrator privileges",
-        applescript_quote(&command)
+        applescript_quote(command)
     );
-    tracing::info!(
-        helper = %helper.display(),
-        "requesting administrator privileges to start the macOS TUN helper"
-    );
+    tracing::info!("requesting administrator privileges to start the macOS TUN helper");
     let output = tokio::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)
@@ -278,7 +300,7 @@ async fn spawn_privileged_helper(helper: &Path, socket_path: &Path) -> io::Resul
     if detail.contains("-128") {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "administrator authorization was cancelled, so TUN mode was not started",
+            "administrator authorization was cancelled",
         ));
     }
     Err(io::Error::other(format!(
@@ -335,6 +357,9 @@ async fn start_helper_session(
     // Fail before the administrator prompt or any DNS restore/setup when an
     // existing VPN owns capture routes. The helper repeats this check to cover
     // changes that race authorization.
+    if super::macos_dns_restore::pending(nix::unistd::Uid::current())? {
+        recover_dns().await?;
+    }
     tun2proxy::validate_macos_capture_routes()?;
     let helper = helper_path()?;
     let (listener, socket_path, directory) = bind_control_socket()?;
@@ -473,17 +498,15 @@ async fn drive_helper_session(
             }
         };
         if read == 0 {
-            // The helper exited without reporting readiness, so it never got
-            // far enough to change any network settings.
+            // Preserve a startup error for the readiness channel.
             if ready.is_some() {
                 return Err(io::Error::other(
                     "the privileged TUN helper exited before reporting readiness",
                 ));
             }
-            tracing::warn!(
-                "the privileged TUN helper exited without acknowledging the stop request"
-            );
-            break;
+            return Err(unconfirmed_teardown(io::Error::other(
+                "the privileged TUN helper exited without confirming network restoration",
+            )));
         }
 
         match serde_json::from_str::<HelperEvent>(line.trim()) {
@@ -501,6 +524,16 @@ async fn drive_helper_session(
             Ok(HelperEvent::Failed { message }) => {
                 return Err(io::Error::other(message));
             }
+            Ok(HelperEvent::DnsRestorePending { message }) => {
+                return Err(io::Error::other(
+                    super::macos_dns_restore::PendingDnsRestore {
+                        source: io::Error::other(message),
+                    },
+                ));
+            }
+            Ok(HelperEvent::CleanupFailed { message }) => {
+                return Err(unconfirmed_teardown(io::Error::other(message)));
+            }
             Ok(HelperEvent::Stopped) => {
                 tracing::info!("the privileged TUN helper restored the previous network settings");
                 break;
@@ -514,7 +547,9 @@ async fn drive_helper_session(
     // Wait for the helper to confirm teardown so route restoration is complete
     // before the caller may start another TUN session.
     if stop_requested {
-        await_helper_teardown(&mut reader, &mut line).await;
+        await_helper_teardown(&mut reader, &mut line)
+            .await
+            .map_err(unconfirmed_teardown)?;
     }
 
     // Cancellation can win the race above before a pending `Ready` is read. The
@@ -572,41 +607,55 @@ async fn request_helper_stop(writer: &mut tokio::net::unix::OwnedWriteHalf) {
     let _ = writer.flush().await;
 }
 
-/// Drain the socket until the helper confirms teardown or closes it.
+fn unconfirmed_teardown(cleanup: io::Error) -> io::Error {
+    if cleanup
+        .get_ref()
+        .is_some_and(|e| e.is::<super::macos_dns_restore::PendingDnsRestore>())
+    {
+        return cleanup;
+    }
+    io::Error::other(super::tun::TunNetworkTeardownError {
+        cleanup,
+        forwarding: None,
+    })
+}
+
 async fn await_helper_teardown(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     line: &mut String,
-) {
-    const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+) -> io::Result<()> {
     let drain = async {
         loop {
             line.clear();
-            match reader.read_line(line).await {
-                Ok(0) => return,
-                Ok(_) => match serde_json::from_str::<HelperEvent>(line.trim()) {
-                    Ok(HelperEvent::Stopped) => return,
-                    Ok(HelperEvent::Log {
-                        level,
-                        target,
-                        message,
-                    }) => forward_helper_log(level, &target, &message),
-                    // Setup already finished; only Stopped ends the drain.
-                    Ok(HelperEvent::Ready | HelperEvent::Failed { .. }) => {}
-                    Err(_) => {}
-                },
-                Err(error) => {
-                    tracing::debug!(%error, "the TUN helper socket ended during teardown");
-                    return;
+            if reader.read_line(line).await? == 0 {
+                return Err(io::Error::other(
+                    "TUN helper exited before confirming network restoration",
+                ));
+            }
+            match serde_json::from_str::<HelperEvent>(line.trim()) {
+                Ok(HelperEvent::Stopped) => return Ok(()),
+                Ok(HelperEvent::DnsRestorePending { message }) => {
+                    return Err(io::Error::other(
+                        super::macos_dns_restore::PendingDnsRestore {
+                            source: io::Error::other(message),
+                        },
+                    ));
                 }
+                Ok(HelperEvent::Failed { message } | HelperEvent::CleanupFailed { message }) => {
+                    return Err(io::Error::other(message));
+                }
+                Ok(HelperEvent::Log {
+                    level,
+                    target,
+                    message,
+                }) => forward_helper_log(level, &target, &message),
+                Ok(HelperEvent::Ready) | Err(_) => {}
             }
         }
     };
-    if tokio::time::timeout(TEARDOWN_TIMEOUT, drain).await.is_err() {
-        tracing::warn!(
-            "the privileged TUN helper did not confirm route restoration in time; system routes \
-             may still point at the tunnel"
-        );
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(15), drain)
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Report whether a TUN session started here needs the privileged helper.
