@@ -5,7 +5,7 @@ fn main() {
             .file("src/system_proxy/preferences.m")
             .flag("-fobjc-arc")
             .compile("proxy_preferences");
-        for framework in ["Foundation", "SystemConfiguration", "Security"] {
+        for framework in ["Foundation", "SystemConfiguration"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
