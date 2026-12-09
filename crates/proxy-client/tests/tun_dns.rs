@@ -114,9 +114,23 @@ async fn udp_dns_retries_and_id_collisions_survive_one_tcp_relay() {
 }
 
 #[test]
-fn real_tun_uses_cloudflare_without_changing_direct_fallback() {
+fn real_tun_uses_ordered_fallback_without_changing_direct_fallback() {
     let config = TunConfig::new(Vec::<String>::new()).unwrap();
-    assert_eq!(config.dns_server.to_string(), "1.1.1.1");
+    assert_eq!(config.dns_server.to_string(), "223.5.5.5");
+    assert_eq!(
+        config
+            .proxied_dns_servers()
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>(),
+        vec![
+            "223.5.5.5",
+            "119.29.29.29",
+            "223.6.6.6",
+            "8.8.8.8",
+            "1.1.1.1"
+        ]
+    );
     assert_eq!(config.direct_dns_fallback().to_string(), "223.5.5.5");
     assert_eq!(config.dns_mode(), tun2proxy::ArgDns::OverTcp);
 
@@ -124,25 +138,58 @@ fn real_tun_uses_cloudflare_without_changing_direct_fallback() {
         let resolver = resolver.parse().unwrap();
         let configured = config.clone().with_dns_server(resolver);
         assert_eq!(configured.dns_server, resolver);
+        assert_eq!(configured.proxied_dns_servers(), vec![resolver]);
         assert_eq!(configured.direct_dns_fallback(), resolver);
         let reset = configured.with_dns_server_override(None);
         assert_eq!(reset.dns_server, config.dns_server);
+        assert_eq!(reset.proxied_dns_servers(), config.proxied_dns_servers());
         assert_eq!(reset.direct_dns_fallback(), config.direct_dns_fallback());
     }
 }
 
 #[test]
 fn proxied_and_direct_resolvers_keep_their_roles() {
-    // (explicit resolver, fake-IP, proxied resolver, direct fallback)
-    let cases = [
-        (None, false, "1.1.1.1", "223.5.5.5"),
-        (None, true, "223.5.5.5", "223.5.5.5"),
-        (Some("10.20.30.53"), false, "10.20.30.53", "10.20.30.53"),
-        (Some("10.20.30.53"), true, "10.20.30.53", "10.20.30.53"),
-        // A value saved by an earlier release is an explicit choice.
-        (Some("223.5.5.5"), false, "223.5.5.5", "223.5.5.5"),
+    // (explicit resolver, fake-IP, primary proxied resolver, full proxied chain, direct fallback)
+    let cases: [(_, _, _, &[&str], _); 6] = [
+        (
+            None,
+            false,
+            "223.5.5.5",
+            &[
+                "223.5.5.5",
+                "119.29.29.29",
+                "223.6.6.6",
+                "8.8.8.8",
+                "1.1.1.1",
+            ],
+            "223.5.5.5",
+        ),
+        (None, true, "223.5.5.5", &["223.5.5.5"], "223.5.5.5"),
+        (Some("1.1.1.1"), false, "1.1.1.1", &["1.1.1.1"], "1.1.1.1"),
+        (
+            Some("10.20.30.53"),
+            false,
+            "10.20.30.53",
+            &["10.20.30.53"],
+            "10.20.30.53",
+        ),
+        (
+            Some("10.20.30.53"),
+            true,
+            "10.20.30.53",
+            &["10.20.30.53"],
+            "10.20.30.53",
+        ),
+        // Explicit single-resolver pin skips the default fallback list.
+        (
+            Some("223.5.5.5"),
+            false,
+            "223.5.5.5",
+            &["223.5.5.5"],
+            "223.5.5.5",
+        ),
     ];
-    for (explicit, fake_ip, proxied, direct) in cases {
+    for (explicit, fake_ip, proxied, chain, direct) in cases {
         let config = TunConfig::new(Vec::<String>::new())
             .unwrap()
             .with_fake_ip(fake_ip)
@@ -153,11 +200,121 @@ fn proxied_and_direct_resolvers_keep_their_roles() {
             "proxied resolver for {explicit:?}, fake_ip={fake_ip}"
         );
         assert_eq!(
+            config
+                .proxied_dns_servers()
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>(),
+            chain,
+            "proxied fallback chain for {explicit:?}, fake_ip={fake_ip}"
+        );
+        assert_eq!(
             config.direct_dns_fallback().to_string(),
             direct,
             "direct fallback for {explicit:?}, fake_ip={fake_ip}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_fallback_chain_recovers_from_failed_primary_and_hot_switches() {
+    use tun2proxy::TunDnsResolver;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = TunConfig::new(Vec::<String>::new()).unwrap();
+        let resolver = TunDnsResolver::new(config.proxied_dns_servers()).unwrap();
+        let args = Args {
+            setup: false,
+            proxy: ProxyParameters::try_from(
+                format!("socks5://{}", listener.local_addr().unwrap()).as_str(),
+            )
+            .unwrap(),
+            dns: config.dns_mode(),
+            dns_addr: config.proxied_dns_addr(),
+            proxied_dns: Some(resolver.clone()),
+            udp_strategy: ArgUdpStrategy::Block,
+            ..Args::default()
+        };
+        let (mut host, device) = tokio::io::duplex(65536);
+        let cancel = CancellationToken::new();
+        let _guard = cancel.clone().drop_guard();
+        let tunnel = tokio::spawn(tun2proxy::run_with_system_managed_network(
+            device,
+            1500,
+            args,
+            cancel.clone(),
+            None,
+        ));
+
+        let upstream = async {
+            // Attempt 1: primary 223.5.5.5 fails SOCKS5 CONNECT.
+            let (mut failed, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 2];
+            failed.read_exact(&mut greeting).await.unwrap();
+            let mut methods = vec![0; greeting[1] as usize];
+            failed.read_exact(&mut methods).await.unwrap();
+            failed.write_all(&[5, 0]).await.unwrap();
+            let mut connect = [0; 10];
+            failed.read_exact(&mut connect).await.unwrap();
+            assert_eq!(connect, [5, 1, 0, 1, 223, 5, 5, 5, 0, 53]);
+            failed
+                .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            drop(failed);
+
+            // Attempt 2: automatic sequential fallback connects to 119.29.29.29.
+            let (mut second, _) = listener.accept().await.unwrap();
+            second.read_exact(&mut greeting).await.unwrap();
+            let mut methods = vec![0; greeting[1] as usize];
+            second.read_exact(&mut methods).await.unwrap();
+            second.write_all(&[5, 0]).await.unwrap();
+            second.read_exact(&mut connect).await.unwrap();
+            assert_eq!(connect, [5, 1, 0, 1, 119, 29, 29, 29, 0, 53]);
+            second
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let len = second.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; len];
+            second.read_exact(&mut query).await.unwrap();
+            query[2..4].copy_from_slice(&[0x81, 0x80]);
+            second.write_u16(query.len() as u16).await.unwrap();
+            second.write_all(&query).await.unwrap();
+
+            // Attempt 3: after live quick-switch to Cloudflare 1.1.1.1, next query uses 1.1.1.1.
+            let (mut switched, _) = listener.accept().await.unwrap();
+            switched.read_exact(&mut greeting).await.unwrap();
+            let mut methods = vec![0; greeting[1] as usize];
+            switched.read_exact(&mut methods).await.unwrap();
+            switched.write_all(&[5, 0]).await.unwrap();
+            switched.read_exact(&mut connect).await.unwrap();
+            assert_eq!(connect, [5, 1, 0, 1, 1, 1, 1, 1, 0, 53]);
+            switched
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            let len = switched.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; len];
+            switched.read_exact(&mut query).await.unwrap();
+            query[2..4].copy_from_slice(&[0x81, 0x80]);
+            switched.write_u16(query.len() as u16).await.unwrap();
+            switched.write_all(&query).await.unwrap();
+        };
+
+        let client = async {
+            assert_eq!(udp_dns(&mut host).await[3], 0x80);
+            resolver.set_servers(["1.1.1.1".parse().unwrap()]).unwrap();
+            assert_eq!(udp_dns(&mut host).await[3], 0x80);
+        };
+
+        tokio::join!(upstream, client);
+        cancel.cancel();
+        tunnel.await.unwrap().unwrap();
+    })
+    .await
+    .expect("fallback chain + live switch timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

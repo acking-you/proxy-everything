@@ -19,6 +19,14 @@ const RECORD_FILE: &str = "dns-restore.json";
 /// TUN setup overwrites it directly, so its previous contents are recorded too.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
+/// Pre-TUN DNS configuration of one macOS network service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDnsRecord {
+    pub service_id: String,
+    pub service_name: Option<String>,
+    pub servers: Option<Vec<String>>,
+}
+
 /// What the primary network service's DNS looked like before TUN setup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsRestorePoint {
@@ -30,6 +38,10 @@ pub struct DnsRestorePoint {
     /// override at all and DNS came from DHCP, which must be restored by
     /// *clearing* the override rather than writing values back.
     pub servers: Option<Vec<String>>,
+    /// Additional network services captured before TUN setup so crash recovery
+    /// also covers services activated mid-session during Wi-Fi/Ethernet switches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<ServiceDnsRecord>,
     /// Previous `/etc/resolv.conf` bytes, when it could be read.
     pub resolv_conf: Option<Vec<u8>>,
     /// Older DNS-only records did not capture the kernel forwarding flag.
@@ -53,14 +65,28 @@ impl DnsRestorePoint {
 
     /// Capture the physical service before tun2proxy changes its settings.
     pub fn capture() -> Option<Self> {
-        let service_id = primary_service_id()?;
-        let service_name = service_name(&service_id)?;
-        let servers = configured_dns_servers(&service_name).ok()?;
+        let primary_id = primary_service_id()?;
+        let primary_name = service_name(&primary_id)?;
+        let servers = configured_dns_servers(&primary_name).ok()?;
         let resolv_conf = Some(std::fs::read(RESOLV_CONF).ok()?);
+        let services = ordered_service_ids()
+            .into_iter()
+            .filter(|id| id != &primary_id)
+            .filter_map(|id| {
+                let name = service_name(&id)?;
+                let existing = configured_dns_servers(&name).ok()?;
+                Some(ServiceDnsRecord {
+                    service_id: id,
+                    service_name: Some(name),
+                    servers: existing,
+                })
+            })
+            .collect();
         Some(Self {
-            service_id,
-            service_name: Some(service_name),
+            service_id: primary_id,
+            service_name: Some(primary_name),
             servers,
+            services,
             resolv_conf,
             ipv4_forwarding: Some(ipv4_forwarding().ok()?),
         })
@@ -74,22 +100,26 @@ impl DnsRestorePoint {
     }
 
     fn restore_dns(&self) -> io::Result<()> {
-        // Resolve the recorded service again because it may have been renamed
-        // or another service may have become primary since capture.
-        let service_name = service_name(&self.service_id)
-            .ok_or_else(|| io::Error::other("the recorded network service is unavailable"))?;
-
-        // `networksetup` needs the literal "Empty" to clear an override, which is
-        // how a DHCP-provided resolver is put back.
-        let mut arguments = vec!["-setdnsservers", service_name.as_str()];
-        match &self.servers {
-            Some(servers) if !servers.is_empty() => {
-                arguments.extend(servers.iter().map(String::as_str));
+        restore_single_service(
+            &self.service_id,
+            self.service_name.as_deref(),
+            &self.servers,
+        )?;
+        for extra in &self.services {
+            if extra.service_id == self.service_id {
+                continue;
             }
-            _ => arguments.push("Empty"),
-        }
-        if configured_dns_servers(&service_name)? != self.servers {
-            run_networksetup(&arguments)?;
+            if let Err(error) = restore_single_service(
+                &extra.service_id,
+                extra.service_name.as_deref(),
+                &extra.servers,
+            ) {
+                tracing::debug!(
+                    service_id = %extra.service_id,
+                    %error,
+                    "skipping unavailable secondary macOS network service during DNS restore"
+                );
+            }
         }
 
         if let Some(contents) = &self.resolv_conf {
@@ -262,6 +292,50 @@ fn primary_service_id() -> Option<String> {
     scutil_field(&dictionary, "PrimaryService")
 }
 
+fn ordered_service_ids() -> Vec<String> {
+    let Some(dictionary) = query_scutil("show Setup:/Network/Global/IPv4") else {
+        return Vec::new();
+    };
+    dictionary
+        .lines()
+        .filter_map(|line| {
+            let (_, value) = line.split_once(':')?;
+            let candidate = value.trim();
+            (candidate.len() == 36
+                && candidate
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+            .then(|| candidate.to_owned())
+        })
+        .collect()
+}
+
+fn restore_single_service(
+    id: &str,
+    fallback_name: Option<&str>,
+    expected: &Option<Vec<String>>,
+) -> io::Result<()> {
+    // Resolve the recorded service again because it may have been renamed
+    // or another service may have become primary since capture.
+    let resolved = service_name(id)
+        .or_else(|| fallback_name.map(ToOwned::to_owned))
+        .ok_or_else(|| io::Error::other("the recorded network service is unavailable"))?;
+
+    // `networksetup` needs the literal "Empty" to clear an override, which is
+    // how a DHCP-provided resolver is put back.
+    let mut arguments = vec!["-setdnsservers", resolved.as_str()];
+    match expected {
+        Some(servers) if !servers.is_empty() => {
+            arguments.extend(servers.iter().map(String::as_str));
+        }
+        _ => arguments.push("Empty"),
+    }
+    if configured_dns_servers(&resolved)? != *expected {
+        run_networksetup(&arguments)?;
+    }
+    Ok(())
+}
+
 /// Resolve the service by its persistent identifier, even after a primary switch.
 fn service_name(id: &str) -> Option<String> {
     if id.len() != 36
@@ -380,6 +454,7 @@ mod tests {
             service_id: "26103486-53AE-4C2A-94E8-BFFA741C1326".to_string(),
             service_name: Some("Wi-Fi".to_string()),
             servers: Some(vec!["192.168.1.1".to_string()]),
+            services: Vec::new(),
             resolv_conf: Some(b"nameserver 192.168.1.1\n".to_vec()),
             ipv4_forwarding: Some(false),
         }

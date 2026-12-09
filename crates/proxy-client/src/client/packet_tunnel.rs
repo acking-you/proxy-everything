@@ -42,8 +42,8 @@ pub struct PacketTunnelConfig {
     pub udp_direct_fallback: bool,
     #[serde(default = "default_true")]
     pub tun_fake_ip: bool,
-    #[serde(default = "super::tun::default_dns_server")]
-    pub tun_dns_server: std::net::IpAddr,
+    #[serde(default, deserialize_with = "deserialize_optional_dns_server")]
+    pub tun_dns_server: Option<std::net::IpAddr>,
     #[serde(default)]
     pub reverse_geo: bool,
     /// How this process resolves the server's hostname. Without one, as in
@@ -57,7 +57,33 @@ fn default_true() -> bool {
     true
 }
 
+fn deserialize_optional_dns_server<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::net::IpAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => value.parse().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
 impl PacketTunnelConfig {
+    pub fn proxied_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        super::tun::TunConfig::new(Vec::<String>::new())
+            .expect("empty process list is valid")
+            .with_fake_ip(self.tun_fake_ip)
+            .with_dns_server_override(self.tun_dns_server)
+            .proxied_dns_servers()
+    }
+
+    pub fn effective_tun_dns_server(&self) -> std::net::IpAddr {
+        self.tun_dns_server
+            .unwrap_or(super::tun::DEFAULT_TUN_DNS_SERVER)
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.server_host.trim().is_empty()
             || self.server_host.len() > 1024
@@ -189,6 +215,8 @@ impl PacketTunnelRuntime {
         runtime: Runtime,
     ) -> io::Result<Self> {
         config.validate()?;
+        let proxied_dns = tun2proxy::TunDnsResolver::new(config.proxied_dns_servers())?;
+        let dns_addr = config.effective_tun_dns_server();
         // Before the first lookup of the server's name, which the readiness
         // check below can be.
         proxy_core::transport::apply_endpoint_dns(config.endpoint_dns.as_ref()).map_err(
@@ -260,7 +288,8 @@ impl PacketTunnelRuntime {
                 ArgDns::OverTcp
             },
             virtual_dns_portals: vec![VIRTUAL_DNS.parse().expect("constant IPv4 address")],
-            dns_addr: config.tun_dns_server,
+            dns_addr,
+            proxied_dns: Some(proxied_dns),
             ipv6_enabled: true,
             icmp_echo: true,
             udp_strategy: if config.udp_enabled {
@@ -436,13 +465,38 @@ mod tests {
             serde_json::json!({"serverHost": "proxy.test", "serverPort": 1081, "localPort": 0});
         let old: PacketTunnelConfig = serde_json::from_value(value.clone()).unwrap();
         assert!(old.tun_fake_ip);
+        assert_eq!(old.tun_dns_server, None);
         value["tunFakeIp"] = false.into();
         let real_default: PacketTunnelConfig = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(real_default.tun_dns_server.to_string(), "1.1.1.1");
+        assert_eq!(
+            real_default.effective_tun_dns_server().to_string(),
+            "223.5.5.5"
+        );
+        assert_eq!(
+            real_default
+                .proxied_dns_servers()
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>(),
+            vec![
+                "223.5.5.5",
+                "119.29.29.29",
+                "223.6.6.6",
+                "8.8.8.8",
+                "1.1.1.1"
+            ]
+        );
         value["tunDnsServer"] = "10.20.30.53".into();
         let current: PacketTunnelConfig = serde_json::from_value(value).unwrap();
         assert!(!current.tun_fake_ip);
-        assert_eq!(current.tun_dns_server.to_string(), "10.20.30.53");
+        assert_eq!(
+            current.effective_tun_dns_server().to_string(),
+            "10.20.30.53"
+        );
+        assert_eq!(
+            current.proxied_dns_servers(),
+            vec!["10.20.30.53".parse::<std::net::IpAddr>().unwrap()]
+        );
     }
 
     #[test]
