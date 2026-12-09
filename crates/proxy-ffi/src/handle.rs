@@ -906,7 +906,7 @@ fn proxy_start_inner(
 
         run_client_with_listener_runtime_config(
             listener,
-            cancel_token,
+            cancel_token.clone(),
             Some(connections.clone()),
             Some(client_config),
         )
@@ -919,8 +919,12 @@ fn proxy_start_inner(
         }
         tun_running_cleanup.store(false, Ordering::Release);
         force_proxy_cleanup.store(false, Ordering::Release);
+        // `proxy_stop` and `proxy_destroy` restore `system_proxy_guard` outside
+        // the listener task's join timeout so OS proxy restoration never runs on
+        // an async worker against `STOP_TIMEOUT` or executes twice on error.
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if let Ok(mut guard) = system_proxy_cleanup.lock()
+        if !cancel_token.is_cancelled()
+            && let Ok(mut guard) = system_proxy_cleanup.lock()
             && guard.as_mut().is_none_or(|lease| lease.restore().is_ok())
         {
             *guard = None;
