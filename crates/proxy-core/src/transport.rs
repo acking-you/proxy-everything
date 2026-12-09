@@ -246,7 +246,10 @@ use crate::{Aes256GcmCryption, ProxyHeader, ProxyTransport};
 
 #[derive(Debug, Snafu)]
 pub enum TransportError {
-    #[snafu(display("URI(`{uri:?}`), IO error: {detail}"))]
+    #[snafu(display(
+        "URI(`{}`), IO error: {detail}",
+        uri.as_deref().unwrap_or("<unspecified>")
+    ))]
     Io {
         uri: Option<String>,
         detail: &'static str,
@@ -698,8 +701,8 @@ pub async fn get_tcp_proxy_stream(
     msg_key: Option<Cow<'static, str>>,
     detail: &'static str,
 ) -> Result<ProxyStream> {
-    let protocol = WireProtocol::configured().context(IoSnafu {
-        uri: None,
+    let protocol = WireProtocol::configured().with_context(|_| IoSnafu {
+        uri: Some(get_uri(host, port)),
         detail: "select wire protocol",
     })?;
     get_tcp_proxy_stream_with_protocol(
@@ -1016,9 +1019,15 @@ pub async fn get_upstream_stream(
     port: u16,
     detail: &'static str,
 ) -> Result<crate::upstream::CarrierStream> {
+    let endpoint = crate::upstream::UpstreamAddress::from_host(host, port)
+        .map(|addr| get_uri(&addr.qualified_host(), addr.port))
+        .unwrap_or_else(|_| get_uri(host, port));
     crate::upstream::connect_host(host, port)
         .await
-        .context(IoSnafu { uri: None, detail })
+        .with_context(|_| IoSnafu {
+            uri: Some(endpoint),
+            detail,
+        })
 }
 
 #[cfg(test)]

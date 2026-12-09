@@ -7,7 +7,10 @@ use super::socks::SocksError;
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum ClientError {
-    #[snafu(display("I/O failure for {uri:?}: {detail}"))]
+    #[snafu(display(
+        "I/O failure{}: {detail}",
+        uri.as_deref().map(|u| format!(" for {u}")).unwrap_or_default()
+    ))]
     Io {
         uri: Option<String>,
         detail: &'static str,
@@ -28,8 +31,9 @@ pub enum ClientError {
     HttpProxy { source: HttpProxyError },
     #[snafu(display("SOCKS frontend failed"))]
     SocksProxy { source: SocksError },
-    #[snafu(display("Upstream transport failed"))]
+    #[snafu(display("Upstream transport for {uri} failed"))]
     Transport {
+        uri: String,
         source: proxy_core::transport::TransportError,
     },
     #[snafu(display("UDP proxy error"))]

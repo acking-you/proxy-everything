@@ -553,3 +553,31 @@ async fn local_plain_http_replaces_proxy_authorization_for_http_upstream() {
     assert!(!request.contains("Proxy-Authorization: Basic d3Jvbmc="));
     token.cancel();
 }
+
+#[tokio::test]
+async fn failed_native_upstream_reports_target_and_node_without_none_uri() {
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = unused.local_addr().unwrap().port();
+    drop(unused);
+
+    let err =
+        match super::connection::connect_native("ab.chatgpt.com", 443, "127.0.0.1", closed_port)
+            .await
+        {
+            Ok(_) => panic!("closed loopback port must fail"),
+            Err(err) => err,
+        };
+    let report = proxy_core::util::error_report(&err);
+    assert!(
+        report.contains("ab.chatgpt.com:443"),
+        "expected target URI in error report, got: {report}"
+    );
+    assert!(
+        report.contains(&format!("127.0.0.1:{closed_port}")),
+        "expected upstream node address in error report, got: {report}"
+    );
+    assert!(
+        !report.contains("URI(`None`)"),
+        "error report must never contain URI(`None`), got: {report}"
+    );
+}

@@ -327,7 +327,9 @@ impl HttpProxierProvider {
                             "[UPSTREAM-PROXY] connect http target through socks5 proxy",
                         )
                         .await
-                        .context(super::TransportSnafu)?
+                        .with_context(|_| super::TransportSnafu {
+                            uri: self.get_uri(),
+                        })?
                         .into()
                     }
                 };

@@ -466,8 +466,10 @@ pub(crate) fn start_v8(
     )
 }
 
-/// Set the resolver IP used by the next TUN session before starting the proxy.
-/// Null resets the documented default. The caller retains ownership of `server`.
+/// Set the resolver IP used by TUN sessions. Null or an empty string resets
+/// the ordered sequential fallback policy. When a TUN session is already
+/// active, its portal DNS resolver policy updates in place without restarting
+/// the adapter or routes. The caller retains ownership of `server`.
 ///
 /// # Safety
 /// `handle` must come from `proxy_create`; `server` must be null or a valid C string.
@@ -480,27 +482,41 @@ pub unsafe extern "C" fn proxy_set_tun_dns_server(
         return ProxyResult::InvalidParam;
     }
     let handle = unsafe { &*handle };
-    if handle.running.load(Ordering::Acquire) {
-        return ProxyResult::AlreadyRunning;
-    }
     let server = if server.is_null() {
         None
     } else {
         let Ok(value) = unsafe { CStr::from_ptr(server) }.to_str() else {
             return ProxyResult::InvalidParam;
         };
-        let Ok(server) = value.trim().parse::<IpAddr>() else {
-            return ProxyResult::InvalidParam;
-        };
-        Some(server)
-    };
-    match handle.tun_dns_server.lock() {
-        Ok(mut value) => {
-            *value = server;
-            ProxyResult::Ok
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let Ok(server) = trimmed.parse::<IpAddr>() else {
+                return ProxyResult::InvalidParam;
+            };
+            Some(server)
         }
-        Err(_) => ProxyResult::RuntimeError,
+    };
+    let Ok(mut stored) = handle.tun_dns_server.lock() else {
+        return ProxyResult::RuntimeError;
+    };
+    *stored = server;
+    drop(stored);
+
+    if let Ok(tun_bypass) = handle.tun_bypass.lock()
+        && let Some(controller) = tun_bypass.as_ref()
+        && let Err(error) =
+            controller.set_proxied_dns_override(server, handle.tun_fake_ip.load(Ordering::Acquire))
+    {
+        record_error(
+            handle,
+            &format!("Failed to update active TUN DNS resolver: {error}"),
+        );
+        return ProxyResult::RuntimeError;
     }
+    clear_last_error(handle);
+    ProxyResult::Ok
 }
 
 fn start_with_protocol(
@@ -2156,10 +2172,25 @@ mod tests {
             );
             assert_eq!(*(*handle).tun_dns_server.lock().unwrap(), None);
             (*handle).running.store(true, Ordering::Release);
+            let live = CString::new("1.1.1.1").unwrap();
+            assert_eq!(
+                proxy_set_tun_dns_server(handle, live.as_ptr()),
+                ProxyResult::Ok
+            );
+            assert_eq!(
+                (*handle)
+                    .tun_dns_server
+                    .lock()
+                    .unwrap()
+                    .unwrap()
+                    .to_string(),
+                "1.1.1.1"
+            );
             assert_eq!(
                 proxy_set_tun_dns_server(handle, ptr::null()),
-                ProxyResult::AlreadyRunning
+                ProxyResult::Ok
             );
+            assert_eq!(*(*handle).tun_dns_server.lock().unwrap(), None);
             (*handle).running.store(false, Ordering::Release);
             proxy_destroy(handle);
         }

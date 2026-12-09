@@ -58,6 +58,8 @@ pub struct HelperConfig {
     pub fake_ip: bool,
     #[serde(default = "legacy_dns_server")]
     pub dns_server: std::net::IpAddr,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxied_dns_servers: Vec<std::net::IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_dns_fallback: Option<std::net::IpAddr>,
     /// Directory for the helper's own virtual-DNS persistence.
@@ -88,6 +90,14 @@ impl HelperConfig {
     /// roles, so it keeps that behaviour.
     pub fn direct_dns_fallback(&self) -> std::net::IpAddr {
         self.direct_dns_fallback.unwrap_or(self.dns_server)
+    }
+
+    pub fn proxied_dns_servers(&self) -> Vec<std::net::IpAddr> {
+        if self.proxied_dns_servers.is_empty() {
+            vec![self.dns_server]
+        } else {
+            self.proxied_dns_servers.clone()
+        }
     }
 }
 
@@ -145,6 +155,8 @@ pub enum HelperRequest {
     /// new sessions changes, and established sessions whose decision flips are
     /// closed so the application reconnects on the newly selected path.
     SetBypassProcesses { names: Vec<String> },
+    /// Replace the ordered proxied TUN DNS resolvers of the running session.
+    SetTunDns { servers: Vec<std::net::IpAddr> },
 }
 
 /// Whether this process can create a utun device without the helper.
@@ -452,6 +464,16 @@ async fn drive_helper_session(
         }
     }));
 
+    let (dns_updates_tx, mut dns_updates_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Vec<std::net::IpAddr>>();
+    config
+        .bypass
+        .attach_dns_sink(std::sync::Arc::new(move |servers| {
+            if dns_updates_tx.send(servers).is_err() {
+                tracing::debug!("the TUN helper session ended before a DNS update was delivered");
+            }
+        }));
+
     let helper_config = HelperConfig {
         local_port,
         remote_host: config
@@ -465,6 +487,7 @@ async fn drive_helper_session(
         udp_direct_fallback: config.udp_direct_fallback,
         fake_ip: config.fake_ip,
         dns_server: config.dns_server,
+        proxied_dns_servers: config.proxied_dns_servers(),
         direct_dns_fallback: Some(config.direct_dns_fallback()),
         cache_dir: config
             .cache_dir
@@ -489,6 +512,10 @@ async fn drive_helper_session(
             read = reader.read_line(&mut line) => read?,
             Some(names) = updates_rx.recv() => {
                 send_bypass_update(&mut writer, names).await;
+                continue;
+            }
+            Some(servers) = dns_updates_rx.recv() => {
+                send_dns_update(&mut writer, servers).await;
                 continue;
             }
             _ = shutdown_token.cancelled() => {
@@ -586,6 +613,29 @@ async fn send_bypass_update(writer: &mut tokio::net::unix::OwnedWriteHalf, names
     }
     let _ = writer.flush().await;
     tracing::info!(bypass_processes = ?names, "sent a bypass policy update to the TUN helper");
+}
+
+async fn send_dns_update(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    servers: Vec<std::net::IpAddr>,
+) {
+    let request = HelperRequest::SetTunDns {
+        servers: servers.clone(),
+    };
+    let mut encoded = match serde_json::to_vec(&request) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            tracing::warn!(%error, "could not encode a TUN helper DNS update");
+            return;
+        }
+    };
+    encoded.push(b'\n');
+    if let Err(error) = writer.write_all(&encoded).await {
+        tracing::warn!(%error, "could not send a TUN helper DNS update");
+        return;
+    }
+    let _ = writer.flush().await;
+    tracing::info!(proxied_dns_servers = ?servers, "sent a TUN DNS update to the TUN helper");
 }
 
 /// Ask the helper to tear down, ignoring a socket it has already closed.

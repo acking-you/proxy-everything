@@ -85,7 +85,9 @@ pub async fn resolve_server_connection(
             "[UPSTREAM-PROXY] connect through external proxy",
         )
         .await
-        .context(TransportSnafu)?;
+        .with_context(|_| TransportSnafu {
+            uri: get_uri(host, port),
+        })?;
         return Ok(ServerConnection {
             stream: stream.into(),
             need_proxy: true,
@@ -317,7 +319,9 @@ pub(super) async fn connect_native(
         proxy_core::ProxyTransport::Tcp,
     )
     .await
-    .context(TransportSnafu)?
+    .with_context(|_| TransportSnafu {
+        uri: get_uri(host, port),
+    })?
     .into_parts();
     Ok(ServerConnection {
         stream,

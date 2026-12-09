@@ -247,6 +247,25 @@ mod macos {
                                 bypass.effective_processes()
                             );
                         }
+                        Ok(HelperRequest::SetTunDns { servers }) => {
+                            match bypass.set_proxied_dns_servers(servers) {
+                                Ok(()) => {
+                                    let _ = std::process::Command::new("/usr/bin/dscacheutil")
+                                        .arg("-flushcache")
+                                        .status();
+                                    let _ = std::process::Command::new("/usr/bin/killall")
+                                        .args(["-HUP", "mDNSResponder"])
+                                        .status();
+                                    log::info!(
+                                        "applied a live TUN DNS update: {:?}",
+                                        bypass.proxied_dns_resolver().servers()
+                                    );
+                                }
+                                Err(error) => {
+                                    log::warn!("rejected invalid TUN DNS update: {error}");
+                                }
+                            }
+                        }
                         Err(error) => {
                             log::warn!(
                                 "ignoring an unrecognized control request ({error}): {}",
@@ -369,6 +388,7 @@ mod macos {
             .with_udp_direct_fallback(config.udp_direct_fallback)
             .with_fake_ip(config.fake_ip)
             .with_dns_server(config.dns_server)
+            .with_proxied_dns_servers(config.proxied_dns_servers())
             .with_direct_dns_fallback(config.direct_dns_fallback())
             .with_ipv6_enabled(config.ipv6_enabled)
             .with_mtu(config.mtu)

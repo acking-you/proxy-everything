@@ -29,13 +29,32 @@ pub use tun2proxy::{
 // giving the embedded client enough headroom for a full-device workload.
 const EMBEDDED_TUN_MAX_SESSIONS: usize = 1024;
 
-pub const DEFAULT_TUN_DNS_SERVER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+pub const DEFAULT_TUN_DNS_SERVER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5));
 /// Legacy last-resort resolver for the physical/bypass route.
-pub const DEFAULT_DIRECT_TUN_DNS_FALLBACK: IpAddr =
-    IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5));
+pub const DEFAULT_DIRECT_TUN_DNS_FALLBACK: IpAddr = DEFAULT_TUN_DNS_SERVER;
+/// Ordered sequential fallback resolvers reached through the proxy when no
+/// single TUN DNS server is explicitly pinned.
+pub const DEFAULT_TUN_DNS_FALLBACK_SERVERS: [IpAddr; 5] = [
+    IpAddr::V4(std::net::Ipv4Addr::new(223, 5, 5, 5)),
+    IpAddr::V4(std::net::Ipv4Addr::new(119, 29, 29, 29)),
+    IpAddr::V4(std::net::Ipv4Addr::new(223, 6, 6, 6)),
+    IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+    IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+];
 
 pub fn default_dns_server() -> IpAddr {
     DEFAULT_TUN_DNS_SERVER
+}
+
+/// Compute the ordered upstream DNS resolvers reached through the proxy.
+pub fn proxied_dns_servers_for(override_server: Option<IpAddr>, fake_ip: bool) -> Vec<IpAddr> {
+    if fake_ip {
+        return vec![override_server.unwrap_or(DEFAULT_DIRECT_TUN_DNS_FALLBACK)];
+    }
+    match override_server {
+        Some(explicit) => vec![explicit],
+        None => DEFAULT_TUN_DNS_FALLBACK_SERVERS.to_vec(),
+    }
 }
 
 // Halved from ipstack's 16 KiB default. Every admitted session holds one for
@@ -96,9 +115,13 @@ pub(crate) fn install_tun_log_bridge() {
 #[cfg(target_os = "macos")]
 pub type BypassSink = std::sync::Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
-/// Runtime controller for the process-bypass policy of an active TUN session.
+#[cfg(target_os = "macos")]
+pub type DnsSink = std::sync::Arc<dyn Fn(Vec<IpAddr>) + Send + Sync>;
+
+/// Runtime controller for the process-bypass and proxied-DNS policies of an
+/// active TUN session.
 ///
-/// Clones share the same underlying list. Updating one clone changes the
+/// Clones share the same underlying state. Updating one clone changes the
 /// routing decision for new TCP and UDP sessions without restarting the TUN
 /// device. Established sessions whose decision changes are closed by
 /// `tun2proxy`, causing the application to reconnect on the selected route.
@@ -107,6 +130,7 @@ pub struct TunBypassController {
     processes: ProcessBypass,
     user_processes: ProcessBypass,
     self_process: String,
+    proxied_dns: tun2proxy::TunDnsResolver,
     #[cfg(windows)]
     upstream_routes: tun2proxy::WindowsRouteBypass,
     /// Forwards each update to an out-of-process TUN session, when there is one.
@@ -116,6 +140,8 @@ pub struct TunBypassController {
     /// to only one of them would silently drop every UI-driven update.
     #[cfg(target_os = "macos")]
     sink: std::sync::Arc<std::sync::Mutex<Option<BypassSink>>>,
+    #[cfg(target_os = "macos")]
+    dns_sink: std::sync::Arc<std::sync::Mutex<Option<DnsSink>>>,
 }
 
 // `BypassSink` holds a closure, which has no useful `Debug`, so derive is out.
@@ -139,14 +165,18 @@ impl TunBypassController {
     /// effective bypass list.
     pub fn new(user_processes: impl IntoIterator<Item = String>) -> io::Result<Self> {
         let self_process = current_process_name()?;
+        let proxied_dns = tun2proxy::TunDnsResolver::new(DEFAULT_TUN_DNS_FALLBACK_SERVERS)?;
         let controller = Self {
             processes: ProcessBypass::default(),
             user_processes: ProcessBypass::default(),
             self_process,
+            proxied_dns,
             #[cfg(windows)]
             upstream_routes: tun2proxy::WindowsRouteBypass::default(),
             #[cfg(target_os = "macos")]
             sink: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            dns_sink: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         controller.set_user_processes(user_processes);
         Ok(controller)
@@ -168,6 +198,46 @@ impl TunBypassController {
             Ok(mut current) => *current = Some(sink),
             Err(poisoned) => *poisoned.into_inner() = Some(sink),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn attach_dns_sink(&self, sink: DnsSink) {
+        match self.dns_sink.lock() {
+            Ok(mut current) => *current = Some(sink),
+            Err(poisoned) => *poisoned.into_inner() = Some(sink),
+        }
+    }
+
+    /// Replace the ordered proxied TUN DNS resolvers of an active session.
+    pub fn set_proxied_dns_servers(&self, servers: Vec<IpAddr>) -> io::Result<()> {
+        self.proxied_dns.set_servers(servers.iter().copied())?;
+        tracing::info!(
+            proxied_dns_servers = ?self.proxied_dns.servers(),
+            "TUN proxied DNS policy updated"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let sink = match self.dns_sink.lock() {
+                Ok(sink) => sink.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if let Some(sink) = sink {
+                sink(servers);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_proxied_dns_override(
+        &self,
+        override_server: Option<IpAddr>,
+        fake_ip: bool,
+    ) -> io::Result<()> {
+        self.set_proxied_dns_servers(proxied_dns_servers_for(override_server, fake_ip))
+    }
+
+    pub fn proxied_dns_resolver(&self) -> tun2proxy::TunDnsResolver {
+        self.proxied_dns.clone()
     }
 
     /// Replace the user-controlled part of the bypass list.
@@ -325,8 +395,10 @@ pub struct TunConfig {
     pub virtual_dns_state: TunVirtualDnsState,
     /// Allocate synthetic DNS addresses only when explicitly enabled.
     pub fake_ip: bool,
-    /// Resolver reached through the proxy for DNS queries to the TUN portal.
+    /// Primary resolver reached through the proxy for DNS queries to the TUN portal.
     pub dns_server: IpAddr,
+    dns_server_override: Option<IpAddr>,
+    explicit_proxied_dns_servers: Option<Vec<IpAddr>>,
     direct_dns_fallback: IpAddr,
     pub ipv6_enabled: bool,
     pub mtu: u16,
@@ -351,6 +423,8 @@ impl TunConfig {
             virtual_dns_state: TunVirtualDnsState::default(),
             fake_ip: false,
             dns_server: DEFAULT_TUN_DNS_SERVER,
+            dns_server_override: None,
+            explicit_proxied_dns_servers: None,
             direct_dns_fallback: DEFAULT_DIRECT_TUN_DNS_FALLBACK,
             ipv6_enabled: false,
             mtu: tun2proxy::DEFAULT_MTU,
@@ -401,8 +475,18 @@ impl TunConfig {
 
     /// An explicit resolver also retains its existing role as a last-resort direct fallback.
     pub fn with_dns_server_override(mut self, server: Option<IpAddr>) -> Self {
+        self.dns_server_override = server;
+        self.explicit_proxied_dns_servers = None;
         self.dns_server = server.unwrap_or(DEFAULT_TUN_DNS_SERVER);
         self.direct_dns_fallback = server.unwrap_or(DEFAULT_DIRECT_TUN_DNS_FALLBACK);
+        self
+    }
+
+    pub fn with_proxied_dns_servers(mut self, servers: Vec<IpAddr>) -> Self {
+        if let Some(&first) = servers.first() {
+            self.dns_server = first;
+            self.explicit_proxied_dns_servers = Some(servers);
+        }
         self
     }
 
@@ -410,18 +494,23 @@ impl TunConfig {
         self.direct_dns_fallback
     }
 
-    /// The address tun2proxy resolves through the proxy.
-    ///
-    /// Without Fake-IP it is the upstream of the TUN DNS portal. With Fake-IP
-    /// the portal answers locally and this address is used only to recover
-    /// the real destination of proxied UDP, so that path keeps the resolver it
-    /// has always used instead of following the portal default.
+    /// Primary address tun2proxy resolves through the proxy.
     pub fn proxied_dns_addr(&self) -> IpAddr {
         if self.fake_ip {
             self.direct_dns_fallback
         } else {
             self.dns_server
         }
+    }
+
+    /// Ordered upstream resolvers tun2proxy resolves through the proxy.
+    pub fn proxied_dns_servers(&self) -> Vec<IpAddr> {
+        if let Some(servers) = &self.explicit_proxied_dns_servers
+            && !servers.is_empty()
+        {
+            return servers.clone();
+        }
+        proxied_dns_servers_for(self.dns_server_override, self.fake_ip)
     }
 
     #[cfg(target_os = "macos")]
@@ -904,6 +993,10 @@ async fn run_with_ready_inner(
     let proxy = ProxyParameters::try_from(format!("socks5://127.0.0.1:{local_port}").as_str())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let platform_owned_tun = tun_fd.is_some();
+    let proxied_dns_servers = config.proxied_dns_servers();
+    config
+        .bypass
+        .set_proxied_dns_servers(proxied_dns_servers.clone())?;
     let mut args = Args {
         proxy,
         // Android's VpnService already owns addresses, routes, DNS, and the
@@ -914,6 +1007,7 @@ async fn run_with_ready_inner(
         dns: config.dns_mode(),
         dns_addr: config.proxied_dns_addr(),
         direct_dns_fallback: Some(config.direct_dns_fallback()),
+        proxied_dns: Some(config.bypass.proxied_dns_resolver()),
         udp_strategy: tun_udp_strategy(config.udp_enabled, config.udp_direct_fallback),
         ipv6_enabled: config.ipv6_enabled,
         mtu: config.mtu,
@@ -966,6 +1060,7 @@ async fn run_with_ready_inner(
         udp_strategy = ?args.udp_strategy,
         dns = ?args.dns,
         dns_addr = %args.dns_addr,
+        proxied_dns_servers = ?proxied_dns_servers,
         direct_dns_fallback = %config.direct_dns_fallback(),
         virtual_dns_portals = ?args.virtual_dns_portals,
         route_bypass = ?route_bypass,

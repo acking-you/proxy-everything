@@ -30,7 +30,9 @@ impl EchoForwarder {
             proxy_core::ProxyTransport::IcmpEcho,
         )
         .await
-        .context(TransportSnafu)?
+        .with_context(|_| TransportSnafu {
+            uri: format!("ICMP Echo ({host})"),
+        })?
         .into_parts();
         let (reader, writer) = remote.into_split();
         local

@@ -93,9 +93,9 @@ for target in "${targets[@]}"; do
     # whole package selection, so asking for the helper in the same command
     # silently drops proxy-ffi's library target and leaves a stale dylib staged.
     if [[ "$SKIP_BUILD" -eq 0 ]]; then
-        cargo build --locked -p proxy-ffi "${profile_args[@]}"
-        cargo build --locked -p proxy-client --bin http-proxy-tun-helper "${profile_args[@]}"
-        cargo build --locked -p proxy-ui-services --bin cipherrelay-app-launcher "${profile_args[@]}"
+        cargo build --locked -p proxy-ffi ${profile_args[@]+"${profile_args[@]}"}
+        cargo build --locked -p proxy-client --bin http-proxy-tun-helper ${profile_args[@]+"${profile_args[@]}"}
+        cargo build --locked -p proxy-ui-services --bin cipherrelay-app-launcher ${profile_args[@]+"${profile_args[@]}"}
     fi
     SOURCE_DYLIBS+=("$SOURCE_DIR/libhttp_proxy.dylib")
     SOURCE_HELPERS+=("$SOURCE_DIR/http-proxy-tun-helper")

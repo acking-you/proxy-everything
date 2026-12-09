@@ -35,7 +35,9 @@ pub(super) async fn connect_native_udp(
         proxy_core::ProxyTransport::UdpAssociate,
     )
     .await
-    .context(TransportSnafu)?;
+    .with_context(|_| TransportSnafu {
+        uri: format!("UDP associate ({host}:{port})"),
+    })?;
     confirm_native_udp(session, host, port).await
 }
 

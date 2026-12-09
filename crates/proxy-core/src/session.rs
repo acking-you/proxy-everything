@@ -33,7 +33,7 @@ impl NativeSession {
         transport: ProxyTransport,
     ) -> Result<Self> {
         let protocol = WireProtocol::configured().map_err(|source| TransportError::Io {
-            uri: None,
+            uri: Some(format!("{host}:{port}")),
             detail: "select native session protocol",
             source,
         })?;
@@ -61,7 +61,7 @@ impl NativeSession {
         stream: TcpStream,
     ) -> Result<Self> {
         let protocol = WireProtocol::configured().map_err(|source| TransportError::Io {
-            uri: None,
+            uri: Some(format!("{host}:{port}")),
             detail: "select native session protocol",
             source,
         })?;
