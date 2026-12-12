@@ -273,6 +273,19 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     .await;
     assert_eq!(initialized["serverInfo"]["name"], "cipherrelay");
     let listed = answer(rpc(2, "tools/list", json!({})).await.unwrap()).await;
+    let clear = &listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "set_default_route")
+        .unwrap()["inputSchema"];
+    assert_eq!(clear["required"], json!(["graph_id"]), "{clear}");
+    assert!(
+        clear["properties"]["graph_id"]
+            .to_string()
+            .contains("\"null\""),
+        "{clear}"
+    );
     let mut names = listed["tools"]
         .as_array()
         .unwrap()
@@ -283,7 +296,21 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     names.sort();
     assert_eq!(
         names,
-        ["get_proxy_state", "set_website_rule", "switch_node"]
+        [
+            "delete_route_graph",
+            "get_node_health",
+            "get_probe_scheduler",
+            "get_proxy_state",
+            "list_probe_events",
+            "list_route_graphs",
+            "resolve_route",
+            "run_node_probe",
+            "set_default_route",
+            "set_probe_scheduler",
+            "set_route_graph",
+            "set_website_rule",
+            "switch_node",
+        ]
     );
 
     let routed = answer(
@@ -328,5 +355,157 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     )
     .await;
     assert_eq!(reset["structuredContent"]["website_rules"], json!([]));
+    // Exercise both adapters against the same live store and catalogue.
+    let api = |method: reqwest::Method, path: &str| {
+        http.request(method, format!("{base}/v1/{path}"))
+            .bearer_auth(token)
+    };
+    let graph = json!({"id":"work", "name":"Work", "chain":[
+        {"node_id":"second", "transport":"quic"},
+        {"node_id":"startup", "transport":"tcp"}
+    ]});
+    let mut injected = graph.clone();
+    injected["chain"][0]["host"] = json!("example.org");
+    let rejected = api(reqwest::Method::PUT, "routes/work")
+        .json(&injected)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let saved = api(reqwest::Method::PUT, "routes/work")
+        .json(&graph)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(saved["graphs"][0]["chain"][0]["port"], quic_port);
+    let set = answer(
+        call(7, "set_default_route", json!({"graph_id":"work"}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(set["structuredContent"]["default_graph"], "work", "{set}");
+    let invalid = api(reqwest::Method::PUT, "routes/default")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    rules(
+        reqwest::Method::PUT,
+        json!({"site":"old.example.org","target":{"action":"direct"}}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let bound = answer(
+        call(
+            8,
+            "set_website_rule",
+            json!({"previous":"old.example.org","site":"*.example.org","route":"graph","graph_id":"work"}),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        bound["structuredContent"]["website_rules"][0]["graph_id"],
+        "work"
+    );
+    assert_eq!(bound["structuredContent"]["default_graph"], "work");
+    assert_eq!(
+        bound["structuredContent"]["website_rules"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let preview = api(reqwest::Method::POST, "routes/resolve")
+        .json(&json!({"url":"https://api.example.org/hidden?x=private"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(preview["chosen"]["transport"], "quic");
+    assert_eq!(preview["matched_rule"], "*.example.org");
+    assert!(!preview.to_string().contains("private"));
+    let removed = api(reqwest::Method::DELETE, "routes/work")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        removed.json::<Value>().await.unwrap()["error"]["kind"],
+        "route_in_use"
+    );
+    let paused = answer(
+        call(9, "set_probe_scheduler", json!({"enabled":false}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        paused["structuredContent"]["policy"]["enabled"], false,
+        "{paused}"
+    );
+    let read = api(reqwest::Method::GET, "scheduler")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(read["policy"]["enabled"], false);
+    assert_eq!(
+        read["graphs"][0]["active"], false,
+        "a preview must not activate a graph"
+    );
+    let checked = answer(
+        call(10, "run_node_probe", json!({"graph_id":"work"}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(checked["structuredContent"]["queued"], 2, "{checked}");
+    let pinned = api(reqwest::Method::POST, "probes")
+        .json(&json!({"graph_id":"work", "node_id":"second", "transport":"quic"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned["queued"].as_u64().unwrap() + pinned["coalesced"].as_u64().unwrap(),
+        1
+    );
+    let cleared = api(reqwest::Method::PUT, "routes/default")
+        .json(&json!({"graph_id":null}))
+        .send()
+        .await
+        .unwrap();
+    assert!(cleared.status().is_success());
+    rules(reqwest::Method::DELETE, json!({"site":"*.example.org"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let deleted = answer(
+        call(11, "delete_route_graph", json!({"id":"work"}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(deleted["structuredContent"]["graphs"], json!([]));
     process.kill().await.unwrap();
 }

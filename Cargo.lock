@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "galaxy-geometry"
-version = "0.6.22"
+version = "0.7.0"
 
 [[package]]
 name = "generator"
@@ -2904,10 +2904,9 @@ dependencies = [
 
 [[package]]
 name = "proxy-client"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "anyhow",
- "arc-swap",
  "async-broadcast",
  "base64 0.23.1",
  "cc",
@@ -2919,26 +2918,21 @@ dependencies = [
  "etherparse",
  "futures",
  "hashbrown 0.17.1",
- "http-body-util",
- "hyper",
- "hyper-util",
  "kanal-plus",
  "libc",
  "libloading 0.8.9",
  "log",
  "moka",
  "nix 0.31.3",
- "percent-encoding",
  "png",
+ "proxy-controller",
  "proxy-core",
+ "proxy-routing",
  "proxy-server",
  "reqwest",
- "rmcp",
- "schemars",
  "serde",
  "serde_json",
  "snafu",
- "subtle",
  "sysinfo",
  "sysproxy",
  "tempfile",
@@ -2955,8 +2949,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxy-controller"
+version = "0.7.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proxy-core",
+ "proxy-routing",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snafu",
+ "subtle",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "proxy-core"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -2987,6 +3001,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls",
+ "schemars",
  "serde",
  "serde_json",
  "snafu",
@@ -3004,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-crypto"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "futures",
  "ring",
@@ -3013,7 +3028,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ffi"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3038,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-metrics"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "parking_lot",
  "serde",
@@ -3046,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-nodes"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "parking_lot",
  "proxy-state",
@@ -3057,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-relay"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "parking_lot",
  "rand 0.10.3",
@@ -3068,8 +3083,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxy-route-policy"
+version = "0.7.0"
+dependencies = [
+ "percent-encoding",
+ "schemars",
+ "serde",
+ "snafu",
+ "url",
+]
+
+[[package]]
+name = "proxy-routing"
+version = "0.7.0"
+dependencies = [
+ "arc-swap",
+ "futures",
+ "parking_lot",
+ "proxy-core",
+ "proxy-route-policy",
+ "proxy-state",
+ "proxy-timing-wheel",
+ "rand 0.10.3",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snafu",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "proxy-server"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3097,15 +3144,19 @@ dependencies = [
 
 [[package]]
 name = "proxy-state"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "dirs",
  "tempfile",
 ]
 
 [[package]]
+name = "proxy-timing-wheel"
+version = "0.7.0"
+
+[[package]]
 name = "proxy-tui"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3119,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ui-services"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3144,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-updater"
-version = "0.6.22"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

@@ -82,14 +82,17 @@ Compatibility and recovery behaviour: [network resilience](docs/network-resilien
 
 ## Management
 
-The desktop subscription page and `http-proxy-cli --controller-port` can enable a
-loopback API for scripts and agents to list nodes, inspect the running listener
-and switch its upstream. It is served as REST and as an MCP server with three
-tools. See [local controller](docs/local-controller.md) for setup, JSON
-responses and curl, and [MCP](docs/mcp.md) to add it to Claude Code, Codex or
-another MCP client. The **Website rules** page and controller API also support
-persistent per-domain and per-port routing through a selected TCP/QUIC node or
-a direct connection.
+Use **Website rules → Route graphs** to give a site an ordered fallback
+chain or make one graph the default for unmatched sites. New TCP streams skip
+unreachable nodes. Background checks follow active graphs and restore recovered
+endpoints automatically. Existing connections stay pinned. See
+[route graphs and node health](docs/routing.md) for setup, recovery limits and
+a complete example.
+
+**Agent access** on desktop and `http-proxy-cli --controller-port` expose the
+same opt-in loopback API for nodes, website rules, graphs and health checks.
+See the [local REST controller](docs/local-controller.md) for curl and OpenAPI
+or [MCP](docs/mcp.md) for the 13 tools available to agents.
 
 | Tool | Purpose |
 | --- | --- |

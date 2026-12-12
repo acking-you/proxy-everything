@@ -8,7 +8,10 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Carrier {
     #[default]
@@ -21,7 +24,8 @@ pub enum Carrier {
 /// Serialized as `{"host", "port", "transport"}`, the spelling the local
 /// controller API and saved website rules share. Decoding validates the host
 /// and port as [`Self::parse`] does.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "EndpointFields", into = "EndpointFields")]
 pub struct UpstreamAddress {
     pub host: String,
@@ -29,6 +33,7 @@ pub struct UpstreamAddress {
     pub carrier: Carrier,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct EndpointFields {
     host: String,

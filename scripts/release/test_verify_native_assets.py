@@ -51,6 +51,15 @@ class ReleaseAssetsTest(unittest.TestCase):
         result = verify_assets.verify(self.directory, self.version, self.commit)
         self.assertEqual(len(result["assets"]), 44)
         self.assertEqual(len((self.directory / "SHA256SUMS").read_text().splitlines()), 44)
+        self.assertEqual(verify_assets.verify(self.directory, self.version, self.commit, check=True), result)
+        for name in ("SHA256SUMS", "release-manifest.json"):
+            path = self.directory / name
+            original = path.read_bytes()
+            path.write_bytes(b"unexpected")
+            with self.assertRaisesRegex(ValueError, name):
+                verify_assets.verify(self.directory, self.version, self.commit, check=True)
+            self.assertEqual(path.read_bytes(), b"unexpected")
+            path.write_bytes(original)
 
     def test_missing_component_prevents_publication(self):
         next(self.directory.glob("http-proxy-admin-*.zip")).unlink()

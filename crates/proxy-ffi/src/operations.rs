@@ -558,10 +558,10 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 return Ok(json!({}));
             }
             Request::SiteRules { directory, change } => {
-                // `{"Ok": {"rules": [...]}}` or `{"Err": kind}`, so the page
-                // can tell an invalid site from a storage failure.
-                let rules = crate::site_rules::apply(&directory, change);
-                return serde_json::to_value(rules.as_deref()).map_err(|error| error.to_string());
+                return Ok(match crate::site_rules::apply(&directory, change) {
+                    Ok(state) => Value::Object([("Ok".to_owned(), state)].into_iter().collect()),
+                    Err(kind) => json!({"Err": kind}),
+                });
             }
             Request::CloseListenerSessions => {
                 if (*handle).running.load(Ordering::Acquire) {

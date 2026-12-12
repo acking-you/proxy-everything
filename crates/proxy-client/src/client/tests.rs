@@ -53,6 +53,7 @@ async fn client_input_deadline_does_not_cancel_outbound_setup() {
     let (_client, stream) = tcp_pair().await;
     tokio::time::pause();
     let context = super::ProxyContext {
+        graph: &std::sync::OnceLock::new(),
         handshake_deadline: tokio::time::Instant::now() + super::CLIENT_SETUP_TIMEOUT,
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         direct_interface: None,

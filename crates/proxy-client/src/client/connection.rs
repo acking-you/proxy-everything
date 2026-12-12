@@ -1,8 +1,10 @@
 //! Route selection and opening direct, external, or encrypted native sessions.
 use std::borrow::Cow;
 
+use proxy_core::ProxyTransport;
 use proxy_core::relay::ExternalProxyTarget;
 use proxy_core::secure_transport::ProxyStream;
+use proxy_core::session::NativeSession;
 #[cfg(feature = "auto-proxy")]
 use proxy_core::util::error_report;
 use snafu::ResultExt;
@@ -311,21 +313,34 @@ pub(super) async fn connect_native(
     node: &str,
     node_port: u16,
 ) -> Result<ServerConnection> {
-    let (stream, msg_key) = proxy_core::session::NativeSession::connect(
-        host,
-        port,
-        node,
-        node_port,
-        proxy_core::ProxyTransport::Tcp,
-    )
-    .await
-    .with_context(|_| TransportSnafu {
-        uri: get_uri(host, port),
-    })?
-    .into_parts();
-    Ok(ServerConnection {
-        stream,
-        need_proxy: true,
-        msg_key,
-    })
+    NativeSession::connect(host, port, node, node_port, ProxyTransport::Tcp)
+        .await
+        .map(ServerConnection::from)
+        .with_context(|_| TransportSnafu {
+            uri: get_uri(host, port),
+        })
+}
+
+pub(super) async fn connect_pinned(
+    host: &str,
+    port: u16,
+    node: &proxy_core::upstream::UpstreamAddress,
+) -> Result<ServerConnection> {
+    NativeSession::connect_pinned(host, port, node, ProxyTransport::Tcp)
+        .await
+        .map(ServerConnection::from)
+        .with_context(|_| TransportSnafu {
+            uri: get_uri(host, port),
+        })
+}
+
+impl From<NativeSession> for ServerConnection {
+    fn from(session: NativeSession) -> Self {
+        let (stream, msg_key) = session.into_parts();
+        Self {
+            stream,
+            need_proxy: true,
+            msg_key,
+        }
+    }
 }

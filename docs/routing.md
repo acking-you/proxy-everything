@@ -1,0 +1,151 @@
+# Route graphs and node health
+
+A graph is an ordered list of alternative upstream nodes. For example, if
+Hong Kong stops responding, a new connection can use Singapore, with Tokyo
+as the last choice. The first reachable candidate carries the whole session.
+Traffic does not pass through all three proxies.
+
+## Set up a graph in CipherRelay
+
+1. Load the **Nodes** catalogue. In **Website rules → Route graphs**, choose
+   **New graph**, add one to eight endpoints and order them by priority.
+   Choose the exact TCP or QUIC endpoint for each entry.
+2. Set a per-node connection timeout. Enable **Use as default** to apply it
+   to unmatched sites. **Restore normal routing** clears this choice without
+   deleting the graph.
+3. Add a website rule when a host needs a different graph, a fixed node or
+   a direct connection. For example, `*.example.org:443` covers
+   `api.example.org:443`. The apex `example.org` needs its own rule.
+4. Use **Test URL** to see the matched rule, skipped endpoints and next
+   candidate without sending traffic, activating the graph or resolving DNS.
+   Use **Scheduler** to check every node in an active graph or run an
+   immediate check. The proxy must be running to probe.
+
+The native library supplies the live view starting with 0.7.0. The app
+keeps the original website editor when paired with an older library.
+Existing profiles have no default graph. Adding one is an explicit change.
+
+## What happens on each connection
+
+- The client keeps its existing process bypass, protected DNS and mandatory
+  direct policy. TUN restrictions on direct connections still apply. The
+  preview covers website policy and reserved destinations. It cannot predict
+  process capture, system routes or a later connection failure.
+- An exact host beats a wildcard. Longer wildcard suffixes win, then an
+  explicit port wins for the same host or suffix. An HTTP(S) URL contributes
+  only its hostname and effective port. Neither the path nor the query,
+  fragment or TLS contents participate. A bare host used for a preview
+  defaults to port 443. A bare host used as a rule covers every port.
+- An explicit rule wins over the default graph. Without either, the usual
+  direct/automatic/upstream configuration applies. Switching the ordinary
+  upstream keeps graph and fixed-node rules intact.
+- New HTTP, HTTPS CONNECT and SOCKS5 CONNECT sessions consult the published
+  graph. Each available candidate gets its own setup deadline, including any
+  required verification. Failures and timeouts advance to the next candidate.
+  All unavailable or failed candidates produce a connection error. An exhausted
+  graph never switches to direct access or another graph.
+- A successful selection pins that stream. No application request is replayed,
+  existing connections cannot migrate, and SOCKS5 UDP associations keep
+  their existing lifetime and transport. The proxy header has no destination
+  acknowledgement. An upstream becoming unresponsive after a cached check
+  or a failure beyond the proxy can still interrupt the current request.
+- A graph stores the exact addresses shown when saved. Replacing a node in
+  the catalogue cannot redirect existing pins. Edit a graph to refresh them.
+  Each graph allows distinct endpoints only, including the carrier. The client
+  only changes carrier if a separately configured candidate specifies it.
+
+## Probe schedule
+
+The listener owns one scheduler for its profile. A graph becomes active on
+real use. It stays active while a session is open and for the idle grace
+period after the last session ends. A default graph with no traffic costs
+no periodic network work. Reading status, opening the UI and running a
+manual probe do not extend the grace period.
+
+| Setting | Default | Accepted values |
+| --- | --- | --- |
+| `enabled` | `true` | Pause or resume periodic probes |
+| `mode` | `native` | `native` or `carrier` |
+| `interval_s` | 30 | 5–3600 seconds |
+| `recheck_s` | 10 | 1 second through `interval_s` |
+| `jitter_s` | 3 | 0–30 seconds, added independently to each ticket |
+| `max_concurrency` | 4 | 1–16 simultaneous manual and scheduled checks |
+| `idle_grace_s` | 300 | 1–86400 seconds |
+
+`native` uses the existing encrypted control Ping with the listener's
+configured proxy key. It sends no application data or administrator token.
+On a cold or expired endpoint, concurrent connection attempts share the
+verification. A positive verification is reused for up to
+`2 × interval_s + jitter_s + 3` seconds unless a failure invalidates it.
+If peers require a separate control key, explicitly choose `carrier`.
+Transport checks establish the selected carrier. A TCP port that accepts
+connections without responding can pass that weaker check.
+
+- A failed check or connection marks the endpoint unreachable. The next
+  connection skips it until a successful check or expiry. A successful
+  recheck restores priority for new connections. Expired health becomes
+  unknown, so a stale negative result cannot block a node forever. Negative
+  results live for `2 × recheck_s + jitter_s + 3` seconds.
+- A manual request queues immediately, even for an idle graph or while
+  periodic checks are paused. It preserves an existing periodic deadline.
+  A real setup failure can bring that deadline forward. Pausing leaves
+  in-flight checks, connection failure handling and cold verification intact.
+- Identical node IDs, hosts, ports and carriers share health and one ticket
+  across graphs. The scheduler coalesces pending and running checks.
+  Each background check has a three-second deadline. A late result cannot
+  overwrite the result of a newer attempt.
+- The monotonic timing wheel has three levels of 64 slots at a one-second
+  resolution. The scheduler wakes for changes or active tickets. After system
+  sleep it skips elapsed turns and issues at most one due check per endpoint.
+  Stopping the listener cancels its outstanding work. Restarting invalidates
+  cached verification and health.
+- The last 128 events are kept in memory, newest first. They contain endpoint
+  identities, timing, result and recovery information. Health, open session
+  counts and timestamps are excluded from the saved configuration.
+
+## Agent example
+
+Enable the [local controller](local-controller.md) and use its `west` and
+`east` catalogue example. The following requests assume the `base` and `auth`
+shell variables from that guide. The controller accepts catalogue IDs and
+carriers. It resolves pins itself. Omit credentials from stored examples.
+
+```sh
+curl --noproxy '*' -fsS -H "$auth" "$base/v1/nodes"
+curl --noproxy '*' -fsS -X PUT -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"id":"daily","name":"Daily","connect_timeout_ms":3000,"make_default":true,
+       "chain":[{"node_id":"west","transport":"tcp"},{"node_id":"east","transport":"tcp"}]}' \
+  "$base/v1/routes/daily"
+curl --noproxy '*' -fsS -X PUT -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"id":"work","name":"Work","chain":[{"node_id":"east","transport":"tcp"},
+       {"node_id":"west","transport":"quic"}]}' "$base/v1/routes/work"
+curl --noproxy '*' -fsS -X PUT -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"site":"*.example.org:443","target":{"action":"graph","graph_id":"work"}}' \
+  "$base/v1/rules"
+curl --noproxy '*' -fsS -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"url":"https://api.example.org/path"}' "$base/v1/routes/resolve"
+curl --noproxy '*' -fsS -X PATCH -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"interval_s":45,"recheck_s":8}' "$base/v1/scheduler"
+curl --noproxy '*' -fsS -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"graph_id":"work"}' "$base/v1/probes"
+curl --noproxy '*' -fsS -H "$auth" "$base/v1/health"
+```
+
+To undo this example, delete the website rule, put `{"graph_id":null}` to
+`/v1/routes/default` and delete the unused graphs. Restore your original
+schedule with `PATCH /v1/scheduler`. [REST operations](local-controller.md#route-graphs-and-health)
+and [MCP tools](mcp.md) read and update the same profile as the app.
+
+## Storage and ownership
+
+The profile supports 256 rules, 64 graphs and a 1 MiB file. Graph IDs contain
+1–64 ASCII letters, digits, underscores or hyphens. `default` is reserved.
+Names occupy at most 256 UTF-8 bytes. Per-node timeout is 100–10000 ms and
+defaults to 3000 ms. A referenced graph cannot be deleted.
+
+`proxy-route-policy` owns parsing and limits. `proxy-routing` validates and
+atomically replaces a profile before publishing its compiled rule order and
+pinned endpoints. Readers keep one snapshot throughout setup.
+`proxy-timing-wheel` has no runtime dependency. `proxy-controller` adapts the
+same store to HTTP and MCP. Flutter uses the existing off-thread `site_rules`
+operation. No new wire field, C entry point or ownership convention is needed.

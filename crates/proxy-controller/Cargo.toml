@@ -1,0 +1,22 @@
+[package]
+name = "proxy-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+proxy-core.workspace = true
+proxy-routing = { workspace = true, features = ["schema"] }
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
+tokio-util.workspace = true
+tracing.workspace = true

@@ -1,0 +1,155 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "CipherRelay local controller", "version": "1.1"},
+  "security": [{"bearer": []}],
+  "paths": {
+    "/v1/routes": {
+      "get": {"operationId": "listRouteGraphs", "summary": "Read ordered graphs, default and activity", "responses": {"200": {"description": "Read ordered graphs, default and activity", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RouteList"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/routes/{id}": {
+      "put": {"operationId": "setRouteGraph", "summary": "Pin a chain of catalogue endpoints. Body ID must match the path.", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/GraphId"}}], "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GraphInput"}}}}, "responses": {"200": {"description": "Pin a chain of catalogue endpoints. Body ID must match the path.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RouteList"}}}}, "default": {"$ref": "#/components/responses/Error"}}},
+      "delete": {"operationId": "deleteRouteGraph", "summary": "Delete an unreferenced graph", "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/GraphId"}}], "responses": {"200": {"description": "Delete an unreferenced graph", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RouteList"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/routes/default": {
+      "put": {"operationId": "setDefaultRoute", "summary": "Choose the default graph or restore normal routing with null", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SetDefault"}}}}, "responses": {"200": {"description": "Choose the default graph or restore normal routing with null", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RouteList"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/routes/resolve": {
+      "post": {"operationId": "resolveRoute", "summary": "Preview a destination without activating a route", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Destination"}}}}, "responses": {"200": {"description": "Preview a destination without activating a route", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Preview"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/scheduler": {
+      "get": {"operationId": "getProbeScheduler", "summary": "Read active graphs and probe deadlines", "responses": {"200": {"description": "Read active graphs and probe deadlines", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Scheduler"}}}}, "default": {"$ref": "#/components/responses/Error"}}},
+      "put": {"operationId": "setProbeScheduler", "summary": "Replace probe policy", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProbePolicy"}}}}, "responses": {"200": {"description": "Replace probe policy", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Scheduler"}}}}, "default": {"$ref": "#/components/responses/Error"}}},
+      "patch": {"operationId": "patchProbeScheduler", "summary": "Update supplied policy fields only", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PolicyPatch"}}}}, "responses": {"200": {"description": "Update supplied policy fields only", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Scheduler"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/scheduler/events": {
+      "get": {"operationId": "listProbeEvents", "summary": "Read recent results, newest first", "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 128}}], "responses": {"200": {"description": "Read recent results, newest first", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Events"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/probes": {
+      "post": {"operationId": "runNodeProbe", "summary": "Queue manual checks for catalogue endpoints", "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProbeInput"}}}}, "responses": {"200": {"description": "Queue manual checks for catalogue endpoints", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProbeReceipt"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/health": {
+      "get": {"operationId": "getNodeHealth", "summary": "Read cached reachability", "responses": {"200": {"description": "Read cached reachability", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealthList"}}}}, "default": {"$ref": "#/components/responses/Error"}}}
+    },
+    "/v1/nodes": {"get": {
+      "operationId": "listNodes",
+      "summary": "List selectable node IDs and their available endpoints",
+      "responses": {
+        "200": {"description": "Current catalogue", "content": {"application/json": {"schema": {
+          "type": "object", "required": ["nodes"],
+          "properties": {"nodes": {"type": "array", "items": {"$ref": "#/components/schemas/Node"}}}
+        }}}},
+        "default": {"$ref": "#/components/responses/Error"}
+      }
+    }},
+    "/v1/status": {"get": {
+      "operationId": "getStatus",
+      "summary": "Read listener state and active selection",
+      "responses": {"200": {"$ref": "#/components/responses/Status"}, "default": {"$ref": "#/components/responses/Error"}}
+    }},
+    "/v1/rules": {
+      "get": {
+        "operationId": "listWebsiteRules", "summary": "Read saved website routes",
+        "responses": {"200": {"$ref": "#/components/responses/Rules"}, "default": {"$ref": "#/components/responses/Error"}}
+      },
+      "put": {
+        "operationId": "setWebsiteRule", "summary": "Add or replace one website route for new connections",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RuleInput"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/Rules"}, "default": {"$ref": "#/components/responses/Error"}}
+      },
+      "delete": {
+        "operationId": "removeWebsiteRule", "summary": "Remove one website route",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object", "required": ["site"], "additionalProperties": false, "properties": {"site": {"type": "string"}}
+        }}}},
+        "responses": {"200": {"$ref": "#/components/responses/Rules"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/v1/switch": {"post": {
+      "operationId": "switchNode",
+      "summary": "Select the upstream used by subsequent proxy connections",
+      "requestBody": {"required": true, "content": {"application/json": {"schema": {
+        "type": "object", "required": ["node_id", "transport"], "additionalProperties": false,
+        "properties": {
+          "node_id": {"type": "string", "pattern": "\\S", "description": "ID from listNodes"},
+          "transport": {"$ref": "#/components/schemas/Transport"},
+          "close_existing": {"type": "boolean", "default": false, "description": "Close open listener sessions after the switch succeeds"}
+        }
+      }}}},
+      "responses": {"200": {"$ref": "#/components/responses/Status"}, "default": {"$ref": "#/components/responses/Error"}}
+    }}
+  },
+  "components": {
+    "securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+    "schemas": {
+      "GraphId": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$", "not": {"const": "default"}},
+      "GraphTarget": {"type": "object", "properties": {"action": {"const": "graph"}, "graph_id": {"$ref": "#/components/schemas/GraphId"}}, "additionalProperties": false, "required": ["action", "graph_id"]},
+      "NodeRef": {"type": "object", "properties": {"node_id": {"type": "string"}, "transport": {"$ref": "#/components/schemas/Transport"}}, "additionalProperties": false, "required": ["node_id", "transport"]},
+      "PinnedNode": {"type": "object", "properties": {"node_id": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "transport": {"$ref": "#/components/schemas/Transport"}}, "required": ["node_id", "host", "port", "transport"]},
+      "GraphInput": {"type": "object", "properties": {"id": {"$ref": "#/components/schemas/GraphId"}, "name": {"type": "string"}, "chain": {"type": "array", "items": {"$ref": "#/components/schemas/NodeRef"}, "minItems": 1, "maxItems": 8}, "connect_timeout_ms": {"type": "integer", "minimum": 100, "maximum": 10000}, "make_default": {"type": "boolean"}}, "additionalProperties": false, "required": ["id", "name", "chain"]},
+      "Graph": {"type": "object", "properties": {"id": {"$ref": "#/components/schemas/GraphId"}, "name": {"type": "string"}, "chain": {"type": "array", "items": {"$ref": "#/components/schemas/PinnedNode"}}, "connect_timeout_ms": {"type": "integer", "minimum": 100, "maximum": 10000}}, "required": ["id", "name", "chain", "connect_timeout_ms"]},
+      "GraphActivity": {"type": "object", "properties": {"graph_id": {"$ref": "#/components/schemas/GraphId"}, "active": {"type": "boolean"}, "connections": {"type": "integer", "minimum": 0}, "last_use_ago_ms": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}}, "required": ["graph_id", "active", "connections", "last_use_ago_ms"]},
+      "RouteList": {"type": "object", "properties": {"graphs": {"type": "array", "items": {"$ref": "#/components/schemas/Graph"}}, "default_graph": {"oneOf": [{"$ref": "#/components/schemas/GraphId"}, {"type": "null"}]}, "activity": {"type": "array", "items": {"$ref": "#/components/schemas/GraphActivity"}}}, "required": ["graphs", "default_graph", "activity"]},
+      "SetDefault": {"type": "object", "properties": {"graph_id": {"oneOf": [{"$ref": "#/components/schemas/GraphId"}, {"type": "null"}]}}, "additionalProperties": false, "required": ["graph_id"]},
+      "Destination": {"oneOf": [{"type": "object", "properties": {"url": {"type": "string"}}, "additionalProperties": false, "required": ["url"]}, {"type": "object", "properties": {"host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}}, "additionalProperties": false, "required": ["host"]}]},
+      "Preview": {"type": "object", "properties": {"host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "matched_rule": {"oneOf": [{"type": "string"}, {"type": "null"}]}, "target": {"oneOf": [{"$ref": "#/components/schemas/GraphTarget"}, {"$ref": "#/components/schemas/Direct"}, {"$ref": "#/components/schemas/NodeTarget"}, {"$ref": "#/components/schemas/GraphTarget"}, {"type": "null"}]}, "chosen": {"oneOf": [{"$ref": "#/components/schemas/PinnedNode"}, {"type": "null"}]}, "skipped": {"type": "array", "items": {"$ref": "#/components/schemas/PinnedNode"}}, "protected": {"type": "boolean"}, "exhausted": {"type": "boolean"}}, "required": ["host", "port", "matched_rule", "target", "chosen", "skipped", "protected", "exhausted"]},
+      "ProbePolicy": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "interval_s": {"type": "integer", "minimum": 5, "maximum": 3600}, "recheck_s": {"type": "integer", "minimum": 1, "maximum": 3600}, "jitter_s": {"type": "integer", "minimum": 0, "maximum": 30}, "idle_grace_s": {"type": "integer", "minimum": 1, "maximum": 86400}, "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 16}, "mode": {"enum": ["native", "carrier"]}}, "additionalProperties": false, "required": ["enabled", "interval_s", "recheck_s", "jitter_s", "idle_grace_s", "max_concurrency"]},
+      "PolicyPatch": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "interval_s": {"type": "integer", "minimum": 5, "maximum": 3600}, "recheck_s": {"type": "integer", "minimum": 1, "maximum": 3600}, "jitter_s": {"type": "integer", "minimum": 0, "maximum": 30}, "idle_grace_s": {"type": "integer", "minimum": 1, "maximum": 86400}, "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 16}, "mode": {"enum": ["native", "carrier"]}}, "additionalProperties": false},
+      "Health": {"type": "object", "properties": {"node_id": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "transport": {"$ref": "#/components/schemas/Transport"}, "state": {"enum": ["unknown", "unreachable", "reachable"]}, "outcome": {"oneOf": [{"enum": ["timeout", "connection_failed", "reachable"]}, {"type": "null"}]}, "latency_ms": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}, "expires_in_ms": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}, "checked_ago_ms": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}, "next_in_ms": {"oneOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]}, "queued": {"type": "boolean"}, "probing": {"type": "boolean"}}, "required": ["node_id", "host", "port", "transport", "state", "outcome", "latency_ms", "expires_in_ms", "checked_ago_ms", "next_in_ms", "queued", "probing"]},
+      "HealthList": {"type": "object", "properties": {"nodes": {"type": "array", "items": {"$ref": "#/components/schemas/Health"}}}, "required": ["nodes"]},
+      "Scheduler": {"type": "object", "properties": {"running": {"type": "boolean"}, "policy": {"$ref": "#/components/schemas/ProbePolicy"}, "graphs": {"type": "array", "items": {"$ref": "#/components/schemas/GraphActivity"}}, "nodes": {"type": "array", "items": {"$ref": "#/components/schemas/Health"}}}, "required": ["running", "policy", "graphs", "nodes"]},
+      "ProbeInput": {"oneOf": [
+        {"type": "object", "properties": {"scope": {"const": "active"}}, "additionalProperties": false, "required": ["scope"]},
+        {"type": "object", "properties": {"graph_id": {"$ref": "#/components/schemas/GraphId"}}, "additionalProperties": false, "required": ["graph_id"]},
+        {"$ref": "#/components/schemas/NodeRef"},
+        {"type": "object", "required": ["graph_id", "node_id", "transport"], "additionalProperties": false, "properties": {"graph_id": {"$ref": "#/components/schemas/GraphId"}, "node_id": {"type": "string"}, "transport": {"$ref": "#/components/schemas/Transport"}}}
+      ]},
+      "ProbeReceipt": {"type": "object", "properties": {"queued": {"type": "integer", "minimum": 0}, "coalesced": {"type": "integer", "minimum": 0}}, "required": ["queued", "coalesced"]},
+      "Event": {"type": "object", "properties": {"node_id": {"type": "string"}, "host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "transport": {"$ref": "#/components/schemas/Transport"}, "at_ms": {"type": "integer", "minimum": 0}, "graph_id": {"oneOf": [{"$ref": "#/components/schemas/GraphId"}, {"type": "null"}]}, "outcome": {"enum": ["timeout", "connection_failed", "reachable"]}, "source": {"enum": ["connection", "manual", "scheduled"]}, "latency_ms": {"type": "integer", "minimum": 0}, "recovered": {"type": "boolean"}}, "required": ["node_id", "host", "port", "transport", "at_ms", "graph_id", "outcome", "source", "latency_ms", "recovered"]},
+      "Events": {"type": "object", "properties": {"events": {"type": "array", "items": {"$ref": "#/components/schemas/Event"}}}, "required": ["events"]},
+      "Transport": {"type": "string", "enum": ["tcp", "quic"]},
+      "Endpoint": {
+        "type": "object", "required": ["host", "port", "transport"],
+        "properties": {"host": {"type": "string"}, "port": {"type": "integer", "minimum": 1, "maximum": 65535}, "transport": {"$ref": "#/components/schemas/Transport"}}
+      },
+      "Node": {
+        "type": "object", "required": ["id", "endpoints"],
+        "properties": {"id": {"type": "string"}, "endpoints": {"type": "array", "items": {"$ref": "#/components/schemas/Endpoint"}}}
+      },
+      "Status": {
+        "type": "object", "required": ["running", "active", "local_port"],
+        "properties": {
+          "running": {"type": "boolean", "description": "Whether the local proxy listener is running"},
+          "local_port": {"type": ["integer", "null"]},
+          "active": {"type": ["object", "null"], "required": ["node_id", "endpoint"], "properties": {
+            "node_id": {"type": ["string", "null"]}, "endpoint": {"$ref": "#/components/schemas/Endpoint"}
+          }}
+        }
+      },
+      "Direct": {"type": "object", "required": ["action"], "additionalProperties": false, "properties": {"action": {"const": "direct"}}},
+      "NodeTarget": {"type": "object", "required": ["action", "node_id", "transport"], "properties": {
+        "action": {"const": "node"}, "node_id": {"type": "string"}, "transport": {"$ref": "#/components/schemas/Transport"}
+      }},
+      "RuleInput": {"type": "object", "required": ["site", "target"], "additionalProperties": false, "properties": {
+        "previous": {"type": "string", "description": "Previous site when renaming a rule atomically."},
+        "site": {"type": "string", "description": "Exact host or *.suffix with optional port. HTTP(S) URLs select the effective host and port."},
+        "target": {"oneOf": [{"$ref": "#/components/schemas/GraphTarget"}, {"$ref": "#/components/schemas/Direct"}, {"$ref": "#/components/schemas/NodeTarget", "unevaluatedProperties": false}]}
+      }},
+      "SavedRule": {"type": "object", "required": ["site", "target"], "properties": {
+        "site": {"type": "string"},
+        "target": {"oneOf": [{"$ref": "#/components/schemas/GraphTarget"}, {"$ref": "#/components/schemas/Direct"}, {
+          "allOf": [{"$ref": "#/components/schemas/NodeTarget"}, {"$ref": "#/components/schemas/Endpoint"}]
+        }]}
+      }},
+      "Failure": {
+        "type": "object", "required": ["error"], "properties": {"error": {
+          "type": "object", "required": ["kind", "message"], "properties": {"kind": {"type": "string"}, "message": {"type": "string"}}
+        }}
+      }
+    },
+    "responses": {
+      "Status": {"description": "Current listener and upstream", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}},
+      "Rules": {"description": "Saved rules with canonical sites and resolved destinations", "content": {"application/json": {"schema": {"type": "object", "required": ["rules"], "properties": {"graphs": {"type": "array", "items": {"$ref": "#/components/schemas/Graph"}}, "default_graph": {"$ref": "#/components/schemas/GraphId"}, "scheduler": {"$ref": "#/components/schemas/ProbePolicy"}, "rules": {"type": "array", "items": {"$ref": "#/components/schemas/SavedRule"}}}}}}},
+      "Error": {"description": "Stable error kind and actionable message", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}}}}
+    }
+  }
+}

@@ -38,6 +38,10 @@ with Liftgate's crates-first approach and a proxy-specific test policy.
 | `crates/proxy-metrics` | Bounded connection history and per-host statistics |
 | `crates/proxy-relay` | Relay configuration, target selection and connection accounting |
 | `crates/proxy-client` | Local HTTP/HTTPS/SOCKS5 proxy, TUN integration, `http-proxy-cli` |
+| `crates/proxy-route-policy` | Pure site parsing, IDs and probe policy |
+| `crates/proxy-timing-wheel` | Monotonic keyed deadlines, independent of the runtime |
+| `crates/proxy-routing` | Atomic graph edits, stream decisions, health state and scheduled probes |
+| `crates/proxy-controller` | Authenticated loopback REST, OpenAPI and MCP adapters |
 | `crates/proxy-server` | Server, control plane, relay routing, managed SOCKS5, `http-proxy-admin` |
 | `crates/proxy-tui` | Terminal control-plane UI, `proxy-tui` |
 | `crates/proxy-ffi` | C ABI for Flutter, built as `http_proxy` |
@@ -152,6 +156,10 @@ cargo fmt --manifest-path deps/tun2proxy/Cargo.toml -- --check
   never changes the wire protocol, and there is no silent fallback between
   carriers. `CarrierStream` behaves the same on both: `shutdown` half-closes,
   and dropping delivers the bytes already written before closing.
+- Graphs select an explicitly pinned carrier per hop on new TCP streams.
+  Retry only before handing user payload to the selected session. Never replay
+  bytes or fall through to a different policy on exhaustion. Preserve protected
+  DNS, process bypass and forced-direct precedence. See [routing](docs/routing.md).
 - SOCKS5 UDP preserves datagram boundaries. Drop `FRAG != 0` packets without
   ending an otherwise valid association. A UDP association belongs to its
   control connection and stays pinned to the validated client endpoint.

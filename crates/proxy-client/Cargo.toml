@@ -6,16 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-arc-swap.workspace = true
-percent-encoding.workspace = true
+proxy-controller.workspace = true
+proxy-routing.workspace = true
 tempfile.workspace = true
 url.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-subtle.workspace = true
-rmcp.workspace = true
-schemars.workspace = true
 proxy-core = { workspace = true, features = ["cli-dep"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }

@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use proxy_client::controller::ApiError;
-use proxy_client::site_rules::{Rule, RuleSet, RulesError, Site, SiteRules, Target};
+use proxy_client::site_rules::{
+    Graph, GraphId, Hop, ProbePolicy, ProbeRequest, Rule, RulesError, Site, SiteRules, Target,
+};
 use proxy_core::util::error_report;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 const FILE_NAME: &str = "website-rules.json";
 
@@ -42,39 +45,104 @@ pub(crate) enum Change {
     Remove {
         site: String,
     },
+    SetGraph {
+        graph: Graph,
+        #[serde(default)]
+        make_default: bool,
+    },
+    DeleteGraph {
+        id: GraphId,
+    },
+    SetDefault {
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        graph_id: Option<GraphId>,
+    },
+    SetEnabled {
+        enabled: bool,
+    },
+    SetScheduler {
+        policy: ProbePolicy,
+    },
+    Resolve {
+        site: String,
+    },
+    Probe {
+        graph_id: Option<GraphId>,
+        node: Option<Hop>,
+    },
 }
 
-/// The rules after `change`, failing with the controller API's error kinds.
-pub(crate) fn apply(directory: &Path, change: Change) -> Result<Arc<RuleSet>, ApiError> {
-    enum Operation {
-        List,
-        Set { previous: Option<Site>, rule: Rule },
-        Remove(Site),
-    }
-    let site = |site: String| site.parse::<Site>().map_err(|_| ApiError::InvalidRule);
-    let edit = match change {
-        Change::List => Operation::List,
+fn storage(error: RulesError) -> ApiError {
+    tracing::warn!(error = %error_report(&error), "website route operation failed");
+    ApiError::from(error)
+}
+
+/// The native operation worker owns all file and serialization work. One
+/// snapshot contains the pinned configuration and its live activity.
+pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError> {
+    let rules = open(directory).map_err(storage)?;
+    let site = |input: String| input.parse::<Site>().map_err(|_| ApiError::InvalidRule);
+    match change {
+        Change::List => {}
         Change::Set {
             previous,
             site: input,
             target,
-        } => Operation::Set {
-            previous: previous.map(site).transpose()?,
-            rule: Rule {
-                site: site(input)?,
-                target,
-            },
-        },
-        Change::Remove { site: input } => Operation::Remove(site(input)?),
-    };
-    open(directory)
-        .and_then(|rules| match edit {
-            Operation::List => Ok(rules.snapshot()),
-            Operation::Set { previous, rule } => rules.replace(previous.as_ref(), rule),
-            Operation::Remove(site) => rules.remove(&site),
-        })
-        .map_err(|error| {
-            tracing::warn!(error = %error_report(&error), "website rule operation failed");
-            ApiError::from(error)
-        })
+        } => {
+            let previous = previous.map(site).transpose()?;
+            rules
+                .replace(
+                    previous.as_ref(),
+                    Rule {
+                        site: site(input)?,
+                        target,
+                    },
+                )
+                .map_err(storage)?;
+        }
+        Change::Remove { site: input } => {
+            rules.remove(&site(input)?).map_err(storage)?;
+        }
+        Change::SetGraph {
+            graph,
+            make_default,
+        } => {
+            rules.set_graph(graph, make_default).map_err(storage)?;
+        }
+        Change::DeleteGraph { id } => {
+            rules.delete_graph(&id).map_err(storage)?;
+        }
+        Change::SetDefault { graph_id } => {
+            rules.set_default(graph_id).map_err(storage)?;
+        }
+        Change::SetEnabled { enabled } => {
+            rules
+                .update_scheduler(|p| p.enabled = enabled)
+                .map_err(storage)?;
+        }
+        Change::SetScheduler { policy } => {
+            rules.update_scheduler(|p| *p = policy).map_err(storage)?;
+        }
+        Change::Resolve { site: input } => {
+            let result = rules
+                .preview(&site(input)?)
+                .map_err(|_| ApiError::InvalidRule)?;
+            return Ok(json!({"preview": result}));
+        }
+        Change::Probe { graph_id, node } => {
+            let request = match (graph_id, node) {
+                (Some(id), None) => ProbeRequest::Graph(id),
+                (None, Some(hop)) => ProbeRequest::Pinned(hop),
+                (None, None) => ProbeRequest::Active,
+                _ => return Err(ApiError::InvalidRequest),
+            };
+            rules.request_probe(request)?;
+        }
+    }
+    let (config, status) = rules.inspect();
+    Ok(json!({
+        "rules": config.rules(), "graphs": config.graphs(),
+        "default_graph": config.default_graph(), "scheduler": config.scheduler(),
+        "status": status, "events": rules.events(20),
+    }))
 }
