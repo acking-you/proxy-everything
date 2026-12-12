@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proxy_client::client::{
     ClientConfig, ClientRuntimeConfig, run_client_with_listener_runtime_config,
 };
+use proxy_client::site_rules::{Graph, Hop, Outcome, Reachability, SiteRules};
 use proxy_core::config::{DEFAULT_SECRET_KEY, runtime};
 use proxy_core::control::{ControlClient, ControlOp, ControlRequest, ControlResult};
 use proxy_core::datagram::{DatagramAddress, encode_socks5_udp_packet, parse_socks5_udp_packet};
@@ -116,11 +117,13 @@ async fn protocol_round_trips(protocol: WireProtocol) {
     let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_addr = client_listener.local_addr().unwrap();
     let client_cancel = CancellationToken::new();
+    let rules = Arc::new(SiteRules::open(state_dir.join("rules.json")).unwrap());
     let client_task = tokio::spawn(run_client_with_listener_runtime_config(
         client_listener,
         client_cancel.clone(),
         None,
         Some(ClientRuntimeConfig {
+            site_rules: Some(rules.clone()),
             client: ClientConfig {
                 enable_auto_proxy: false,
                 enable_udp: true,
@@ -153,6 +156,61 @@ async fn protocol_round_trips(protocol: WireProtocol) {
     )
     .await;
     assert_http_round_trip(client_addr).await;
+
+    // Run the same POST through a broken primary and a real encrypted
+    // fallback. Legacy sees a refused port, v3 sees a stalled handshake.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let primary = socket.local_addr().unwrap();
+    let _stall = if protocol == WireProtocol::V3 {
+        Some(socket.listen(1).unwrap())
+    } else {
+        None
+    };
+    let hop = |id: &str, addr: std::net::SocketAddr| Hop {
+        node_id: id.to_owned().try_into().unwrap(),
+        endpoint: proxy_core::upstream::UpstreamAddress::parse(&addr.to_string()).unwrap(),
+    };
+    rules
+        .update_scheduler(|policy| policy.enabled = false)
+        .unwrap();
+    let graph = Graph {
+        id: "failover".to_owned().try_into().unwrap(),
+        name: "Local".into(),
+        chain: vec![hop("primary", primary), hop("secondary", server_addr)],
+        connect_timeout_ms: 800,
+    };
+    rules.set_graph(graph.clone(), true).unwrap();
+    assert_http_round_trip(client_addr).await;
+    let status = rules.status();
+    assert_eq!(status.nodes[0].state, Reachability::Unreachable);
+    if protocol == WireProtocol::V3 {
+        assert_eq!(status.nodes[0].outcome, Some(Outcome::Timeout));
+    }
+    assert_eq!(status.nodes[1].state, Reachability::Reachable);
+    assert_http_round_trip(client_addr).await;
+    assert_eq!(
+        rules
+            .events(128)
+            .iter()
+            .filter(|e| e.hop.node_id.as_str() == "primary")
+            .count(),
+        1
+    );
+
+    // A known-down graph must not leak to the healthy global upstream.
+    let mut exhausted = graph;
+    exhausted.chain.truncate(1);
+    rules.set_graph(exhausted, false).unwrap();
+    let mut connect = TcpStream::connect(client_addr).await.unwrap();
+    connect
+        .write_all(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = [0; 12];
+    connect.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 502");
+    rules.set_default(None).unwrap();
 
     let chained_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let chained_addr = chained_listener.local_addr().unwrap();

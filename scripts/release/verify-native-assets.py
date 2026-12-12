@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject incomplete or mixed-source native releases and write their checksums."""
+"""Verify a native release matrix, then write or check its manifests."""
 import argparse
 import hashlib
 import json
@@ -42,7 +42,7 @@ def load_alignments(elf):
     return alignments
 
 
-def verify(directory, version, source_commit):
+def verify(directory, version, source_commit, *, check=False):
     expected = []
     for binary, targets in [(b, BINARY_TARGETS) for b in BINARIES] + [("libhttp_proxy", FFI_TARGETS)]:
         for target in targets:
@@ -83,19 +83,30 @@ def verify(directory, version, source_commit):
             if provenance != expected_info:
                 raise ValueError(f"{path.name}: build provenance mismatch")
             for name in required:
-                if not read(name):
+                data = read(name)
+                if not data:
                     raise ValueError(f"{path.name}: empty {name}")
-            if target in ANDROID_16K_TARGETS:
-                alignments = load_alignments(read("libhttp_proxy.so"))
-                if not alignments or min(alignments) < ANDROID_PAGE_SIZE:
-                    raise ValueError(f"{path.name}: libhttp_proxy.so LOAD alignment {alignments} is below 16 KB")
+                if name == "libhttp_proxy.so" and target in ANDROID_16K_TARGETS:
+                    alignments = load_alignments(data)
+                    if not alignments or min(alignments) < ANDROID_PAGE_SIZE:
+                        raise ValueError(f"{path.name}: libhttp_proxy.so LOAD alignment {alignments} is below 16 KB")
+                del data
         with path.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
         manifest["assets"].append({"name": path.name, "size": path.stat().st_size,
                                    "sha256": digest,
                                    "target": target, "component": binary})
-    (directory / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    (directory / "SHA256SUMS").write_text("".join(f"{a['sha256']}  {a['name']}\n" for a in manifest["assets"]))
+    reports = {
+        "release-manifest.json": json.dumps(manifest, indent=2) + "\n",
+        "SHA256SUMS": "".join(f"{a['sha256']}  {a['name']}\n" for a in manifest["assets"]),
+    }
+    for name, text in reports.items():
+        path = directory / name
+        if check:
+            if path.read_bytes() != text.encode():
+                raise ValueError(f"Published {name} differs from the verified archives")
+        else:
+            path.write_bytes(text.encode())
     return manifest
 
 
@@ -104,6 +115,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("version")
     parser.add_argument("source_commit")
+    parser.add_argument("--check", action="store_true",
+                        help="compare published SHA256SUMS and release-manifest.json without modifying them")
     args = parser.parse_args()
-    result = verify(args.directory, args.version, args.source_commit)
+    result = verify(args.directory, args.version, args.source_commit, check=args.check)
     print(f"Verified {len(result['assets'])} fresh native archives for {args.version} at {args.source_commit}")

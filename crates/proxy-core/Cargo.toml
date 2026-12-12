@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+schemars = { workspace = true, optional = true }
 proxy-state.workspace = true
 proxy-nodes.workspace = true
 proxy-metrics.workspace = true
@@ -99,6 +100,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
+schema = ["dep:schemars"]
 # Store builds never disclose lookup targets or download a GeoIP database.
 no-external-geo = []
 default = ["tokio", "auto-proxy"]

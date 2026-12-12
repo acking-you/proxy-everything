@@ -1,11 +1,13 @@
 //! The controller's operations as Model Context Protocol tools, served over
 //! Streamable HTTP at [`PATH`] behind the controller's bearer token.
 //!
-//! Three tools cover the whole API, and each returns the same [`ProxyState`],
-//! so a code-mode client programs against one generated result type.
+//! Schemas and execution share the same pinned endpoints and route policy as REST.
 use std::sync::Arc;
 
 use proxy_core::upstream::{Carrier, UpstreamAddress};
+use proxy_routing::{
+    NodeId, ProbeReceipt, RoutePreview, Rule, RuleSet, SchedulerStatus, Site, Target,
+};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
@@ -16,18 +18,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::{ApiError, Host, Node, Selection, Shared, Status, TargetInput};
-use crate::site_rules::{NodeId, RuleSet, Site, Target};
+use super::routes::{
+    DefaultInput, Destination, EventInput, Events, GraphInput, GraphKey, NodeHealth, ProbeInput,
+    RouteList, SchedulerPatch,
+};
+use super::{ApiError, Host, Node, Selection, Shared, Status};
 
 pub(super) const PATH: &str = "/mcp";
 const MAX_BODY_BYTES: usize = 64 * 1024;
-const INSTRUCTIONS: &str = "CipherRelay is the local encrypted proxy on this computer. \
-                            get_proxy_state reads the listener, the upstream new connections use, \
-                            the selectable nodes and the website rules. switch_node selects the \
-                            node and transport for new connections. set_website_rule sends one \
-                            website directly or through a chosen node, or back to the default \
-                            route. Changes apply to connections opened afterwards; switch_node \
-                            can also close open ones. Every tool returns the resulting state.";
+const INSTRUCTIONS: &str =
+    "CipherRelay is the local encrypted proxy on this computer. get_proxy_state reads the \
+     listener, the ordinary upstream, the default graph, available nodes and website rules. \
+     switch_node changes the ordinary upstream. set_website_rule sends one website directly, \
+     through a node or through a saved route graph. list_route_graphs and resolve_route explain \
+     new connections. get_probe_scheduler shows health checks. Changes apply to new connections. \
+     Only switch_node can also close open ones.";
 
 pub(super) type Service<H> = StreamableHttpService<Tools<H>, NeverSessionManager>;
 
@@ -108,6 +113,7 @@ pub(super) struct ActiveUpstream {
 pub(super) enum RuleRoute {
     Direct,
     Node,
+    Graph,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -115,6 +121,8 @@ pub(super) struct WebsiteRule {
     /// Canonical form: `[*.]host[:port]`.
     site: String,
     route: RuleRoute,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_id: Option<String>,
     /// Set when the route is `node`.
     #[serde(skip_serializing_if = "Option::is_none")]
     node_id: Option<String>,
@@ -123,14 +131,17 @@ pub(super) struct WebsiteRule {
     endpoint: Option<Endpoint>,
 }
 
-/// What every tool returns.
+/// State returned by the original listener, switching and website tools.
 #[derive(Serialize, JsonSchema)]
 pub(super) struct ProxyState {
     /// Whether the local proxy listener is running.
     running: bool,
     local_port: Option<u16>,
-    /// The upstream new connections use; null while stopped.
+    /// Normal upstream when no website or default graph takes precedence. Null while stopped.
     active: Option<ActiveUpstream>,
+    /// Graph used for unmatched websites, when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_graph: Option<String>,
     /// Selectable nodes, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     nodes: Option<Vec<NodeEntry>>,
@@ -152,6 +163,7 @@ impl ProxyState {
                 node_id: active.node_id.map(String::from),
                 endpoint: (&active.endpoint).into(),
             }),
+            default_graph: rules.default_graph().map(|id| id.as_str().to_owned()),
             nodes: nodes.map(|nodes| {
                 nodes
                     .into_iter()
@@ -168,12 +180,21 @@ impl ProxyState {
                     Target::Direct => WebsiteRule {
                         site: rule.site.to_string(),
                         route: RuleRoute::Direct,
+                        graph_id: None,
+                        node_id: None,
+                        endpoint: None,
+                    },
+                    Target::Graph { graph_id } => WebsiteRule {
+                        site: rule.site.to_string(),
+                        route: RuleRoute::Graph,
+                        graph_id: Some(graph_id.as_str().to_owned()),
                         node_id: None,
                         endpoint: None,
                     },
                     Target::Node { node_id, endpoint } => WebsiteRule {
                         site: rule.site.to_string(),
                         route: RuleRoute::Node,
+                        graph_id: None,
                         node_id: Some(node_id.to_string()),
                         endpoint: Some(endpoint.into()),
                     },
@@ -212,6 +233,8 @@ pub(super) enum Route {
     Direct,
     /// Always use `node_id`, over `transport`.
     Node,
+    /// Use a saved graph in priority order.
+    Graph,
     /// Delete the rule, so the website follows the normal routing again.
     Default,
 }
@@ -223,6 +246,10 @@ pub(super) struct RuleRequest {
     /// http(s) URL, whose host and effective port are kept.
     site: String,
     route: Route,
+    /// Previous site when atomically renaming a saved rule.
+    previous: Option<String>,
+    /// Required for a graph route.
+    graph_id: Option<String>,
     /// Required when `route` is `node`.
     node_id: Option<String>,
     /// For a `node` route. Defaults as in switch_node.
@@ -250,6 +277,111 @@ impl<H: Host> Tools<H> {
             shared,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Read ordered fallback graphs, their activity and the default ID.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn list_route_graphs(&self) -> Result<Json<RouteList>, String> {
+        Ok(Json(self.shared.routes()))
+    }
+
+    /// Create or replace a graph using existing catalogue endpoints. No live streams move.
+    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
+    async fn set_route_graph(
+        &self,
+        params: Parameters<GraphInput>,
+    ) -> Result<Json<RouteList>, String> {
+        self.shared
+            .set_graph(params.0)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Delete an unreferenced graph. A default graph or a graph used by a rule cannot be deleted.
+    #[tool(annotations(destructive_hint = true, open_world_hint = false))]
+    async fn delete_route_graph(
+        &self,
+        params: Parameters<GraphKey>,
+    ) -> Result<Json<RouteList>, String> {
+        self.shared
+            .delete_graph(params.0.id)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Choose the graph for unmatched websites. An explicit null restores regular routing.
+    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
+    async fn set_default_route(
+        &self,
+        params: Parameters<DefaultInput>,
+    ) -> Result<Json<RouteList>, String> {
+        self.shared
+            .set_default(params.0)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Preview a host or URL against website rules and node health without generating traffic.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn resolve_route(
+        &self,
+        params: Parameters<Destination>,
+    ) -> Result<Json<RoutePreview>, String> {
+        params
+            .0
+            .resolve(&self.shared.rules)
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Read probe policy, active graphs, health and remaining time to the next probe.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn get_probe_scheduler(&self) -> Result<Json<SchedulerStatus>, String> {
+        Ok(Json(self.shared.rules.status()))
+    }
+
+    /// Update supplied policy fields only. Set enabled to false to pause automatic probes.
+    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
+    async fn set_probe_scheduler(
+        &self,
+        params: Parameters<SchedulerPatch>,
+    ) -> Result<Json<SchedulerStatus>, String> {
+        self.shared
+            .patch_scheduler(params.0)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Read cached reachability, elapsed time and expiration for pinned endpoints.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn get_node_health(&self) -> Result<Json<NodeHealth>, String> {
+        Ok(Json(self.shared.health()))
+    }
+
+    /// Queue checks for active graphs, one graph or a selected catalogue endpoint. Read health to
+    /// see results.
+    #[tool(annotations(destructive_hint = false, open_world_hint = true))]
+    async fn run_node_probe(
+        &self,
+        params: Parameters<ProbeInput>,
+    ) -> Result<Json<ProbeReceipt>, String> {
+        self.shared.probe(params.0).await.map(Json).map_err(failure)
+    }
+
+    /// Read recent connection decisions and probe results, newest first. Limit is 1–128.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn list_probe_events(
+        &self,
+        params: Parameters<EventInput>,
+    ) -> Result<Json<Events>, String> {
+        self.shared
+            .events(params.0.limit)
+            .map(Json)
+            .map_err(failure)
     }
 
     /// Read the proxy's state: listener, active upstream, nodes and website rules.
@@ -307,7 +439,7 @@ impl<H: Host> Tools<H> {
         )))
     }
 
-    /// Route one website: directly, through a chosen node, or back to the
+    /// Route one website directly, through a node or graph, or back to the
     /// default route. The most specific rule wins: an exact host beats
     /// *.domain, and a rule with a port beats one without. Saved rules persist.
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
@@ -316,24 +448,39 @@ impl<H: Host> Tools<H> {
         params: Parameters<RuleRequest>,
     ) -> Result<Json<ProxyState>, String> {
         let RuleRequest {
+            previous,
             site,
             route,
+            graph_id,
             node_id,
             transport,
         } = params.0;
         let shared = &self.shared;
         let rules = async {
             let site: Site = site.parse().map_err(|_| ApiError::InvalidRule)?;
-            match route {
-                Route::Default => shared.remove_rule(site).await,
-                Route::Direct => shared.set_rule(site, TargetInput::Direct).await,
+            let previous = previous
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| ApiError::InvalidRule)?;
+            let target = match route {
+                Route::Graph => Target::Graph {
+                    graph_id: graph_id
+                        .ok_or(ApiError::InvalidRule)?
+                        .try_into()
+                        .map_err(|_| ApiError::InvalidRule)?,
+                },
+                Route::Default if previous.is_some() => return Err(ApiError::InvalidRule),
+                Route::Default => return shared.remove_rule(site).await,
+                Route::Direct => Target::Direct,
                 Route::Node => {
                     let node_id = node_id_from(node_id.ok_or(ApiError::InvalidRule)?)?;
                     shared
-                        .set_node_rule(site, node_id, transport.map(Carrier::from))
-                        .await
+                        .node_target(node_id, transport.map(Carrier::from))
+                        .await?
                 }
-            }
+            };
+            shared.set_rule(previous, Rule { site, target }).await
         }
         .await
         .map_err(failure)?;

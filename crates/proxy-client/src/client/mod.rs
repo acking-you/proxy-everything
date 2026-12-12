@@ -4,8 +4,8 @@
 #[cfg(feature = "auto-proxy")]
 pub mod auto_proxy;
 mod connection;
-use connection::connect_native;
 pub use connection::*;
+use connection::{connect_native, connect_pinned};
 mod forward;
 pub use forward::*;
 pub mod http;
@@ -45,7 +45,7 @@ pub use windows_icon::executable_icon_png;
 
 use self::http::HttpProxierProvider;
 use self::socks::SocksProxierProvider;
-use crate::site_rules::{SiteRules, Target};
+use crate::site_rules::{Decision, GraphSession, Outcome, SiteRules};
 
 mod error;
 pub use error::ClientError;
@@ -138,6 +138,7 @@ pub struct ProxyContext<'a> {
     /// Optional external upstream proxy used instead of the encrypted proxy server.
     upstream_proxy: Option<&'a ExternalProxyTarget>,
     site_rules: Option<&'a SiteRules>,
+    graph: &'a std::sync::OnceLock<GraphSession>,
     /// False only while a dynamic TUN override forces every outbound socket
     /// through the proxy because no process-bypass relay excludes this process.
     allow_direct: bool,
@@ -179,28 +180,65 @@ impl ProxyContext<'_> {
         {
             return Ok(None);
         }
-        let Some(target) = self.site_rules.and_then(|rules| rules.resolve(host, port)) else {
+        let Some(rules) = self.site_rules else {
             return Ok(None);
         };
-        if matches!(target, Target::Direct) && !self.allow_direct {
-            tracing::debug!(
-                host,
-                port,
-                "skipping direct website rule while TUN forces proxy"
-            );
-            return Ok(None);
-        }
-        tracing::debug!(host, port, ?target, "website rule matched");
-        match target {
-            Target::Direct => Ok(Some(ServerConnection {
+        match rules.decide(host, port) {
+            Decision::Default => Ok(None),
+            Decision::Unavailable => Err(ClientError::RouteUnavailable),
+            Decision::Direct if !self.allow_direct => Ok(None),
+            Decision::Direct => Ok(Some(ServerConnection {
                 stream: get_tcp_stream(host, port, "website rule: direct").await?,
                 need_proxy: false,
                 msg_key: None,
             })),
-            Target::Node { endpoint, .. } => {
-                connect_native(host, port, &endpoint.qualified_host(), endpoint.port)
-                    .await
-                    .map(Some)
+            Decision::Node(endpoint) => connect_pinned(host, port, &endpoint).await.map(Some),
+            Decision::Graph(session) => {
+                let graph = self.graph.get_or_init(|| session);
+                let mut last_error = None;
+                // Native setup negotiates only the session and destination.
+                // Frontends send the caller's first byte after returning here.
+                for attempt in graph.candidates() {
+                    let hop = attempt.hop();
+                    let result = tokio::time::timeout(graph.timeout(), async {
+                        attempt.check().await.context(RouteCheckSnafu)?;
+                        connect_pinned(host, port, &hop.endpoint).await
+                    })
+                    .await;
+                    let outcome = match result {
+                        Ok(Ok(connection)) => {
+                            attempt.finish(Outcome::Reachable);
+                            return Ok(Some(connection));
+                        }
+                        Ok(Err(error)) => {
+                            let outcome = match &error {
+                                ClientError::RouteCheck { source } if source.timed_out() => {
+                                    Outcome::Timeout
+                                }
+                                ClientError::Transport {
+                                    source: proxy_core::transport::TransportError::Io { source, .. },
+                                    ..
+                                } if source.kind() == std::io::ErrorKind::TimedOut => {
+                                    Outcome::Timeout
+                                }
+                                _ => Outcome::ConnectionFailed,
+                            };
+                            last_error = Some(error);
+                            outcome
+                        }
+                        Err(_) => {
+                            last_error = Some(ClientError::Io {
+                                uri: Some(get_uri(host, port)),
+                                detail: "route graph connection deadline exceeded",
+                                source: std::io::ErrorKind::TimedOut.into(),
+                            });
+                            Outcome::Timeout
+                        }
+                    };
+                    tracing::debug!(graph = graph.id().as_str(), node = %hop.node_id, carrier = ?hop.endpoint.carrier, ?outcome, "route candidate failed");
+                    attempt.finish(outcome);
+                }
+                Err(last_error.unwrap_or(ClientError::RouteUnavailable))
             }
         }
     }
@@ -328,7 +366,9 @@ pub async fn handle_client(mut context: ClientProxyContext) -> Result<()> {
             })
     });
     let header_context = HeaderContext { header };
+    let graph = std::sync::OnceLock::new();
     let proxy_context = ProxyContext {
+        graph: &graph,
         handshake_deadline: deadline,
         buffer: header,
         #[cfg(feature = "auto-proxy")]
@@ -525,8 +565,17 @@ pub async fn run_client_with_listener_runtime_config(
         None
     };
 
+    // Dropping this future on listener shutdown also cancels all pending probes.
+    let scheduler = async {
+        if let Some(rules) = &site_rules {
+            rules.drive().await;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::pin!(scheduler);
     loop {
         tokio::select! {
+            _ = &mut scheduler => break,
             ret = listener.accept() => {
                 let (stream, _) = match ret {
                     Ok(accepted) => accepted,

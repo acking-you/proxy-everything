@@ -1,6 +1,6 @@
 # Local controller
 
-The CLI and desktop subscription page can expose the same HTTP/1 JSON API on
+The CLI and desktop app can expose the same HTTP/1 JSON API on
 `127.0.0.1`. It is off by default. The controller has its own port and bearer
 token, independent of the proxy listener, LAN subscription URLs and server
 control-plane credentials. The same port also serves these operations as MCP
@@ -9,7 +9,7 @@ requests.
 
 ## Enable it
 
-**Desktop** — Open **Subscription → Local control API**, turn the switch on,
+**Desktop** — Open **Website rules → Agent access** or **Subscription → Local control API**, turn the switch on,
 and copy the URL and access token, or use **Connect an agent** for an MCP
 client. The first start picks a free port and a token. Both persist, and the
 API starts again with the app until you turn the switch off. **Issue a new
@@ -72,8 +72,9 @@ curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \
 
 `running` describes the local listener. When stopped, `local_port` and
 `active` are null. An active desktop endpoint outside the catalogue has a
-null `node_id`. Reachability is determined when dialing the upstream or during
-platform-specific TUN preparation.
+null `node_id`. This is the ordinary upstream. An explicit website rule or
+default graph may select another endpoint. Use `POST /v1/routes/resolve` to
+preview a specific destination.
 
 A switch takes an exact node ID and one of its listed transports. It preserves
 the local listener. Established connections continue by default. Set
@@ -91,10 +92,10 @@ with a fresh status read before issuing another mutation.
 
 | HTTP | Kinds |
 | --- | --- |
-| 400 | `invalid_request` (including oversized or malformed switch bodies) |
+| 400 | `invalid_request`, `invalid_rule`, `invalid_graph`, `invalid_policy` |
 | 401 | `unauthorized` |
-| 404 / 405 | `unknown_node`, `not_found` / `method_not_allowed` |
-| 409 | `not_running`, `busy`, `switch_failed` |
+| 404 / 405 | `unknown_node`, `unknown_graph`, `not_found` / `method_not_allowed` |
+| 409 | `not_running`, `busy`, `switch_failed`, `route_in_use`, `rule_storage` |
 | 422 / 503 | `unsupported_transport` / `unavailable` |
 
 ## Website rules
@@ -104,8 +105,8 @@ Android client. The editor works while the HTTP controller is off. In the
 CLI, enable the controller to edit rules. Subsequent launches also load the
 saved rules with the controller off.
 
-Each rule selects either a direct connection or a catalogue node and one of its
-available carriers. Saving a node rule pins the displayed host, port and carrier.
+Each rule selects a direct connection, one catalogue node and carrier, or a
+[route graph](routing.md). Saving a node rule pins the displayed host, port and carrier.
 Re-save the rule to adopt a changed catalogue endpoint. Editing a rule leaves
 the global selection and established tunnels alone. A connection to a selected
 node that fails reports a forwarding failure.
@@ -124,10 +125,11 @@ node that fails reports a forwarding failure.
 
 The CLI stores rules next to its TOML profile as `<filename>.sites.json`. The app
 uses `website-rules.json` in its support directory. Both files hold the same
-`{"rules":[...]}` document that `GET /v1/rules` returns. A running process owns
-its file: each edit starts from the published rules, atomically replaces the
-file and then publishes the new snapshot, so make changes through the app or
-the API rather than by hand. A file that cannot be read stops the proxy from
+policy fields that `GET /v1/rules` returns. These include `rules` and optional
+`graphs`, `default_graph` and `scheduler`. Extra file metadata is preserved
+privately. A running process owns its file. Each edit starts from the
+published rules, atomically replaces the file and then publishes the new
+snapshot. Make changes through the app or the API. A file that cannot be read stops the proxy from
 starting instead of silently dropping its routes. Up to 256 website rules fit
 in one profile.
 
@@ -141,13 +143,40 @@ curl --noproxy '*' -X DELETE -H "$auth" -H 'Content-Type: application/json' \
   -d '{"site":"*.example.com:443"}' "$base/v1/rules"
 ```
 
-All three operations return `{"rules":[...]}` on success. Rule errors include
-`invalid_rule` (400) and `rule_storage` (409).
+All three operations return the saved configuration. Include the original site
+in `previous` on a PUT to rename a rule in the same transaction. Set
+`"target":{"action":"graph","graph_id":"work"}` to use a saved graph.
+Deleting a rule returns the site to the matching wildcard, default graph or
+normal routing policy.
+
+## Route graphs and health
+
+The [routing guide](routing.md) includes a working curl sequence and settings.
+All operations share the existing authentication and loopback restrictions.
+A JSON request body may occupy up to 16 KiB.
+
+| REST | MCP equivalent | Request and result |
+| --- | --- | --- |
+| `GET /v1/routes` | `list_route_graphs` | Returns `graphs`, `default_graph` and `activity` |
+| `PUT /v1/routes/{id}` | `set_route_graph` | Body `id` must match the path. Include `name`, ordered `chain` of `{node_id,transport}`, optional `connect_timeout_ms` and `make_default`. Returns the route list |
+| `DELETE /v1/routes/{id}` | `delete_route_graph` | Remove an unreferenced graph. Returns the route list |
+| `PUT /v1/routes/default` | `set_default_route` | `{"graph_id":"daily"}` or `{"graph_id":null}`. Returns the route list |
+| `POST /v1/routes/resolve` | `resolve_route` | Supply `url` or `host` with optional `port`. Returns the matched rule, target, skipped pins, chosen candidate and protection or exhaustion flags |
+| `GET /v1/scheduler` | `get_probe_scheduler` | Listener state, policy, graph activity and node health |
+| `PUT /v1/scheduler` | `set_probe_scheduler` with every field | Replace the full policy and return current scheduler state |
+| `PATCH /v1/scheduler` | `set_probe_scheduler` | Change only the supplied fields, e.g. `{"enabled":false}`. Returns current scheduler state |
+| `GET /v1/health` | `get_node_health` | Return node status, last result, latency, remaining validity, next deadline and queue state |
+| `POST /v1/probes` | `run_node_probe` | Choose `{"scope":"active"}`, `{"graph_id":"work"}` or `{"node_id":"west","transport":"tcp"}`. Add `graph_id` to the node selection for that graph's saved pin. Returns counts of `queued` and `coalesced` checks |
+| `GET /v1/scheduler/events?limit=20` | `list_probe_events` | Latest events first. Default 20, range 1–128 |
+
+Nodes must be in the catalogue when creating or replacing a graph. Use a graph
+probe to check saved pins after the catalogue changes. A successful probe
+request only means the scheduler accepted the work. Read `/v1/health` or
+`/v1/scheduler/events` for the result. Probes need a running proxy. Graph and
+policy edits work with the desktop listener stopped.
 
 ## Composing calls in CodeMode
 
-Connect the [MCP server](mcp.md). Code-mode runtimes then expose its three
-tools as typed functions, so a script needs no `fetch` helper, token handling
-or error parsing; [using the tools from code](mcp.md#using-the-tools-from-code)
-shows a complete example. Use the REST routes above only from runtimes without
-MCP support.
+[Connect the MCP server](mcp.md) to get typed functions for the same operations.
+[Using the tools from code](mcp.md#using-the-tools-from-code) shows a complete
+example.

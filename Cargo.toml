@@ -13,7 +13,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.6.22"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/acking-you/proxy-everything"
@@ -21,13 +21,17 @@ repository = "https://github.com/acking-you/proxy-everything"
 [workspace.dependencies]
 galaxy-geometry = { path = "crates/galaxy-geometry" }
 proxy-client = { path = "crates/proxy-client" }
+proxy-controller = { path = "crates/proxy-controller" }
 proxy-core = { path = "crates/proxy-core" }
 proxy-crypto = { path = "crates/proxy-crypto" }
 proxy-metrics = { path = "crates/proxy-metrics" }
 proxy-nodes = { path = "crates/proxy-nodes" }
 proxy-relay = { path = "crates/proxy-relay" }
+proxy-route-policy = { path = "crates/proxy-route-policy" }
+proxy-routing = { path = "crates/proxy-routing" }
 proxy-server = { path = "crates/proxy-server" }
 proxy-state = { path = "crates/proxy-state" }
+proxy-timing-wheel = { path = "crates/proxy-timing-wheel" }
 proxy-ui-services = { path = "crates/proxy-ui-services" }
 proxy-updater = { path = "crates/proxy-updater" }
 

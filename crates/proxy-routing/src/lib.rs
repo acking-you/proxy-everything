@@ -2,23 +2,31 @@
 //!
 //! Each new TCP stream matches one immutable snapshot before it opens its
 //! outbound connection, so an edit affects later connections only.
-use std::borrow::Cow;
-use std::io::{self, Read, Write};
-use std::num::NonZeroU16;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::{Arc, Mutex};
-use std::{fmt, fs};
+use std::sync::Arc;
+
+mod check;
+mod runtime;
+mod scheduler;
 
 use arc_swap::ArcSwap;
+pub use check::CheckError;
+use parking_lot::Mutex;
 use proxy_core::upstream::UpstreamAddress;
+pub use proxy_route_policy::*;
+pub use runtime::{
+    Decision, GraphActivity, GraphSession, Health, Outcome, ProbeError, ProbeEvent, ProbeReceipt,
+    ProbeRequest, Reachability, RoutePreview, SchedulerStatus, Source,
+};
+use runtime::{Profile, Runtime};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
 
 /// Most rules one profile holds.
 pub const MAX_RULES: usize = 256;
-/// Longest node ID a rule can name.
-const MAX_NODE_ID_BYTES: usize = 256;
 /// A rules file is refused before decoding when it is larger than this.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -27,218 +35,15 @@ const _: () = assert!(
     "a full rule set, at under 1 KiB per rule, must fit in the file limit",
 );
 
-#[derive(Debug, Snafu)]
-#[snafu(display(
-    "Use a domain, *.domain, IP address or HTTP(S) URL, with an optional nonzero port"
-))]
-pub struct InvalidSite;
-
-/// Where a rule applies: one host, or every subdomain of one, optionally on a
-/// single port.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Site {
-    /// Lowercase ASCII domain or canonical IP address, without brackets.
-    host: String,
-    /// `*.host`: children at any depth, not the host itself.
-    subdomains: bool,
-    port: Option<NonZeroU16>,
-}
-
-impl FromStr for Site {
-    type Err = InvalidSite;
-
-    /// Accepts `example.com`, `*.example.com`, either with `:port`, an IP
-    /// address, or an HTTP(S) URL whose host and effective port are kept.
-    fn from_str(input: &str) -> Result<Self, InvalidSite> {
-        let input = input.trim();
-        let (is_url, authority) = match input.split_once("://") {
-            Some((_, rest)) => (true, rest),
-            None => (false, input),
-        };
-        let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
-        // Credentials and raw percent-escapes never belong in a rule, and a
-        // backslash is a path separator to some parsers but not to others.
-        if authority.is_empty()
-            || authority.contains(['@', '%'])
-            || input.contains('\\')
-            || input.contains(char::is_whitespace)
-        {
-            return Err(InvalidSite);
-        }
-        // A scheme that is not special leaves the host opaque, so `*.` survives
-        // parsing and a bare host gets no default port; non-ASCII labels are
-        // percent-encoded there and decoded back before IDNA mapping below.
-        let parsed = url::Url::parse(&if is_url {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(format!("site://{input}"))
-        })
-        .map_err(|_| InvalidSite)?;
-        let shape_ok = if is_url {
-            matches!(parsed.scheme(), "http" | "https")
-        } else {
-            parsed.path().is_empty() && parsed.query().is_none() && parsed.fragment().is_none()
-        };
-        if !shape_ok {
-            return Err(InvalidSite);
-        }
-        let raw = parsed.host_str().ok_or(InvalidSite)?.trim_end_matches('.');
-        let decoded = percent_encoding::percent_decode_str(raw)
-            .decode_utf8()
-            .map_err(|_| InvalidSite)?;
-        let (subdomains, raw) = match decoded.strip_prefix("*.") {
-            Some(suffix) => (true, suffix),
-            None => (false, decoded.as_ref()),
-        };
-        let host = match url::Host::parse(raw).map_err(|_| InvalidSite)? {
-            url::Host::Domain(domain) if is_dns_name(&domain) => domain,
-            url::Host::Ipv4(ip) if !subdomains => ip.to_string(),
-            url::Host::Ipv6(ip) if !subdomains => ip.to_string(),
-            _ => return Err(InvalidSite),
-        };
-        let port = parsed
-            .port_or_known_default()
-            .map(|port| NonZeroU16::new(port).ok_or(InvalidSite))
-            .transpose()?;
-        Ok(Self {
-            host,
-            subdomains,
-            port,
-        })
-    }
-}
-
-fn is_dns_name(domain: &str) -> bool {
-    domain.len() <= 253
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
-impl TryFrom<String> for Site {
-    type Error = InvalidSite;
-
-    fn try_from(input: String) -> Result<Self, InvalidSite> {
-        input.parse()
-    }
-}
-
-impl From<Site> for String {
-    fn from(site: Site) -> Self {
-        site.to_string()
-    }
-}
-
-impl fmt::Display for Site {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.subdomains {
-            f.write_str("*.")?;
-        }
-        if self.host.contains(':') {
-            write!(f, "[{}]", self.host)?;
-        } else {
-            f.write_str(&self.host)?;
-        }
-        if let Some(port) = self.port {
-            write!(f, ":{port}")?;
-        }
-        Ok(())
-    }
-}
-
-impl Site {
-    /// `host` must already be normalized as [`normalize_host`] does.
-    fn matches(&self, host: &str, port: u16) -> bool {
-        if self.port.is_some_and(|p| p.get() != port) {
-            return false;
-        }
-        if !self.subdomains {
-            return self.host.eq_ignore_ascii_case(host);
-        }
-        host.len()
-            .checked_sub(self.host.len())
-            .and_then(|start| host.split_at_checked(start))
-            .is_some_and(|(prefix, suffix)| {
-                prefix.ends_with('.') && suffix.eq_ignore_ascii_case(&self.host)
-            })
-    }
-
-    /// Larger is more specific: an exact host beats a suffix, a longer suffix
-    /// beats a shorter one, and a port-qualified rule beats one without.
-    fn specificity(&self) -> (bool, usize, bool) {
-        (!self.subdomains, self.host.len(), self.port.is_some())
-    }
-}
-
-/// The host as a client supplied it, in the form rules store.
-fn normalize_host(host: &str) -> Option<Cow<'_, str>> {
-    let host = host.trim_end_matches('.');
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
-        return Some(Cow::Owned(ip.to_string()));
-    }
-    if host.is_ascii() {
-        return Some(Cow::Borrowed(host));
-    }
-    url::Host::parse(host)
-        .ok()
-        .map(|host| Cow::Owned(host.to_string()))
-}
-
-#[derive(Debug, Snafu)]
-#[snafu(display("A node ID is 1 to {MAX_NODE_ID_BYTES} bytes with a visible character"))]
-pub struct InvalidNodeId;
-
-/// A catalogue node's identity, as its server reports it or a CLI profile
-/// declares it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct NodeId(String);
-
-impl TryFrom<String> for NodeId {
-    type Error = InvalidNodeId;
-
-    fn try_from(id: String) -> Result<Self, InvalidNodeId> {
-        if id.trim().is_empty() || id.len() > MAX_NODE_ID_BYTES {
-            return Err(InvalidNodeId);
-        }
-        Ok(Self(id))
-    }
-}
-
-impl From<NodeId> for String {
-    fn from(id: NodeId) -> Self {
-        id.0
-    }
-}
-
-impl fmt::Display for NodeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl NodeId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 /// What a matching connection does instead of following the default route.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Target {
     Direct,
+    Graph {
+        graph_id: GraphId,
+    },
     /// The endpoint is pinned when the rule is saved, so a later catalogue
     /// change does not silently move the website to another address.
     Node {
@@ -254,18 +59,55 @@ pub struct Rule {
     pub target: Target,
 }
 
-/// The rules of one profile, sorted by site with no site twice. The file and
-/// the controller API share this shape: `{"rules": [{"site", "target"}]}`.
+/// Pinned during editing. A later catalogue refresh cannot reroute traffic.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Hop {
+    pub node_id: NodeId,
+    #[serde(flatten)]
+    pub endpoint: UpstreamAddress,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Graph {
+    pub id: GraphId,
+    pub name: String,
+    pub chain: Vec<Hop>,
+    pub connect_timeout_ms: u64,
+}
+
+pub const MAX_GRAPHS: usize = 64;
+pub const MAX_HOPS: usize = 8;
+
+/// Website matches and referenced graphs are published as one immutable version.
+/// Profiles containing only the original rules retain their JSON shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawRuleSet")]
 pub struct RuleSet {
     rules: Vec<Rule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    graphs: Vec<Graph>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_graph: Option<GraphId>,
+    #[serde(skip_serializing_if = "ProbePolicy::is_default")]
+    scheduler: ProbePolicy,
+    #[serde(skip)]
+    priority: Vec<usize>,
+    // Persist forward-compatible file metadata without exposing it through APIs.
+    #[serde(skip)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct RawRuleSet {
-    #[serde(default)]
     rules: Vec<Rule>,
+    graphs: Vec<Graph>,
+    default_graph: Option<GraphId>,
+    scheduler: ProbePolicy,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Snafu)]
@@ -274,12 +116,28 @@ pub enum InvalidRuleSet {
     TooMany,
     #[snafu(display("{site} has more than one rule"))]
     Duplicate { site: Site },
+    #[snafu(display("Invalid graph, duplicate endpoint, or route limit exceeded"))]
+    InvalidGraph,
+    #[snafu(display("The route graph does not exist"))]
+    UnknownGraph,
+    #[snafu(display("Change the default and detach website rules before deleting this graph"))]
+    RouteInUse,
+    #[snafu(display("Invalid background probe schedule"))]
+    InvalidPolicy,
 }
 
 impl TryFrom<RawRuleSet> for RuleSet {
     type Error = InvalidRuleSet;
 
-    fn try_from(RawRuleSet { mut rules }: RawRuleSet) -> Result<Self, InvalidRuleSet> {
+    fn try_from(
+        RawRuleSet {
+            mut rules,
+            graphs,
+            default_graph,
+            scheduler,
+            extra,
+        }: RawRuleSet,
+    ) -> Result<Self, InvalidRuleSet> {
         if rules.len() > MAX_RULES {
             return TooManySnafu.fail();
         }
@@ -290,26 +148,108 @@ impl TryFrom<RawRuleSet> for RuleSet {
             }
             .fail();
         }
-        Ok(Self { rules })
+        let mut profile = Self {
+            rules,
+            graphs,
+            default_graph,
+            scheduler,
+            extra,
+            priority: vec![],
+        };
+        profile.validate()?;
+        profile.compile();
+        Ok(profile)
     }
 }
 
 impl RuleSet {
+    pub fn graphs(&self) -> &[Graph] {
+        &self.graphs
+    }
+
+    pub fn default_graph(&self) -> Option<&GraphId> {
+        self.default_graph.as_ref()
+    }
+
+    pub fn scheduler(&self) -> ProbePolicy {
+        self.scheduler
+    }
+
+    fn validate(&self) -> Result<(), InvalidRuleSet> {
+        if !self.scheduler.is_valid() {
+            return InvalidPolicySnafu.fail();
+        }
+        if self.graphs.len() > MAX_GRAPHS {
+            return InvalidGraphSnafu.fail();
+        }
+        let mut ids = HashSet::new();
+        for graph in &self.graphs {
+            if !ids.insert(&graph.id)
+                || graph.name.trim().is_empty()
+                || graph.name.len() > 256
+                || graph.name.contains(char::is_control)
+                || !(1..=MAX_HOPS).contains(&graph.chain.len())
+                || !(100..=10_000).contains(&graph.connect_timeout_ms)
+            {
+                return InvalidGraphSnafu.fail();
+            }
+            // At most eight entries. Comparing the short prefix avoids
+            // allocating normalized host strings and a set for every graph.
+            for (index, hop) in graph.chain.iter().enumerate() {
+                let endpoint = &hop.endpoint;
+                let host = endpoint.host.trim_end_matches('.');
+                if host.len() > 253
+                    || host.is_empty()
+                    || endpoint.port == 0
+                    || graph.chain.iter().take(index).any(|other| {
+                        let other = &other.endpoint;
+                        other.port == endpoint.port
+                            && other.carrier == endpoint.carrier
+                            && other.host.trim_end_matches('.').eq_ignore_ascii_case(host)
+                    })
+                {
+                    return InvalidGraphSnafu.fail();
+                }
+            }
+        }
+        if self
+            .default_graph
+            .as_ref()
+            .is_some_and(|id| !ids.contains(id))
+            || self
+                .rules
+                .iter()
+                .any(|r| matches!(&r.target, Target::Graph { graph_id } if !ids.contains(graph_id)))
+        {
+            return UnknownGraphSnafu.fail();
+        }
+        Ok(())
+    }
+
+    fn compile(&mut self) {
+        self.priority = (0..self.rules.len()).collect();
+        self.priority
+            .sort_unstable_by_key(|&i| std::cmp::Reverse(self.rules[i].site.specificity()));
+    }
+
     pub fn rules(&self) -> &[Rule] {
         &self.rules
     }
 
     /// The most specific rule for a destination, if any.
     pub fn resolve(&self, host: &str, port: u16) -> Option<&Target> {
+        self.matching_rule(host, port).map(|r| &r.target)
+    }
+
+    fn matching_rule(&self, host: &str, port: u16) -> Option<&Rule> {
         if self.rules.is_empty() {
             return None;
         }
         let host = normalize_host(host)?;
-        self.rules
+        self.priority
             .iter()
-            .filter(|rule| rule.site.matches(&host, port))
-            .max_by_key(|rule| rule.site.specificity())
-            .map(|rule| &rule.target)
+            .map(|&i| &self.rules[i])
+            .find(|rule| rule.site.matches(&host, port))
     }
 
     fn set(&mut self, rule: Rule) -> Result<(), InvalidRuleSet> {
@@ -318,11 +258,13 @@ impl RuleSet {
             Err(_) if self.rules.len() >= MAX_RULES => return TooManySnafu.fail(),
             Err(index) => self.rules.insert(index, rule),
         }
+        self.compile();
         Ok(())
     }
 
     fn remove(&mut self, site: &Site) {
         self.rules.retain(|rule| rule.site != *site);
+        self.compile();
     }
 }
 
@@ -350,7 +292,8 @@ pub enum RulesError {
 #[derive(Debug)]
 pub struct SiteRules {
     path: PathBuf,
-    current: ArcSwap<RuleSet>,
+    current: ArcSwap<Profile>,
+    runtime: Arc<Runtime>,
     /// Serializes edits so each one starts from the previous result.
     edits: Mutex<()>,
 }
@@ -361,7 +304,8 @@ impl SiteRules {
         let rules = read(&path)?;
         Ok(Self {
             path,
-            current: ArcSwap::from_pointee(rules),
+            current: ArcSwap::from_pointee(Profile::new(Arc::new(rules), None, &[])),
+            runtime: Arc::default(),
             edits: Mutex::new(()),
         })
     }
@@ -371,11 +315,11 @@ impl SiteRules {
     }
 
     pub fn snapshot(&self) -> Arc<RuleSet> {
-        self.current.load_full()
+        self.current.load().config.clone()
     }
 
     pub fn resolve(&self, host: &str, port: u16) -> Option<Target> {
-        self.current.load().resolve(host, port).cloned()
+        self.current.load().config.resolve(host, port).cloned()
     }
 
     /// Add or replace the rule for its site. Blocks on file I/O.
@@ -404,16 +348,73 @@ impl SiteRules {
         })
     }
 
+    pub fn set_graph(&self, graph: Graph, make_default: bool) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            if make_default {
+                config.default_graph = Some(graph.id.clone());
+            }
+            if let Some(previous) = config.graphs.iter_mut().find(|g| g.id == graph.id) {
+                *previous = graph;
+            } else {
+                config.graphs.push(graph);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_default(&self, id: Option<GraphId>) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            config.default_graph = id;
+            Ok(())
+        })
+    }
+
+    pub fn delete_graph(&self, id: &GraphId) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            if config.default_graph.as_ref() == Some(id)
+                || config
+                    .rules
+                    .iter()
+                    .any(|r| matches!(&r.target, Target::Graph { graph_id } if graph_id == id))
+            {
+                return RouteInUseSnafu.fail();
+            }
+            let index = config
+                .graphs
+                .iter()
+                .position(|g| &g.id == id)
+                .ok_or(InvalidRuleSet::UnknownGraph)?;
+            config.graphs.remove(index);
+            Ok(())
+        })
+    }
+
+    /// Patches must read the current policy under the same lock as the write.
+    pub fn update_scheduler(
+        &self,
+        edit: impl FnOnce(&mut ProbePolicy),
+    ) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            edit(&mut config.scheduler);
+            Ok(())
+        })
+    }
+
     fn edit(
         &self,
         change: impl FnOnce(&mut RuleSet) -> Result<(), InvalidRuleSet>,
     ) -> Result<Arc<RuleSet>, RulesError> {
-        let _edit = self.edits.lock().unwrap_or_else(|p| p.into_inner());
-        let mut rules = RuleSet::clone(&self.current.load());
+        let _edit = self.edits.lock();
+        let previous = self.current.load_full();
+        let mut rules = (*previous.config).clone();
         change(&mut rules)?;
+        if rules == *previous.config {
+            return Ok(previous.config.clone());
+        }
+        rules.validate()?;
         write(&self.path, &rules)?;
         let rules = Arc::new(rules);
-        self.current.store(rules.clone());
+        self.publish(rules.clone(), &previous);
         Ok(rules)
     }
 }
@@ -434,21 +435,24 @@ fn read(path: &Path) -> Result<RuleSet, RulesError> {
 }
 
 fn write(path: &Path, rules: &RuleSet) -> Result<(), RulesError> {
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(directory).context(WriteSnafu { path })?;
-    let mut file = tempfile::NamedTempFile::new_in(directory).context(WriteSnafu { path })?;
-    serde_json::to_writer_pretty(&mut file, rules)
-        .map_err(io::Error::from)
-        .context(WriteSnafu { path })?;
-    file.write_all(b"\n").context(WriteSnafu { path })?;
-    file.as_file().sync_all().context(WriteSnafu { path })?;
-    file.persist(path)
-        .map_err(|error| error.error)
-        .context(WriteSnafu { path })?;
-    Ok(())
+    #[derive(Serialize)]
+    struct Stored<'a> {
+        #[serde(flatten)]
+        config: &'a RuleSet,
+        #[serde(flatten)]
+        extra: &'a serde_json::Map<String, serde_json::Value>,
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Stored {
+        config: rules,
+        extra: &rules.extra,
+    })
+    .map_err(io::Error::from)
+    .context(WriteSnafu { path })?;
+    bytes.push(b'\n');
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return TooLargeSnafu { path }.fail();
+    }
+    proxy_state::replace(path, &bytes).context(WriteSnafu { path })
 }
 
 #[cfg(test)]
@@ -465,38 +469,6 @@ mod tests {
         Target::Node {
             node_id: id.to_owned().try_into().unwrap(),
             endpoint: UpstreamAddress::parse(address).unwrap(),
-        }
-    }
-
-    #[test]
-    fn sites_normalize_urls_wildcards_and_ports() {
-        assert_eq!(site(" *.Example.COM. ").to_string(), "*.example.com");
-        assert_eq!(
-            site("https://API.example.com/@docs?q=private").to_string(),
-            "api.example.com:443"
-        );
-        assert_eq!(site("[2001:DB8::1]:8443").to_string(), "[2001:db8::1]:8443");
-        assert_eq!(
-            site("B\u{fc}cher.Example").to_string(),
-            "xn--bcher-kva.example"
-        );
-        assert_eq!(
-            site("*.B\u{fc}cher.Example:8443").to_string(),
-            "*.xn--bcher-kva.example:8443"
-        );
-        for invalid in [
-            "",
-            "ftp://example.com",
-            "example.com/path",
-            "user@example.com",
-            "bad%20host.example.com",
-            "example%2ecom",
-            "https://example%20bad.com/",
-            "*.10.0.0.1",
-            "example.com:0",
-            "-bad-.example.com",
-        ] {
-            assert!(invalid.parse::<Site>().is_err(), "{invalid} parsed");
         }
     }
 
@@ -524,6 +496,7 @@ mod tests {
         let resolve = |host, port| match rules.resolve(host, port) {
             Some(Target::Node { node_id, .. }) => Some(node_id.as_str()),
             Some(Target::Direct) => Some("direct"),
+            Some(Target::Graph { .. }) => Some("graph"),
             None => None,
         };
         assert_eq!(resolve("V1.Api.Example.com.", 443), Some("east"));
@@ -568,15 +541,14 @@ mod tests {
     fn replacing_a_rule_renames_its_site_atomically_at_the_limit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("rules.json");
+        let rules = (0..MAX_RULES)
+            .map(|index| Rule {
+                site: site(&format!("host-{index}.example.com")),
+                target: Target::Direct,
+            })
+            .collect::<Vec<_>>();
+        fs::write(&path, serde_json::json!({"rules": rules}).to_string()).unwrap();
         let store = SiteRules::open(path).unwrap();
-        for index in 0..MAX_RULES {
-            store
-                .set(Rule {
-                    site: site(&format!("host-{index}.example.com")),
-                    target: Target::Direct,
-                })
-                .unwrap();
-        }
         assert!(matches!(
             store.set(Rule {
                 site: site("overflow.example.com"),
@@ -633,10 +605,21 @@ mod tests {
             Err(RulesError::Decode { .. })
         ));
         let rule = r#"{"site":"example.com","target":{"action":"direct"}}"#;
-        fs::write(&path, format!(r#"{{"rules":[{rule},{rule}]}}"#)).unwrap();
-        assert!(matches!(
-            SiteRules::open(path),
-            Err(RulesError::Decode { .. })
-        ));
+        for invalid in [
+            format!(r#"{{"rules":[{rule},{rule}]}}"#),
+            r#"{"rules":[],"default_graph":"missing"}"#.into(),
+            r#"{"rules":[{"site":"example.com","target":{"action":"graph","graph_id":"gone"}}]}"#
+                .into(),
+            r#"{"graphs":[{"id":"work","name":"Work","connect_timeout_ms":500,
+                "chain":[{"node_id":"a","host":"Node.example","port":8080},
+                         {"node_id":"b","host":"node.EXAMPLE.","port":8080}]}]}"#
+                .into(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(matches!(
+                SiteRules::open(path.clone()),
+                Err(RulesError::Decode { .. })
+            ));
+        }
     }
 }

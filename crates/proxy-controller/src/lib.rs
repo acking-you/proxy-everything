@@ -6,6 +6,7 @@
 //! upstream switching — belongs to a [`Host`] that the embedding process
 //! implements.
 mod mcp;
+mod routes;
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -24,6 +25,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use proxy_core::upstream::{Carrier, UpstreamAddress};
 use proxy_core::util::error_report;
+use proxy_routing::{NodeId, Rule, RuleSet, RulesError, Site, SiteRules, Target};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
@@ -32,11 +34,9 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::site_rules::{NodeId, Rule, RuleSet, RulesError, Site, SiteRules, Target};
-
 const OPENAPI: &[u8] = include_bytes!("openapi.json");
 const MAX_CONNECTIONS: usize = 32;
-const MAX_BODY_BYTES: usize = 4096;
+const MAX_BODY_BYTES: usize = 16 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds slow clients and a host that never answers. A switch the host has
@@ -128,6 +128,7 @@ pub struct Selection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleInput {
+    previous: Option<Site>,
     site: Site,
     target: TargetInput,
 }
@@ -136,6 +137,7 @@ struct RuleInput {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum TargetInput {
     Direct,
+    Graph { graph_id: proxy_routing::GraphId },
     Node { node_id: NodeId, transport: Carrier },
 }
 
@@ -156,11 +158,19 @@ pub enum ApiError {
     NotFound,
     #[snafu(display("Use the method documented for this resource."))]
     MethodNotAllowed,
-    #[snafu(display("Send a node_id, a transport and optionally close_existing."))]
+    #[snafu(display("Supply the fields documented for this operation."))]
     InvalidRequest,
+    #[snafu(display("Use a valid graph ID, name, timeout and 1–8 distinct catalogue endpoints."))]
+    InvalidGraph,
+    #[snafu(display("Choose an existing route graph."))]
+    UnknownGraph,
+    #[snafu(display("Detach website rules and clear the default before deleting this graph."))]
+    RouteInUse,
+    #[snafu(display("Check probe intervals, concurrency, jitter and idle window."))]
+    InvalidPolicy,
     #[snafu(display(
-        "Use a domain, *.domain, IP address or http(s) URL with an optional port, and a direct or \
-         node target."
+        "Use a domain, *.domain, IP address or http(s) URL with an optional port, and a direct, \
+         node or graph target."
     ))]
     InvalidRule,
     #[snafu(display(
@@ -185,12 +195,16 @@ impl ApiError {
     pub fn status(self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::NotFound | Self::UnknownNode => StatusCode::NOT_FOUND,
+            Self::NotFound | Self::UnknownNode | Self::UnknownGraph => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::InvalidRequest | Self::InvalidRule => StatusCode::BAD_REQUEST,
-            Self::RuleStorage | Self::NotRunning | Self::Busy | Self::SwitchFailed => {
-                StatusCode::CONFLICT
+            Self::InvalidRequest | Self::InvalidRule | Self::InvalidGraph | Self::InvalidPolicy => {
+                StatusCode::BAD_REQUEST
             }
+            Self::RuleStorage
+            | Self::RouteInUse
+            | Self::NotRunning
+            | Self::Busy
+            | Self::SwitchFailed => StatusCode::CONFLICT,
             Self::UnsupportedTransport => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -199,7 +213,20 @@ impl ApiError {
 
 impl From<RulesError> for ApiError {
     fn from(error: RulesError) -> Self {
+        use proxy_routing::InvalidRuleSet;
         match error {
+            RulesError::Invalid {
+                source: InvalidRuleSet::InvalidGraph,
+            } => Self::InvalidGraph,
+            RulesError::Invalid {
+                source: InvalidRuleSet::UnknownGraph,
+            } => Self::UnknownGraph,
+            RulesError::Invalid {
+                source: InvalidRuleSet::RouteInUse,
+            } => Self::RouteInUse,
+            RulesError::Invalid {
+                source: InvalidRuleSet::InvalidPolicy,
+            } => Self::InvalidPolicy,
             RulesError::Read { .. }
             | RulesError::TooLarge { .. }
             | RulesError::Decode { .. }
@@ -249,6 +276,8 @@ struct Shared<H> {
     token: Token,
     host: H,
     rules: Arc<SiteRules>,
+    // Keep notifications in commit order even when REST and MCP edit together.
+    edits: tokio::sync::Mutex<()>,
 }
 
 type Body = BoxBody<Bytes, Infallible>;
@@ -264,7 +293,12 @@ impl<H: Host> Controller<H> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .context(BindSnafu { port })?;
-        let shared = Arc::new(Shared { token, host, rules });
+        let shared = Arc::new(Shared {
+            token,
+            host,
+            rules,
+            edits: Default::default(),
+        });
         let stop = CancellationToken::new();
         Ok(Self {
             listener,
@@ -336,6 +370,17 @@ enum Route {
     Rules,
     SetRule,
     RemoveRule,
+    Graphs,
+    SetGraph,
+    DeleteGraph,
+    DefaultGraph,
+    Resolve,
+    Health,
+    Probes,
+    Scheduler,
+    SetScheduler,
+    PatchScheduler,
+    Events,
 }
 
 impl Route {
@@ -345,6 +390,30 @@ impl Route {
             "/v1/nodes" => &[(Method::GET, Self::Nodes)],
             "/v1/status" => &[(Method::GET, Self::Status)],
             "/v1/switch" => &[(Method::POST, Self::Switch)],
+            "/v1/routes" => &[(Method::GET, Self::Graphs)],
+            "/v1/routes/default" => &[(Method::PUT, Self::DefaultGraph)],
+            "/v1/routes/resolve" => &[
+                (Method::POST, Self::Resolve),
+                (Method::PUT, Self::SetGraph),
+                (Method::DELETE, Self::DeleteGraph),
+            ],
+            "/v1/scheduler" => &[
+                (Method::GET, Self::Scheduler),
+                (Method::PUT, Self::SetScheduler),
+                (Method::PATCH, Self::PatchScheduler),
+            ],
+            "/v1/scheduler/events" => &[(Method::GET, Self::Events)],
+            "/v1/health" => &[(Method::GET, Self::Health)],
+            "/v1/probes" => &[(Method::POST, Self::Probes)],
+            path if path
+                .strip_prefix("/v1/routes/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+            {
+                &[
+                    (Method::PUT, Self::SetGraph),
+                    (Method::DELETE, Self::DeleteGraph),
+                ]
+            }
             "/v1/rules" => &[
                 (Method::GET, Self::Rules),
                 (Method::PUT, Self::SetRule),
@@ -414,10 +483,76 @@ impl<H: Host> Shared<H> {
                 let selection = read_json(request, ApiError::InvalidRequest).await?;
                 encode(&self.host.switch(selection).await?)
             }
+            Route::Graphs => encode(&self.routes()),
+            Route::SetGraph | Route::DeleteGraph => {
+                let id: proxy_routing::GraphId = request
+                    .uri()
+                    .path()
+                    .trim_start_matches("/v1/routes/")
+                    .to_owned()
+                    .try_into()
+                    .map_err(|_| ApiError::InvalidGraph)?;
+                if request.method() == Method::DELETE {
+                    return encode(&self.delete_graph(id).await?);
+                }
+                let graph: routes::GraphInput = read_json(request, ApiError::InvalidGraph).await?;
+                if graph.id != id {
+                    return Err(ApiError::InvalidGraph);
+                }
+                encode(&self.set_graph(graph).await?)
+            }
+            Route::DefaultGraph => {
+                let input = read_json(request, ApiError::InvalidGraph).await?;
+                encode(&self.set_default(input).await?)
+            }
+            Route::Resolve => {
+                let input: routes::Destination = read_json(request, ApiError::InvalidRule).await?;
+                encode(&input.resolve(&self.rules)?)
+            }
+            Route::Health => encode(&self.health()),
+            Route::Probes => {
+                let input = read_json(request, ApiError::InvalidRequest).await?;
+                encode(&self.probe(input).await?)
+            }
+            Route::Scheduler => encode(&self.rules.status()),
+            Route::SetScheduler => {
+                let policy: proxy_routing::ProbePolicy =
+                    read_json(request, ApiError::InvalidPolicy).await?;
+                self.edit_rules(move |rules| rules.update_scheduler(|p| *p = policy))
+                    .await?;
+                encode(&self.rules.status())
+            }
+            Route::PatchScheduler => {
+                let input = read_json(request, ApiError::InvalidPolicy).await?;
+                encode(&self.patch_scheduler(input).await?)
+            }
+            Route::Events => {
+                let limit = request
+                    .uri()
+                    .query()
+                    .map(|q| {
+                        q.strip_prefix("limit=")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .ok_or(ApiError::InvalidRequest)
+                    })
+                    .transpose()?;
+                encode(&self.events(limit)?)
+            }
             Route::Rules => encode(&*self.rules.snapshot()),
             Route::SetRule => {
-                let RuleInput { site, target } = read_json(request, ApiError::InvalidRule).await?;
-                encode(&*self.set_rule(site, target).await?)
+                let RuleInput {
+                    previous,
+                    site,
+                    target,
+                } = read_json(request, ApiError::InvalidRule).await?;
+                let target = match target {
+                    TargetInput::Direct => Target::Direct,
+                    TargetInput::Graph { graph_id } => Target::Graph { graph_id },
+                    TargetInput::Node { node_id, transport } => {
+                        self.node_target(node_id, Some(transport)).await?
+                    }
+                };
+                encode(&*self.set_rule(previous, Rule { site, target }).await?)
             }
             Route::RemoveRule => {
                 let RuleRemoval { site } = read_json(request, ApiError::InvalidRule).await?;
@@ -426,33 +561,18 @@ impl<H: Host> Shared<H> {
         }
     }
 
-    async fn set_rule(&self, site: Site, target: TargetInput) -> Result<Arc<RuleSet>, ApiError> {
-        match target {
-            TargetInput::Direct => {
-                let rule = Rule {
-                    site,
-                    target: Target::Direct,
-                };
-                self.edit_rules(move |rules| rules.set(rule)).await
-            }
-            TargetInput::Node { node_id, transport } => {
-                self.set_node_rule(site, node_id, Some(transport)).await
-            }
-        }
+    async fn set_rule(&self, previous: Option<Site>, rule: Rule) -> Result<Arc<RuleSet>, ApiError> {
+        self.edit_rules(move |rules| rules.replace(previous.as_ref(), rule))
+            .await
     }
 
-    async fn set_node_rule(
+    async fn node_target(
         &self,
-        site: Site,
         node_id: NodeId,
         transport: Option<Carrier>,
-    ) -> Result<Arc<RuleSet>, ApiError> {
+    ) -> Result<Target, ApiError> {
         let endpoint = self.resolve_endpoint(&node_id, transport).await?;
-        let rule = Rule {
-            site,
-            target: Target::Node { node_id, endpoint },
-        };
-        self.edit_rules(move |rules| rules.set(rule)).await
+        Ok(Target::Node { node_id, endpoint })
     }
 
     async fn remove_rule(&self, site: Site) -> Result<Arc<RuleSet>, ApiError> {
@@ -484,6 +604,7 @@ impl<H: Host> Shared<H> {
         &self,
         edit: impl FnOnce(&SiteRules) -> Result<Arc<RuleSet>, RulesError> + Send + 'static,
     ) -> Result<Arc<RuleSet>, ApiError> {
+        let _ordered = self.edits.lock().await;
         let rules = self.rules.clone();
         let edited = tokio::task::spawn_blocking(move || edit(&rules))
             .await
@@ -492,7 +613,7 @@ impl<H: Host> Shared<H> {
                 tracing::warn!(error = %error_report(&error), "website rule update failed");
                 ApiError::from(error)
             })?;
-        self.host.rules_changed(edited.clone()).await;
+        self.host.rules_changed(self.rules.snapshot()).await;
         Ok(edited)
     }
 }

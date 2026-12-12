@@ -24,6 +24,14 @@ pub struct NativeSession {
     legacy_key: Option<Cow<'static, str>>,
 }
 
+fn configured_protocol(host: &str, port: u16) -> Result<WireProtocol> {
+    WireProtocol::configured().map_err(|source| TransportError::Io {
+        uri: Some(format!("{host}:{port}")),
+        detail: "select native session protocol",
+        source,
+    })
+}
+
 impl NativeSession {
     pub async fn connect(
         host: &str,
@@ -32,12 +40,25 @@ impl NativeSession {
         node_port: u16,
         transport: ProxyTransport,
     ) -> Result<Self> {
-        let protocol = WireProtocol::configured().map_err(|source| TransportError::Io {
-            uri: Some(format!("{host}:{port}")),
-            detail: "select native session protocol",
+        let protocol = configured_protocol(host, port)?;
+        Self::connect_with_protocol(host, port, node, node_port, transport, protocol).await
+    }
+
+    /// Use a previously validated endpoint directly. A pinned QUIC address
+    /// must not fall back to TCP or be parsed again through a host string.
+    pub async fn connect_pinned(
+        host: &str,
+        port: u16,
+        node: &crate::upstream::UpstreamAddress,
+        transport: ProxyTransport,
+    ) -> Result<Self> {
+        let protocol = configured_protocol(host, port)?;
+        let stream = node.connect().await.map_err(|source| TransportError::Io {
+            uri: Some(format!("{}:{}", node.host, node.port)),
+            detail: "connect pinned route endpoint",
             source,
         })?;
-        Self::connect_with_protocol(host, port, node, node_port, transport, protocol).await
+        Self::from_stream_with_protocol(host, port, transport, stream, protocol).await
     }
 
     pub async fn connect_with_protocol(
@@ -60,11 +81,7 @@ impl NativeSession {
         transport: ProxyTransport,
         stream: TcpStream,
     ) -> Result<Self> {
-        let protocol = WireProtocol::configured().map_err(|source| TransportError::Io {
-            uri: Some(format!("{host}:{port}")),
-            detail: "select native session protocol",
-            source,
-        })?;
+        let protocol = configured_protocol(host, port)?;
         Self::from_stream_with_protocol(host, port, transport, stream.into(), protocol).await
     }
 

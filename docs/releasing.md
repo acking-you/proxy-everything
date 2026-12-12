@@ -21,17 +21,43 @@ matrix must also pass the release verifier under `scripts/release/`.
 Publishing requires all 44 archives to pass content and source-commit
 verification. Each archive contains `build-info.json`, and the release adds
 `SHA256SUMS` and `release-manifest.json`. Only numeric tag pushes publish
-Docker images.
+Docker images. For a version-specific announcement, add
+`docs/releases/<version>.md` before merging. Publication reads that file at the
+verified commit. The build matrix restores matching CI dependency downloads.
+Native objects and executables are always built from the release source.
 
 ## 2. Apps
 
 Dispatch `ui/flutter/.github/workflows/build.yaml` from `main` in
 `Proxy-UI/Proxy-UI-Flutter` with the native `lib_version`, a new UI
 `release_tag`, and `create_release=true`. The workflow checks native input
-hashes before building the desktop and Android packages. The publication job
+sizes, checksums and embedded source commits with
+`scripts/stage_native_release.py` before building. Each desktop job receives
+only its platform inputs. Android stages its own three ABIs. The final job
+checks that desktop and Android have the same native commit. The publication job
 verifies the universal macOS DMG, Windows x64 installer and portable ZIP,
 Linux x64 archive and three Android APKs, then signs the shared Ed25519
 update manifest. Check both public releases, source commits and asset hashes.
+
+### Verify the published bytes
+
+Download each release into a fresh directory. Run the verifier from the native
+source commit. The `--check` flag compares both published reports byte for byte
+without replacing them. Check that the native commit pins the app's merged
+`main` revision as `ui/flutter`.
+
+```sh
+python3 scripts/release/verify-native-assets.py --check "$NATIVE_DIR" "$VERSION" "$NATIVE_SHA"
+python3 ui/flutter/scripts/sign_release_manifest.py "$APP_DIR/release-manifest.json" \
+  --verify ui/flutter/scripts/update_signing_key.pub.pem
+(cd "$APP_DIR" && shasum -a 256 -c SHA256SUMS)
+```
+
+Compare the signed manifest's `source_commit` and `native_source_commit` to
+the two release tags. Inspect the Windows portable archive for the executable,
+both proxy DLLs, the updater, launcher, Flutter engine, data and plugin files.
+Check the app manifest's notarization report and compare Android builds by ABI.
+
 
 ## 3. Android signing and updates
 

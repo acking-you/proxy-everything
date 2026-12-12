@@ -7,6 +7,10 @@ use super::socks::SocksError;
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub(crate)))]
 pub enum ClientError {
+    #[snafu(display("No available endpoint in the selected route graph"))]
+    RouteUnavailable,
+    #[snafu(display("Route endpoint did not pass the readiness check"))]
+    RouteCheck { source: proxy_routing::CheckError },
     #[snafu(display(
         "I/O failure{}: {detail}",
         uri.as_deref().map(|u| format!(" for {u}")).unwrap_or_default()

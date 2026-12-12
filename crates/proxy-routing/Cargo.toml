@@ -1,0 +1,29 @@
+[package]
+name = "proxy-routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+schemars = { workspace = true, optional = true }
+arc-swap.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+proxy-core.workspace = true
+proxy-route-policy.workspace = true
+proxy-state.workspace = true
+proxy-timing-wheel.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[features]
+schema = ["dep:schemars", "proxy-core/schema", "proxy-route-policy/schema"]

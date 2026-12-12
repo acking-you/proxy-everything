@@ -98,7 +98,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pinned Flutter installation failed' }
           fvm flutter pub get
           if ($LASTEXITCODE -ne 0) { throw 'Flutter dependency installation failed' }
-          fvm flutter build windows --debug
+          $library = (Resolve-Path 'native/windows/x64/http_proxy.dll').Path
+          $env:CIPHERRELAY_NATIVE_TEST_LIB = $library
+          $env:PROXY_NATIVE_TEST_DLL = $library
+          $env:GALAXY_NATIVE_LIBRARY = $library
+          fvm flutter test --no-pub test/native_config_abi_test.dart test/galaxy_geometry_test.dart test/native_proxy_operations_test.dart test/local_controller_test.dart
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter/native integration checks failed' }
+          fvm flutter build windows --debug --no-pub
           if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows build failed' }
           $bundle = 'build/windows/x64/runner/Debug'
           foreach ($file in @('CipherRelay.exe', 'http_proxy.dll', 'wintun.dll', 'flutter_windows.dll', 'cipherrelay-updater.exe', 'cipherrelay-app-launcher.exe', 'data')) {

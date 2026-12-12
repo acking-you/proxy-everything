@@ -2,17 +2,30 @@
 
 The [local controller](local-controller.md) also speaks the Model Context
 Protocol. It serves Streamable HTTP at `http://127.0.0.1:<port>/mcp` on the
-same port and with the same bearer token as the REST API. An agent adds it once
-and then calls three tools: no HTTP helper, token plumbing or JSON parsing.
+same port and with the same bearer token as the REST API. The 13 tools share
+the listener's live configuration. See [route graphs and node health](routing.md)
+for matching order and [the REST table](local-controller.md#route-graphs-and-health)
+for response details.
 
-| Tool | Does | Arguments |
+| Tool | Purpose | Arguments |
 | --- | --- | --- |
-| `get_proxy_state` | Reads the listener, the active upstream, the nodes and the website rules | `include_nodes` (default `true`) |
-| `switch_node` | Selects the node and transport new connections use | `node_id`, optional `transport` (`tcp`/`quic`; TCP when offered), optional `close_existing` |
-| `set_website_rule` | Sends one website directly or through a node, or back to the default route | `site`, `route` (`direct`/`node`/`default`), `node_id` and optional `transport` for `node` |
+| `get_proxy_state` | Read listener, ordinary upstream, default graph, nodes and rules | `include_nodes` defaults to `true` |
+| `switch_node` | Select the ordinary upstream | `node_id`, optional `transport` and `close_existing` |
+| `set_website_rule` | Set or remove one website rule | `site`, `route` (`direct`, `node`, `graph` or `default`), `graph_id` for a graph or `node_id` and optional `transport` for a node, optional `previous` to rename |
+| `list_route_graphs` | Read ordered pins, activity and default graph | `{}` |
+| `set_route_graph` | Create or replace a graph | `id`, `name`, `chain` of `{node_id,transport}` and optional `connect_timeout_ms`, `make_default` |
+| `set_default_route` | Choose a graph for unmatched sites, or clear it | `graph_id`, explicitly `null` to clear |
+| `delete_route_graph` | Remove an unreferenced graph | `id` |
+| `resolve_route` | Preview a destination without network activity | `url` or `host` with optional `port` |
+| `get_probe_scheduler` | Read policy, graph activity, deadlines and health | `{}` |
+| `set_probe_scheduler` | Update the supplied settings | Any subset of the [policy fields](routing.md#probe-schedule) |
+| `get_node_health` | Read cached node status | `{}` |
+| `run_node_probe` | Queue immediate checks | `scope: "active"`, `graph_id` or both `node_id` and `transport`. Include `graph_id` with a node to select the saved pin |
+| `list_probe_events` | Read recent checks and connection changes | Optional `limit` from 1 to 128 |
 
-Every tool returns the same typed result, so code-mode clients generate one
-result type for all three:
+`get_proxy_state`, `switch_node` and `set_website_rule` return the same typed
+state. The other tools return the relevant route list, preview, scheduler,
+health, probe receipt or event list. A typical state response looks like this.
 
 ```json
 {
@@ -35,7 +48,7 @@ the ones described under [website rules](local-controller.md#website-rules).
 
 ## 1. Turn on the API
 
-**Desktop** — Open **Subscription → Local control API** and turn it on. The
+**Desktop** — Open **Website rules → Agent access** and turn on the local API. The
 first start picks a free port and a token. Both stay the same after restarts,
 and the API comes back on with the app, so an agent is set up only once.
 **Connect an agent** shows the exact setup below with your port and token
@@ -114,9 +127,9 @@ is not running, or the port changed.
 
 ## Instructions for an agent installing this
 
-1. Ask the user to turn on **Local control API** and to paste what **Connect an
-   agent** copies for your client, or to give you the CLI's port and the name
-   of the environment variable that holds its token.
+1. Use the controller address and a token stored locally for the client. The
+   desktop app's **Connect an agent** action can copy a configuration directly
+   into the client. Do not ask for a token in chat.
 2. Apply it with the method in step 2 for your client. Prefer an environment
    variable reference where the client supports one. Never print the token in
    chat, commit it or write it to a log.
@@ -125,18 +138,29 @@ is not running, or the port changed.
 
 ## Using the tools from code
 
-Code-mode runtimes turn each tool into a typed function. The exact namespace
-depends on the host; with a `cipherrelay` object it reads:
+Code-mode hosts expose typed functions. This example uses a `cipherrelay`
+namespace. Run it after choosing the two intended nodes in the catalogue.
 
 ```js
-const state = await cipherrelay.get_proxy_state({});
-const quic = state.nodes.find(n => n.endpoints.some(e => e.transport === 'quic'));
-if (quic && state.running && state.active?.node_id !== quic.id) {
-  await cipherrelay.switch_node({ node_id: quic.id, transport: 'quic' });
-}
-await cipherrelay.set_website_rule({ site: '*.example.com', route: 'node', node_id: quic.id });
-await cipherrelay.set_website_rule({ site: 'intranet.example.com', route: 'direct' });
+const {nodes} = await cipherrelay.get_proxy_state({});
+const chain = ['west', 'east'].map(id => {
+  const node = nodes.find(n => n.id === id);
+  if (!node?.endpoints.some(e => e.transport === 'tcp')) {
+    throw new Error('Select two available TCP endpoints');
+  }
+  return {node_id: id, transport: 'tcp'};
+});
+await cipherrelay.set_route_graph({id: 'work', name: 'Work', chain});
+await cipherrelay.set_website_rule({
+  site: '*.example.org:443', route: 'graph', graph_id: 'work'
+});
+const preview = await cipherrelay.resolve_route({url: 'https://api.example.org/'});
+const activity = await cipherrelay.get_probe_scheduler({});
 ```
+
+`route: "default"` removes the site's explicit rule. It can still match a
+wildcard or the default graph. To restore ordinary routing for unmatched
+sites call `set_default_route({graph_id: null})`.
 
 ## Security
 

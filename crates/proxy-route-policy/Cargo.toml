@@ -1,0 +1,16 @@
+[package]
+name = "proxy-route-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+schemars = { workspace = true, optional = true }
+percent-encoding.workspace = true
+serde.workspace = true
+snafu.workspace = true
+url.workspace = true
+
+[features]
+schema = ["dep:schemars"]

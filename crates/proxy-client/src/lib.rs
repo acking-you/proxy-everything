@@ -5,8 +5,8 @@
 
 pub mod cli_config;
 pub mod client;
-pub mod controller;
-pub mod site_rules;
+pub use proxy_controller as controller;
+pub use proxy_routing as site_rules;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub mod system_proxy;
 
