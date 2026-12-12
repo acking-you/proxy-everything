@@ -189,8 +189,8 @@ JSON 示例：
 
 ## 运行与测试建议
 
-- 格式化：`cargo fmt --all`
-- 测试：`cargo test --workspace`
+- 格式化：`make fmt`
+- 测试：`cargo test --workspace --locked`
 - Lint：`cargo clippy --all-targets --all-features`
 
 ## 注意事项

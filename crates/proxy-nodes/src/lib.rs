@@ -41,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 /// Node information.
@@ -105,7 +105,7 @@ pub struct NodeStore {
     groups: RwLock<HashMap<String, NodeGroup>>,
     /// Blocked peer node IDs to prevent re-sync from re-adding removed nodes.
     blocked: RwLock<HashSet<String>>,
-    last_hash: RwLock<u64>,
+    save_lock: Mutex<()>,
 }
 
 impl NodeStore {
@@ -118,13 +118,13 @@ impl NodeStore {
             peers: RwLock::new(HashMap::new()),
             groups: RwLock::new(HashMap::new()),
             blocked: RwLock::new(HashSet::new()),
-            last_hash: RwLock::new(0),
+            save_lock: Mutex::new(()),
         }
     }
 
     /// Create with default path (~/.proxy-everything/nodes.json).
     pub fn with_default_path() -> Self {
-        let path = crate::config::default_state_dir().join("nodes.json");
+        let path = proxy_state::default_state_dir().join("nodes.json");
         Self::new(path)
     }
 
@@ -136,7 +136,7 @@ impl NodeStore {
 
         let content = std::fs::read_to_string(&self.file_path)?;
         let file: NodesFile = serde_json::from_str(&content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
         // Single write lock scope for self_node and self_addrs
         {
@@ -168,40 +168,11 @@ impl NodeStore {
         Ok(())
     }
 
-    /// Save nodes to disk (atomic write).
-    ///
-    /// Uses write-to-temp-then-rename pattern for atomicity.
-    /// Cleans up temp file on failure.
+    /// Serialize publication in snapshot order. A failed write is always retryable.
     pub fn save(&self) -> std::io::Result<()> {
-        let file = self.to_file();
-        let content = serde_json::to_string_pretty(&file)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-
-        // Check if content changed
-        let hash = simple_hash(&content);
-        {
-            let mut last = self.last_hash.write();
-            if *last == hash {
-                return Ok(());
-            }
-            *last = hash;
-        }
-
-        // Ensure parent directory exists
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Atomic write: write to temp file then rename
-        let temp_path = self.file_path.with_extension("json.tmp");
-        std::fs::write(&temp_path, &content)?;
-        if let Err(e) = std::fs::rename(&temp_path, &self.file_path) {
-            // Clean up temp file on rename failure
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(e);
-        }
-
-        Ok(())
+        let _guard = self.save_lock.lock();
+        let content = serde_json::to_vec_pretty(&self.to_file())?;
+        proxy_state::replace(&self.file_path, &content)
     }
 
     fn to_file(&self) -> NodesFile {
@@ -351,7 +322,12 @@ impl NodeStore {
         }
     }
 
-    /// List all peers.
+    /// Look up one relay target without copying the catalogue.
+    pub fn peer_addr(&self, id: &str) -> Option<String> {
+        self.peers.read().get(id).map(|node| node.addr.clone())
+    }
+
+    /// Snapshot all known peers.
     pub fn list_peers(&self) -> Vec<NodeInfo> {
         self.peers.read().values().cloned().collect()
     }
@@ -489,22 +465,15 @@ fn current_time_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn simple_hash(s: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::env::temp_dir;
 
     use super::*;
 
     #[test]
     fn test_node_store() {
-        let path = temp_dir().join("test_nodes.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.json");
         let store = NodeStore::new(&path);
 
         store.set_self("node-1".to_string(), "127.0.0.1:1081".to_string());
@@ -544,7 +513,5 @@ mod tests {
             last_seen_ms: current_time_ms(),
         });
         assert_eq!(store2.peer_count(), 1);
-
-        std::fs::remove_file(&path).ok();
     }
 }

@@ -3,17 +3,32 @@ name: cargo-clippy-test
 on:
   push:
     branches: ["master", "dev"]
+    paths-ignore: ["docs/**", "*.md"]
   pull_request:
     branches: ["master", "dev"]
+    paths-ignore: ["docs/**", "*.md"]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
@@ -27,10 +42,20 @@ jobs:
         with:
           toolchain: nightly-2026-10-26
           components: clippy, rustfmt
-      - name: cargo fmt
-        run: cargo fmt -p proxy-crypto -p proxy-core -p proxy-client -p proxy-server -p proxy-tui -p proxy-ffi -p proxy-updater -p proxy-ui-services -p galaxy-geometry -- --check
-      - name: cargo clippy
-        run: cargo clippy -p proxy-crypto -p proxy-core -p proxy-client -p proxy-server -p proxy-tui -p proxy-ffi -p proxy-updater -p proxy-ui-services -p galaxy-geometry --all-targets --all-features --no-deps --locked -- -D warnings
+      - name: Restore Cargo downloads
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check workspace formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt -- --check
+      - name: Check workspace lints
+        run: cargo clippy --workspace --all-targets --all-features --no-deps --locked -- -D warnings
       - name: cargo test
         run: cargo test --workspace --locked
       - name: Check client without automatic routing
@@ -46,13 +71,20 @@ jobs:
       - name: integration test
         if: matrix.os == 'ubuntu-latest'
         run: scripts/integration-test.sh
-      - name: cargo build
+      # PRs reuse the test profile's dependencies and link the native library.
+      # Protected branch and manual runs also verify optimized codegen.
+      - name: Build workspace
+        if: github.event_name == 'pull_request'
+        run: cargo build --workspace --locked
+      - name: Build release workspace
+        if: github.event_name != 'pull_request'
         run: cargo build --workspace --release --locked
       - name: Build and verify Flutter against this PR's native library
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          .\scripts\windows\stage-ui-native.ps1 -Configuration Release -SkipBuild
+          $profile = if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { 'Debug' } else { 'Release' }
+          .\scripts\windows\stage-ui-native.ps1 -Configuration $profile -SkipBuild
           $fvmDir = Join-Path $env:RUNNER_TEMP 'fvm'
           $archive = Join-Path $env:RUNNER_TEMP 'fvm.zip'
           Invoke-WebRequest 'https://github.com/btwld/fvm/releases/download/4.3.2/fvm-4.3.2-windows-x64.zip' -OutFile $archive

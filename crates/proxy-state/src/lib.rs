@@ -1,0 +1,38 @@
+//! Process state paths and same-directory durable replacement for profile files.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// Optional override for the persisted server state directory.
+pub fn proxy_data_dir() -> Option<PathBuf> {
+    std::env::var_os("PROXY_DATA_DIR").and_then(|value| {
+        if value.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(value))
+        }
+    })
+}
+
+/// Default directory used to store relay and node state.
+pub fn default_state_dir() -> PathBuf {
+    proxy_data_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".proxy-everything")
+    })
+}
+
+/// Leave the previous file intact if writing or syncing its replacement fails.
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}

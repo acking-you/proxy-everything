@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -294,25 +293,7 @@ pub static SERVER_HOST: Lazy<String> = Lazy::new(|| match std::env::var("SERVER_
     }
 });
 
-/// Optional override for the persisted server state directory.
-pub fn proxy_data_dir() -> Option<PathBuf> {
-    std::env::var_os("PROXY_DATA_DIR").and_then(|value| {
-        if value.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(value))
-        }
-    })
-}
-
-/// Default directory used to store relay and node state.
-pub fn default_state_dir() -> PathBuf {
-    proxy_data_dir().unwrap_or_else(|| {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".proxy-everything")
-    })
-}
+pub use proxy_state::{default_state_dir, proxy_data_dir};
 
 /// Turly proxy server (ip/addr:port)
 pub static TURELY_PROXY_SERVER: Lazy<Option<String>> =

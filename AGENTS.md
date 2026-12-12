@@ -9,15 +9,34 @@ then implementation simplicity.
 Every Rust implementation and review must follow the checked-in
 [Rust engineering guide](docs/2026-11-09-RUST.md). It applies to code touched
 by the task. The pinned toolchain, wire compatibility, FFI ownership and
-allocator rules below govern repository-specific choices. The guide is pinned
-to the [upstream revision](https://github.com/acking-you/agent-kit/blob/03de8037ea4d32a5233feada3fd319eccfe0860e/prompts/language-guides/rust/2026-11-09-RUST.md).
+allocator rules below govern repository-specific choices. The guide adapts the [upstream revision](https://github.com/acking-you/agent-kit/blob/03de8037ea4d32a5233feada3fd319eccfe0860e/prompts/language-guides/rust/2026-11-09-RUST.md)
+with Liftgate's crates-first approach and a proxy-specific test policy.
+
+- **Crates first.** Start an independent subsystem, adapter or coordinator in
+  a focused workspace crate. Keep inseparable details private to their owner.
+  Point dependencies downwards and re-export moved public APIs. Declare shared
+  dependencies in the root manifest and enable runtime features where used.
+- **Cost follows use.** Prefer borrows, iterators, concrete types and closed
+  enums. Compile configuration on change. Keep allocation, synchronization,
+  formatting, disk I/O and dynamic dispatch off the per-packet path where possible.
+  Bound queues and external input. Use guards for reservations and shutdown.
+- **Few, high-value tests.** Extend existing behavioural coverage first. Keep
+  protocol, routing, lifetime, security, persistence and release checks.
+  Consolidate duplicate fixtures and assertions. See [Tests](#tests).
+- Preserve typed errors. Avoid fallible unwraps, unchecked slicing, broad lint
+  exceptions, boxed async dispatch for closed sets and cancellation-unsafe I/O
+  in select loops.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `crates/proxy-crypto` | Configuration-free crypto and generic v3 records |
-| `crates/proxy-core` | Wire format, sessions, TCP/QUIC carriers, codecs, config, relay, metrics, nodes, endpoint DNS, allocator |
+| `crates/proxy-core` | Wire format, sessions, TCP/QUIC carriers, codecs, config, endpoint DNS, allocator and compatibility exports |
+| `crates/proxy-state` | State directories and atomic file replacement |
+| `crates/proxy-nodes` | Node catalogue, groups and persistence |
+| `crates/proxy-metrics` | Bounded connection history and per-host statistics |
+| `crates/proxy-relay` | Relay configuration, target selection and connection accounting |
 | `crates/proxy-client` | Local HTTP/HTTPS/SOCKS5 proxy, TUN integration, `http-proxy-cli` |
 | `crates/proxy-server` | Server, control plane, relay routing, managed SOCKS5, `http-proxy-admin` |
 | `crates/proxy-tui` | Terminal control-plane UI, `proxy-tui` |
@@ -43,8 +62,8 @@ to the [upstream revision](https://github.com/acking-you/agent-kit/blob/03de8037
 ## Commands
 
 ```bash
-cargo build --workspace
-cargo test --workspace
+cargo build --workspace --locked
+cargo test --workspace --locked
 cargo test -p proxy-core <test-name>
 cargo run -p proxy-server --bin http-proxy-server -- -H 127.0.0.1 -p 1081
 cargo run -p proxy-client --bin http-proxy-cli -- -s 127.0.0.1 -p 1081 -c 1080
@@ -84,9 +103,14 @@ commands). Strict Clippy must pass for repository crates without linting
 vendored dependencies:
 
 ```bash
-cargo clippy -p proxy-crypto -p proxy-core -p proxy-client -p proxy-server -p proxy-tui -p proxy-ffi --all-targets --all-features --no-deps -- -D warnings
-cargo fmt -p proxy-crypto -p proxy-core -p proxy-client -p proxy-server -p proxy-tui -p proxy-ffi -- --check
+cargo clippy --workspace --all-targets --all-features --no-deps --locked -- -D warnings
+cargo fmt -- --check
 ```
+
+The virtual workspace picks up packages under `crates/*` automatically. For a
+focused pass use `make clippy CRATES="proxy-nodes proxy-relay"`. Run the whole
+workspace checks before submitting. `cargo fmt --all` can traverse vendored
+path dependencies, so use the command above.
 
 For `tun2proxy` changes, also run its own checks:
 
@@ -101,8 +125,8 @@ cargo fmt --manifest-path deps/tun2proxy/Cargo.toml -- --check
 ### Rust
 
 - Edition 2024, `rustfmt.toml`, standard naming.
-- Keep crate boundaries: shared wire, relay, codec and carrier logic belongs in
-  `proxy-core`, frontend protocol handling in `proxy-client`, and destination
+- Keep crate boundaries: shared wire, codec and carrier logic belongs in
+  `proxy-core`, relay policy in `proxy-relay`, frontend protocol handling in `proxy-client`, and destination
   forwarding in `proxy-server`.
 - Prefer typed parsers and enums, such as `UpstreamAddress`, over stringly
   typed branching.
@@ -153,6 +177,11 @@ cargo fmt --manifest-path deps/tun2proxy/Cargo.toml -- --check
 
 - Scale coverage with risk. Parser fixes need focused unit tests; shared
   codecs, carriers, FFI and user workflows need integration coverage.
+- Cover critical failure paths including fallback before forwarding, no
+  replay, cancellation and expiry, auth, durable user settings, FFI ownership,
+  OS state restoration, verified downloads and signed upgrades. Use fake peers
+  and injected time. Skip print-only tests, pixel checks and incidental
+  formatting. Remove superseded cases and their unused fixtures.
 - Name tests by behaviour, for example `legacy_proxy_header_defaults_to_tcp`.
 - Network tests bind loopback and ephemeral ports and never depend on public
   services unless explicitly marked.
@@ -267,7 +296,7 @@ fvm flutter build apk --release --target-platform android-arm64 --split-per-abi
 1. Inspect root and affected submodule status.
 2. Run focused tests while iterating.
 3. Run strict Clippy and the formatting check for Rust changes.
-4. Run `cargo test --workspace` for shared or protocol changes.
+4. Run `cargo test --workspace --locked` for shared or protocol changes.
 5. Run FVM analyze, test and build for Flutter or FFI changes.
 6. Confirm Windows bundles contain both `http_proxy.dll` and `wintun.dll`.
 7. Confirm no secrets, binaries, caches or unrelated files are staged.

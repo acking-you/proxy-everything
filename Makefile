@@ -1,5 +1,7 @@
 TAG ?= dev
-CRATES ?= proxy-crypto proxy-core proxy-client proxy-server proxy-tui proxy-ffi
+# An optional package subset for local iteration. CI checks the virtual workspace.
+CRATES ?=
+SCOPE = $(if $(strip $(CRATES)),$(foreach c,$(CRATES),-p $(c)),--workspace)
 
 build-client-release:
 	bash ./scripts/build/build-client-release.sh
@@ -23,13 +25,13 @@ build-server-podman-image: build-server-release
 	bash ./scripts/release/build-server-podman-image.sh ${TAG}
 
 fmt:
-	cargo fmt $(foreach c,$(CRATES),-p $(c))
+	cargo fmt $(foreach c,$(CRATES),-p $(c)) -- --check
 
 clippy:
-	cargo clippy $(foreach c,$(CRATES),-p $(c))
+	cargo clippy $(SCOPE) --all-targets --all-features --no-deps --locked -- -D warnings
 
 test:
-	cargo test $(foreach c,$(CRATES),-p $(c))
+	cargo test $(SCOPE) --locked
 
 .PHONY: build-client-release build-cli-release build-server-release \
 	build-client-docker-image build-server-docker-image \

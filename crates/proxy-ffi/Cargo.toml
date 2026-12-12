@@ -13,12 +13,12 @@ crate-type = ["staticlib", "cdylib"]
 tempfile.workspace = true
 snafu.workspace = true
 futures.workspace = true
-galaxy-geometry = { path = "../galaxy-geometry" }
-proxy-core = { path = "../proxy-core" }
-proxy-client = { path = "../proxy-client" }
-proxy-updater = { path = "../proxy-updater" }
-proxy-ui-services = { path = "../proxy-ui-services" }
-tokio = { workspace = true }
+galaxy-geometry.workspace = true
+proxy-core.workspace = true
+proxy-client.workspace = true
+proxy-updater.workspace = true
+proxy-ui-services.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -34,7 +34,7 @@ sysproxy = { workspace = true }
 base64.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [features]
 network-extension = ["proxy-client/network-extension"]

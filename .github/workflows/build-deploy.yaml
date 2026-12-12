@@ -15,6 +15,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: native-release-${{ inputs.release_version || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.release_version || github.ref_name }}
+
 jobs:
   prepare-release:
     name: Prepare draft release
@@ -46,9 +53,9 @@ jobs:
               --notes "Staging native artifacts for $RELEASE_VERSION ($GITHUB_SHA)."
           fi
 
-  build-binaries:
-    # Every native release includes freshly built CLI/server/admin/TUI artifacts.
-    name: Build binaries
+  build-native:
+    # Windows and macOS distribute both kinds. Compile their shared dependencies once.
+    name: Build ${{ matrix.target }} (${{ matrix.kind }})
     needs: prepare-release
     runs-on: ${{ matrix.os }}
 
@@ -57,202 +64,83 @@ jobs:
       matrix:
         include:
           # Linux x86_64
-          - build: x86_64-linux-musl
+          - kind: binaries
             os: ubuntu-latest
             target: x86_64-unknown-linux-musl
 
           # Linux ARM64
-          - build: aarch64-linux-musl
+          - kind: binaries
             os: ubuntu-latest
             target: aarch64-unknown-linux-musl
 
           # Linux ARMv7
-          - build: armv7-linux-musl
+          - kind: binaries
             os: ubuntu-latest
             target: armv7-unknown-linux-musleabi
 
           # Linux s390x
-          - build: s390x-linux-gnu
+          - kind: binaries
             os: ubuntu-latest
             target: s390x-unknown-linux-gnu
 
-          # macOS x86_64
-          - build: x86_64-macos
-            os: macos-latest
-            target: x86_64-apple-darwin
-
-          # macOS ARM64
-          - build: aarch64-macos
-            os: macos-latest
-            target: aarch64-apple-darwin
-
-          # Windows x86_64
-          - build: x86_64-windows-msvc
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-
-          # Windows ARM64
-          - build: aarch64-windows-msvc
-            os: windows-latest
-            target: aarch64-pc-windows-msvc
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7.0.1
-        with:
-          submodules: recursive
-
-      - name: Get the release version from the tag
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected a numeric release version"
-            exit 1
-          fi
-          echo "VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: nightly-2026-10-26
-          targets: ${{ matrix.target }}
-
-      - name: Install cross
-        if: runner.os == 'Linux'
-        run: cargo install cross --version 0.2.5 --locked
-
-      - name: Build all release binaries
-        shell: bash
-        run: |
-          builder=cargo
-          if [ "$RUNNER_OS" = Linux ]; then builder=cross; fi
-          "$builder" build --locked --release --target '${{ matrix.target }}' \
-            -p proxy-server -p proxy-client -p proxy-tui \
-            --bin http-proxy-server --bin http-proxy-cli --bin http-proxy-admin --bin proxy-tui
-
-      - name: Archive binaries
-        shell: bash
-        run: |
-          for binary_name in http-proxy-cli http-proxy-server http-proxy-admin proxy-tui; do
-            dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
-            mkdir -p "$dirname"
-            printf '{"version":"%s","source_commit":"%s","target":"%s","component":"%s"}\n' \
-              "$VERSION" "$GITHUB_SHA" '${{ matrix.target }}' "$binary_name" > "$dirname/build-info.json"
-            if [ "${{ matrix.os }}" = "windows-latest" ]; then
-              cp "target/${{ matrix.target }}/release/$binary_name.exe" "$dirname/"
-              if [ "$binary_name" = "http-proxy-cli" ]; then
-                cp "target/${{ matrix.target }}/release/wintun.dll" "$dirname/"
-              fi
-            else
-              cp "target/${{ matrix.target }}/release/$binary_name" "$dirname/"
-            fi
-          done
-
-          # Create archives
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            for binary_name in http-proxy-cli http-proxy-server http-proxy-admin proxy-tui; do
-              dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
-              if [ -d "$dirname" ] && [ "$(ls -A $dirname)" ]; then
-                7z a "$dirname.zip" "$dirname"
-              fi
-            done
-          else
-            for binary_name in http-proxy-cli http-proxy-server http-proxy-admin proxy-tui; do
-              dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
-              if [ -d "$dirname" ] && [ "$(ls -A $dirname)" ]; then
-                tar -czf "$dirname.tar.gz" "$dirname"
-              fi
-            done
-          fi
-
-      - name: Upload archives to draft release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          shopt -s nullglob
-          files=(*.tar.gz *.zip)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::No binary archives found for ${{ matrix.target }}"
-            exit 1
-          fi
-          for attempt in 1 2 3 4; do
-            if gh release upload "$VERSION" -R "${{ github.repository }}" "${files[@]}" --clobber; then
-              exit 0
-            fi
-            sleep $((attempt * 5))
-          done
-          exit 1
-
-  build-ffi-libs:
-    name: Build FFI libraries
-    needs: prepare-release
-    runs-on: ${{ matrix.os }}
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
           # Linux x86_64
           # Match the Flutter Linux bundle's glibc baseline.
-          - build: x86_64-linux-gnu
+          - kind: ffi
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
 
           # Linux ARM64
-          - build: aarch64-linux-gnu
+          - kind: ffi
             os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
 
           # macOS x86_64
-          - build: x86_64-macos
+          - kind: desktop
             os: macos-latest
             target: x86_64-apple-darwin
 
           # macOS ARM64
-          - build: aarch64-macos
+          - kind: desktop
             os: macos-latest
             target: aarch64-apple-darwin
 
           # iOS ARM64
-          - build: aarch64-ios
+          - kind: ffi
             os: macos-latest
             target: aarch64-apple-ios
 
           # iOS Simulator x86_64
-          - build: x86_64-ios-sim
+          - kind: ffi
             os: macos-latest
             target: x86_64-apple-ios
 
           # iOS Simulator ARM64
-          - build: aarch64-ios-sim
+          - kind: ffi
             os: macos-latest
             target: aarch64-apple-ios-sim
 
           # Android ARM64
-          - build: aarch64-android
+          - kind: ffi
             os: ubuntu-latest
             target: aarch64-linux-android
 
           # Android ARMv7
-          - build: armv7-android
+          - kind: ffi
             os: ubuntu-latest
             target: armv7-linux-androideabi
 
           # Android x86_64
-          - build: x86_64-android
+          - kind: ffi
             os: ubuntu-latest
             target: x86_64-linux-android
 
           # Windows x86_64
-          - build: x86_64-windows
+          - kind: desktop
             os: windows-latest
             target: x86_64-pc-windows-msvc
 
           # Windows ARM64
-          - build: aarch64-windows
+          - kind: desktop
             os: windows-latest
             target: aarch64-pc-windows-msvc
 
@@ -261,17 +149,6 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
-
-      - name: Get the release version from the tag
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected a numeric release version"
-            exit 1
-          fi
-          echo "VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -280,7 +157,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install cross-compilation tools (Linux)
-        if: contains(matrix.os, 'ubuntu') && contains(matrix.target, 'aarch64-unknown-linux')
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
@@ -317,32 +194,74 @@ jobs:
             echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$TOOLCHAIN/x86_64-linux-android24-clang"
           } >> "$GITHUB_ENV"
 
-      - name: Install cross for Linux ARM64
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
+      - name: Install cross
+        if: matrix.kind == 'binaries' || matrix.target == 'aarch64-unknown-linux-gnu'
         run: cargo install cross --version 0.2.5 --locked
 
-      - name: Build FFI library
+      - name: Build target components
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          builder=cargo
+          components=()
+          if [[ "$KIND" == binaries || "$TARGET" == aarch64-unknown-linux-gnu ]]; then builder=cross; fi
+          if [[ "$KIND" != ffi ]]; then
+            components+=(-p proxy-server -p proxy-client -p proxy-tui
+              --bin http-proxy-server --bin http-proxy-cli --bin http-proxy-admin --bin proxy-tui)
+          fi
+          # Explicit --lib keeps the FFI outputs when --bin filters are present.
+          if [[ "$KIND" != binaries ]]; then components+=(-p proxy-ffi --lib); fi
+          if [[ "$KIND" == desktop ]]; then
+            components+=(-p proxy-ui-services --bin cipherrelay-app-launcher)
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              components+=(-p proxy-updater --bin cipherrelay-updater)
+            else
+              components+=(--bin http-proxy-tun-helper)
+            fi
+          fi
+          "$builder" build --locked --release --target "$TARGET" "${components[@]}"
+
+      - name: Archive binaries
+        if: matrix.kind != 'ffi'
         shell: bash
         run: |
-          builder=cargo
-          if [ '${{ matrix.target }}' = aarch64-unknown-linux-gnu ]; then builder=cross; fi
-          "$builder" build -p proxy-ffi --verbose --locked --release --target '${{ matrix.target }}'
+          for binary_name in http-proxy-cli http-proxy-server http-proxy-admin proxy-tui; do
+            dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
+            mkdir -p "$dirname"
+            printf '{"version":"%s","source_commit":"%s","target":"%s","component":"%s"}\n' \
+              "$VERSION" "$GITHUB_SHA" '${{ matrix.target }}' "$binary_name" > "$dirname/build-info.json"
+            if [ "${{ matrix.os }}" = "windows-latest" ]; then
+              cp "target/${{ matrix.target }}/release/$binary_name.exe" "$dirname/"
+              if [ "$binary_name" = "http-proxy-cli" ]; then
+                cp "target/${{ matrix.target }}/release/wintun.dll" "$dirname/"
+              fi
+            else
+              cp "target/${{ matrix.target }}/release/$binary_name" "$dirname/"
+            fi
+          done
 
-      - name: Build Windows installer helper
-        if: contains(matrix.target, 'windows')
-        run: cargo build -p proxy-updater --locked --release --target '${{ matrix.target }}'
-
-      # Each generated app-proxy launcher runs a copy of this executable.
-      - name: Build app-proxy launcher
-        if: contains(matrix.target, 'windows') || contains(matrix.target, 'apple-darwin')
-        run: cargo build -p proxy-ui-services --bin cipherrelay-app-launcher --locked --release --target '${{ matrix.target }}'
-
-      # macOS TUN requires an elevated helper alongside the FFI library.
-      - name: Build privileged TUN helper
-        if: contains(matrix.target, 'apple-darwin')
-        run: cargo build -p proxy-client --bin http-proxy-tun-helper --verbose --locked --release --target ${{ matrix.target }}
+          # Create archives
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            for binary_name in http-proxy-cli http-proxy-server http-proxy-admin proxy-tui; do
+              dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
+              if [ -d "$dirname" ] && [ "$(ls -A $dirname)" ]; then
+                7z a "$dirname.zip" "$dirname"
+              fi
+            done
+          else
+            for binary_name in http-proxy-cli http-proxy-server http-proxy-admin proxy-tui; do
+              dirname="$binary_name-${{ env.VERSION }}-${{ matrix.target }}"
+              if [ -d "$dirname" ] && [ "$(ls -A $dirname)" ]; then
+                tar -czf "$dirname.tar.gz" "$dirname"
+              fi
+            done
+          fi
 
       - name: Archive FFI library
+        if: matrix.kind != 'binaries'
         shell: bash
         run: |
           dirname="libhttp_proxy-${{ env.VERSION }}-${{ matrix.target }}"
@@ -387,8 +306,13 @@ jobs:
         run: |
           shopt -s nullglob
           files=(*.tar.gz *.zip)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::No FFI archives found for ${{ matrix.target }}"
+          case "${{ matrix.kind }}" in
+            desktop) expected=5 ;;
+            binaries) expected=4 ;;
+            ffi) expected=1 ;;
+          esac
+          if [ "${#files[@]}" -ne "$expected" ]; then
+            echo "::error::Expected $expected archives for ${{ matrix.target }}"
             exit 1
           fi
           for attempt in 1 2 3 4; do
@@ -402,22 +326,9 @@ jobs:
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: [build-binaries, build-ffi-libs]
-    if: ${{ !cancelled() && needs.build-ffi-libs.result == 'success' && needs.build-binaries.result == 'success' }}
-
+    needs: build-native
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Get the release version from the tag
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected a numeric release version"
-            exit 1
-          fi
-          echo "VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
-
       - name: Download staged archives from draft release
         shell: bash
         env:
@@ -448,16 +359,6 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           submodules: recursive
-
-      - name: Get version from tag
-        env:
-          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
-        run: |
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected a numeric release version"
-            exit 1
-          fi
-          echo "VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4.4.0

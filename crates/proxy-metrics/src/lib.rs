@@ -1,4 +1,4 @@
-//! Memory-bounded metrics storage with DashMap sharding.
+//! Memory-bounded metrics storage with fixed shards.
 //!
 //! Provides time-bucketed aggregation and top-N tracking for proxy metrics.
 //!
@@ -30,10 +30,8 @@
 mod shard;
 mod types;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dashmap::DashMap;
 use parking_lot::RwLock;
 use shard::ShardData;
 use types::shard_index;
@@ -42,11 +40,11 @@ pub use types::{
     SystemStats, TimeBucket, TopCategory, TrafficStats, current_time_ms,
 };
 
-/// Memory-bounded metrics storage with DashMap sharding.
+/// Memory-bounded metrics storage with fixed shards.
 pub struct MetricsStore {
     config: MetricsConfig,
     /// Shards indexed by hash(dest_host) % shard_count.
-    shards: DashMap<usize, RwLock<ShardData>>,
+    shards: Box<[RwLock<ShardData>]>,
     /// Global visit count for eviction trigger.
     total_visits: AtomicUsize,
     /// Realtime stats (global, lock-free).
@@ -54,12 +52,12 @@ pub struct MetricsStore {
 }
 
 impl MetricsStore {
-    pub fn new(config: MetricsConfig) -> Self {
-        let shards = DashMap::with_capacity(config.shard_count);
-        // Pre-create all shards
-        for i in 0..config.shard_count {
-            shards.insert(i, RwLock::new(ShardData::default()));
-        }
+    pub fn new(mut config: MetricsConfig) -> Self {
+        config.shard_count = config.shard_count.max(1);
+        config.evict_per_shard = config.evict_per_shard.max(1);
+        let shards = (0..config.shard_count)
+            .map(|_| RwLock::new(ShardData::default()))
+            .collect();
         Self {
             config,
             shards,
@@ -84,29 +82,21 @@ impl MetricsStore {
         let now_ms = current_time_ms();
         let minute_ts = (now_ms / 60_000) * 60_000;
         let shard_idx = shard_index(&record.dest_host, self.config.shard_count);
-        let dest_host: Arc<str> = record.dest_host.clone().into();
-        let visit = record.to_site_visit();
-
-        if let Some(shard_ref) = self.shards.get(&shard_idx) {
-            let mut shard = shard_ref.write();
-
-            // Check minute rotation
-            shard.maybe_rotate_minute(
-                minute_ts as u64,
-                self.config.max_minute_buckets,
-                self.config.max_hour_buckets,
-                self.config.max_day_buckets,
-            );
-
-            // Record visit
-            shard.record_visit(dest_host, visit);
-
-            // Trim top-N if needed
-            shard.trim_top_n(self.config.max_top_entries);
-        }
-
-        // Update global count and maybe evict
+        let Some(lock) = self.shards.get(shard_idx) else {
+            return;
+        };
+        let mut shard = lock.write();
+        shard.maybe_rotate_minute(
+            minute_ts as u64,
+            self.config.max_minute_buckets,
+            self.config.max_hour_buckets,
+            self.config.max_day_buckets,
+        );
+        shard.record_visit(record, now_ms);
+        shard.trim_top_n(self.config.max_top_entries);
+        // Publish the count before allowing a concurrent eviction on this shard.
         let prev = self.total_visits.fetch_add(1, Ordering::Relaxed);
+        drop(shard);
         if prev + 1 > self.config.max_recent_visits {
             self.evict();
         }
@@ -114,7 +104,7 @@ impl MetricsStore {
 
     /// Evict oldest visits across shards.
     fn evict(&self) {
-        let target = self.config.max_recent_visits * 9 / 10;
+        let target = self.config.max_recent_visits.saturating_mul(9) / 10;
 
         loop {
             let current = self.total_visits.load(Ordering::Relaxed);
@@ -124,8 +114,8 @@ impl MetricsStore {
 
             let mut evicted_this_round = 0;
 
-            for shard_ref in self.shards.iter() {
-                let mut shard = shard_ref.value().write();
+            for shard_ref in &self.shards {
+                let mut shard = shard_ref.write();
                 let evicted = shard.evict(self.config.evict_per_shard);
                 evicted_this_round += evicted;
                 self.total_visits.fetch_sub(evicted, Ordering::Relaxed);
@@ -139,39 +129,20 @@ impl MetricsStore {
 
     /// Get recent connections (merged from all shards).
     pub fn get_recent_connections(&self, limit: usize) -> Vec<ConnectionRecord> {
-        let mut all_visits: Vec<(Arc<str>, SiteVisit)> = Vec::new();
-
-        for shard_ref in self.shards.iter() {
-            let shard = shard_ref.value().read();
-            for (host, visits) in shard.recent_visits.iter() {
-                for visit in visits.iter() {
-                    all_visits.push((host.clone(), visit.clone()));
-                }
-            }
+        if limit == 0 {
+            return Vec::new();
         }
-
-        // Sort by ended_at_ms descending
-        all_visits.sort_by_key(|b| std::cmp::Reverse(b.1.ended_at_ms));
-        all_visits.truncate(limit);
-
-        // Convert to ConnectionRecord
-        all_visits
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (host, v))| ConnectionRecord {
-                id: idx as u64,
-                client_ip: v.client_ip,
-                dest_host: host.to_string(),
-                dest_port: v.dest_port,
-                bytes_up: v.bytes_up,
-                bytes_down: v.bytes_down,
-                latency_ms: v.latency_ms,
-                duration_ms: v.duration_ms,
-                started_at_ms: v.started_at_ms,
-                ended_at_ms: v.ended_at_ms,
-                error: v.error,
-            })
-            .collect()
+        let mut records = Vec::new();
+        for shard in &self.shards {
+            let shard = shard.read();
+            records.extend(shard.recent_visits.iter().cloned());
+        }
+        records.sort_by_key(|r| std::cmp::Reverse(r.ended_at_ms));
+        records.truncate(limit);
+        for (index, record) in records.iter_mut().enumerate() {
+            record.id = index as u64;
+        }
+        records
     }
 
     /// Get time buckets by granularity (merged from all shards).
@@ -180,8 +151,8 @@ impl MetricsStore {
 
         let mut merged: HashMap<i64, TimeBucket> = HashMap::new();
 
-        for shard_ref in self.shards.iter() {
-            let shard = shard_ref.value().read();
+        for shard_ref in &self.shards {
+            let shard = shard_ref.read();
             let buckets = match granularity {
                 Granularity::Minute => &shard.minute_buckets,
                 Granularity::Hour => &shard.hour_buckets,
@@ -211,8 +182,8 @@ impl MetricsStore {
 
         let mut merged: HashMap<String, TrafficStats> = HashMap::new();
 
-        for shard_ref in self.shards.iter() {
-            let shard = shard_ref.value().read();
+        for shard_ref in &self.shards {
+            let shard = shard_ref.read();
             let map = match category {
                 TopCategory::Ips => &shard.top_ips,
                 TopCategory::Hosts => &shard.top_hosts,
@@ -305,86 +276,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_record_connection() {
-        let store = MetricsStore::with_default_config();
-        store.init_realtime();
-
-        let record = ConnectionRecord {
-            id: 0,
-            client_ip: "192.168.1.1".to_string(),
-            dest_host: "example.com".to_string(),
-            dest_port: 443,
-            bytes_up: 1000,
-            bytes_down: 5000,
-            latency_ms: Some(50),
-            duration_ms: 100,
-            started_at_ms: current_time_ms(),
-            ended_at_ms: current_time_ms(),
-            error: None,
-        };
-
-        store.record_connection(record);
-
-        let recent = store.get_recent_connections(10);
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].client_ip, "192.168.1.1");
-    }
-
-    #[test]
-    fn test_sharding() {
-        let store = MetricsStore::with_default_config();
-
-        // Record connections to different hosts
-        for i in 0..100 {
-            let record = ConnectionRecord {
-                id: 0,
-                client_ip: format!("192.168.1.{}", i % 256),
-                dest_host: format!("host{}.com", i),
-                dest_port: 443,
-                bytes_up: 100,
-                bytes_down: 200,
-                latency_ms: Some(10),
-                duration_ms: 50,
-                started_at_ms: current_time_ms(),
-                ended_at_ms: current_time_ms(),
-                error: None,
-            };
-            store.record_connection(record);
-        }
-
-        let recent = store.get_recent_connections(100);
-        assert_eq!(recent.len(), 100);
-    }
-
-    #[test]
-    fn test_eviction() {
-        let config = MetricsConfig {
-            max_recent_visits: 10,
-            evict_per_shard: 2,
+    fn bounded_history_keeps_latest_connections_and_cumulative_totals() {
+        let store = MetricsStore::new(MetricsConfig {
+            shard_count: 1,
+            max_recent_visits: 3,
+            evict_per_shard: 1,
             ..Default::default()
-        };
-        let store = MetricsStore::new(config);
-
-        // Record more than max
-        for i in 0..20 {
-            let record = ConnectionRecord {
+        });
+        for (i, host) in ["a", "b", "a", "b", "a"].into_iter().enumerate() {
+            store.record_connection(ConnectionRecord {
                 id: 0,
-                client_ip: "192.168.1.1".to_string(),
-                dest_host: format!("host{}.com", i),
+                client_ip: "127.0.0.1".into(),
+                dest_host: host.into(),
                 dest_port: 443,
                 bytes_up: 100,
                 bytes_down: 200,
                 latency_ms: None,
                 duration_ms: 50,
-                started_at_ms: current_time_ms(),
-                ended_at_ms: current_time_ms(),
+                started_at_ms: 0,
+                ended_at_ms: i as i64,
                 error: None,
-            };
-            store.record_connection(record);
+            });
         }
-
-        // Should have evicted to ~90% of max
-        let total = store.total_visits.load(Ordering::Relaxed);
-        assert!(total <= 10, "Expected <= 10, got {}", total);
+        let recent = store.get_recent_connections(10);
+        assert_eq!(
+            recent.iter().map(|r| r.ended_at_ms).collect::<Vec<_>>(),
+            [4, 3, 2]
+        );
+        assert_eq!(store.total_visits.load(Ordering::Relaxed), recent.len());
+        let top = store.get_top_n(TopCategory::Hosts, 1);
+        assert!(matches!(top.as_slice(), [(host, stats)] if host == "a" && stats.connections == 3));
     }
 }

@@ -2961,7 +2961,6 @@ dependencies = [
  "arc-swap",
  "base64 0.23.1",
  "better_mimalloc_rs",
- "dashmap",
  "dirs",
  "flate2",
  "futures",
@@ -2970,7 +2969,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "indexmap",
  "indicatif",
  "ipnet",
  "libc",
@@ -2980,6 +2978,10 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "proxy-crypto",
+ "proxy-metrics",
+ "proxy-nodes",
+ "proxy-relay",
+ "proxy-state",
  "quinn",
  "rand 0.10.3",
  "reqwest",
@@ -3035,6 +3037,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxy-metrics"
+version = "0.6.22"
+dependencies = [
+ "parking_lot",
+ "serde",
+]
+
+[[package]]
+name = "proxy-nodes"
+version = "0.6.22"
+dependencies = [
+ "parking_lot",
+ "proxy-state",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "proxy-relay"
+version = "0.6.22"
+dependencies = [
+ "parking_lot",
+ "rand 0.10.3",
+ "serde",
+ "serde_json",
+ "snafu",
+ "url",
+]
+
+[[package]]
 name = "proxy-server"
 version = "0.6.22"
 dependencies = [
@@ -3045,6 +3078,7 @@ dependencies = [
  "ipnet",
  "parking_lot",
  "proxy-core",
+ "proxy-state",
  "quinn",
  "ring",
  "serde",
@@ -3059,6 +3093,14 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+]
+
+[[package]]
+name = "proxy-state"
+version = "0.6.22"
+dependencies = [
+ "dirs",
+ "tempfile",
 ]
 
 [[package]]
