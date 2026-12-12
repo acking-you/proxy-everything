@@ -188,7 +188,12 @@ async fn protocol_round_trips(protocol: WireProtocol) {
         assert_eq!(status.nodes[0].outcome, Some(Outcome::Timeout));
     }
     assert_eq!(status.nodes[1].state, Reachability::Reachable);
+    let flows = &status.graphs[0].flows;
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].hop, graph.chain[1]);
+    assert_eq!(flows[0].routes_60s, 1);
     assert_http_round_trip(client_addr).await;
+    assert_eq!(rules.activity()[0].flows[0].routes_60s, 2);
     assert_eq!(
         rules
             .events(128)
@@ -210,6 +215,7 @@ async fn protocol_round_trips(protocol: WireProtocol) {
     let mut reply = [0; 12];
     connect.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"HTTP/1.1 502");
+    assert!(rules.activity()[0].flows.is_empty());
     rules.set_default(None).unwrap();
 
     let chained_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

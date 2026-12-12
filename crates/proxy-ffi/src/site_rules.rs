@@ -36,6 +36,7 @@ pub(crate) fn open(directory: &Path) -> Result<Arc<SiteRules>, RulesError> {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum Change {
     List,
+    Traffic,
     Set {
         #[serde(default)]
         previous: Option<String>,
@@ -84,6 +85,11 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
     let site = |input: String| input.parse::<Site>().map_err(|_| ApiError::InvalidRule);
     match change {
         Change::List => {}
+        Change::Traffic => {
+            let mut graphs = rules.activity();
+            graphs.retain(|graph| !graph.flows.is_empty());
+            return Ok(json!({ "graphs": graphs }));
+        }
         Change::Set {
             previous,
             site: input,

@@ -25,6 +25,35 @@ The native library supplies the live view starting with 0.7.0. The app
 keeps the original website editor when paired with an older library.
 Existing profiles have no default graph. Adding one is an explicit change.
 
+## Read the route galaxy
+
+With CipherRelay 2.2.0 and native 0.8.0, follow **Route flow** from this
+device through each graph to its actual exits. Open it on the desktop dashboard
+or the node map. Select a graph to see its rules and ordered pins, or choose
+**All nodes** for the catalogue. **Proxy Configuration** keeps the ordinary
+upstream separate from the graph. Changing one leaves the other in place.
+
+- Line width and planet diameter use the square root of successful selections
+  in the current and previous 59 one-second buckets, relative to the busiest
+  graph on the page. A selection is one established graph TCP stream. A single
+  long-lived stream may carry many requests. Byte volume does not affect size.
+- A ring marks an open stream. A stream older than the window remains visible
+  until it closes. An exit with only recent selections stays visible without
+  the ring. A graph without traffic shows its ordered pins as dotted paths.
+- The flag comes from the matching catalogue node and endpoint. A new address
+  for the same ID cannot inherit the old endpoint's counts or flag. An
+  unknown location remains unlabelled by country.
+- The next candidate in **Website rules** reflects current health. Existing
+  connections may still use the previous candidate after recovery. Previews,
+  probes, failed attempts, ordinary upstream connections and UDP datagrams do
+  not contribute to the graph counts.
+
+The listener tracks open streams through their session lifetime. It stores
+only bounded per-pin counters in memory. Renaming or reordering a graph keeps
+unchanged pins' counters. Removing or replacing a pin retires its row without
+interrupting an established stream. An agent can read the same data through
+[REST](local-controller.md#route-graphs-and-health) or [MCP](mcp.md).
+
 ## What happens on each connection
 
 - The client keeps its existing process bypass, protected DNS and mandatory

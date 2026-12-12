@@ -383,6 +383,7 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
         .await
         .unwrap();
     assert_eq!(saved["graphs"][0]["chain"][0]["port"], quic_port);
+    assert_eq!(saved["activity"][0]["flows"], json!([]));
     let set = answer(
         call(7, "set_default_route", json!({"graph_id":"work"}))
             .await
@@ -464,6 +465,8 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
         .await
         .unwrap();
     assert_eq!(read["policy"]["enabled"], false);
+    assert_eq!(read["graphs"][0]["flows"], json!([]));
+    assert_eq!(paused["structuredContent"]["graphs"][0]["flows"], json!([]));
     assert_eq!(
         read["graphs"][0]["active"], false,
         "a preview must not activate a graph"

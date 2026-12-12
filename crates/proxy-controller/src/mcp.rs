@@ -279,7 +279,8 @@ impl<H: Host> Tools<H> {
         }
     }
 
-    /// Read ordered fallback graphs, their activity and the default ID.
+    /// Read ordered fallback graphs, the default ID and per-pin open streams and successful routes
+    /// in the last 60 seconds.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn list_route_graphs(&self) -> Result<Json<RouteList>, String> {
         Ok(Json(self.shared.routes()))
@@ -337,7 +338,7 @@ impl<H: Host> Tools<H> {
             .map_err(failure)
     }
 
-    /// Read probe policy, active graphs, health and remaining time to the next probe.
+    /// Read probe policy, graph flows, health and remaining time to the next probe.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn get_probe_scheduler(&self) -> Result<Json<SchedulerStatus>, String> {
         Ok(Json(self.shared.rules.status()))
