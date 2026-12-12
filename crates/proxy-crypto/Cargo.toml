@@ -7,8 +7,8 @@ repository.workspace = true
 
 [dependencies]
 ring.workspace = true
-tokio = { version = "1", features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
 futures.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

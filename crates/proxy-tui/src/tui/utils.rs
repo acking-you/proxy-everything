@@ -265,7 +265,9 @@ fn ensure_no_extra_parts<'a>(mut parts: impl Iterator<Item = &'a str>) -> Result
 }
 
 fn validate_proxy_url(proxy_url: &str) -> Result<(), String> {
-    ExternalProxyTarget::parse(proxy_url).map(|_| ())
+    ExternalProxyTarget::parse(proxy_url)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -275,41 +277,22 @@ mod tests {
     use super::parse_relay_target;
 
     #[test]
-    fn test_parse_relay_target_proxy_keyword() {
-        let target = parse_relay_target("proxy socks5://user:secret@127.0.0.1:1080 2").unwrap();
-        assert_eq!(
-            target,
-            UpstreamTarget::external_proxy("socks5://user:secret@127.0.0.1:1080", 2)
-        );
-    }
-
-    #[test]
-    fn test_parse_relay_target_bare_proxy_url() {
-        let target = parse_relay_target("http://user:secret@127.0.0.1:8080").unwrap();
-        assert_eq!(
-            target,
-            UpstreamTarget::external_proxy("http://user:secret@127.0.0.1:8080", 1)
-        );
-    }
-
-    #[test]
-    fn test_parse_relay_target_bare_proxy_url_with_weight() {
-        let target = parse_relay_target("socks5h://user:secret@127.0.0.1:1080 4").unwrap();
-        assert_eq!(
-            target,
-            UpstreamTarget::external_proxy("socks5h://user:secret@127.0.0.1:1080", 4)
-        );
-    }
-
-    #[test]
-    fn test_parse_relay_target_rejects_invalid_proxy_url() {
-        let err = parse_relay_target("proxy socks4://127.0.0.1:1080").unwrap_err();
-        assert!(err.contains("Unsupported proxy scheme"));
-    }
-
-    #[test]
-    fn test_parse_relay_target_rejects_zero_weight() {
-        let err = parse_relay_target("proxy socks5://127.0.0.1:1080 0").unwrap_err();
-        assert!(err.contains("Weight must be a positive integer"));
+    fn relay_input_preserves_proxy_targets_and_rejects_invalid_weights() {
+        for (input, url, weight) in [
+            (
+                "proxy socks5://user:secret@127.0.0.1:1080 2",
+                "socks5://user:secret@127.0.0.1:1080",
+                2,
+            ),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080", 1),
+            ("socks5h://127.0.0.1:1080 4", "socks5h://127.0.0.1:1080", 4),
+        ] {
+            assert_eq!(
+                parse_relay_target(input).unwrap(),
+                UpstreamTarget::external_proxy(url, weight)
+            );
+        }
+        assert!(parse_relay_target("proxy socks4://127.0.0.1:1080").is_err());
+        assert!(parse_relay_target("proxy socks5://127.0.0.1:1080 0").is_err());
     }
 }

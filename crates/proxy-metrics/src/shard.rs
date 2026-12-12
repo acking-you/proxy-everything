@@ -1,18 +1,14 @@
 //! Shard data structure for metrics storage.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
-use indexmap::IndexMap;
-
-use super::types::{SiteVisit, TimeBucket, TrafficStats, current_time_ms};
+use super::types::{ConnectionRecord, TimeBucket, TrafficStats};
 
 /// Data stored in each shard.
+#[derive(Default)]
 pub struct ShardData {
-    /// Recent visits indexed by dest_host, FIFO order within IndexMap.
-    pub recent_visits: IndexMap<Arc<str>, Vec<SiteVisit>>,
-    /// Total visit count in this shard.
-    pub total_visits: usize,
+    /// Insertion order across hosts. Eviction never shifts the remaining visits.
+    pub recent_visits: VecDeque<ConnectionRecord>,
 
     /// Current minute accumulator.
     pub current_minute: TimeBucket,
@@ -31,31 +27,12 @@ pub struct ShardData {
     pub top_hosts: HashMap<String, TrafficStats>,
 }
 
-impl Default for ShardData {
-    fn default() -> Self {
-        Self {
-            recent_visits: IndexMap::new(),
-            total_visits: 0,
-            current_minute: TimeBucket::default(),
-            minute_buckets: VecDeque::new(),
-            hour_buckets: VecDeque::new(),
-            day_buckets: VecDeque::new(),
-            last_minute_ts: 0,
-            top_ips: HashMap::new(),
-            top_hosts: HashMap::new(),
-        }
-    }
-}
-
 impl ShardData {
-    /// Record a site visit.
-    pub fn record_visit(&mut self, dest_host: Arc<str>, visit: SiteVisit) {
-        let now_ms = current_time_ms();
+    pub fn record_visit(&mut self, visit: ConnectionRecord, now_ms: i64) {
         let bytes_up = visit.bytes_up;
         let bytes_down = visit.bytes_down;
         let latency_ms = visit.latency_ms;
         let has_error = visit.error.is_some();
-        let client_ip = visit.client_ip.clone();
 
         // Update current minute bucket
         self.current_minute.total_connections += 1;
@@ -70,18 +47,23 @@ impl ShardData {
         }
 
         // Update top-N
-        Self::update_top_entry(&mut self.top_ips, &client_ip, bytes_up, bytes_down, now_ms);
+        Self::update_top_entry(
+            &mut self.top_ips,
+            &visit.client_ip,
+            bytes_up,
+            bytes_down,
+            now_ms,
+        );
         Self::update_top_entry(
             &mut self.top_hosts,
-            dest_host.as_ref(),
+            &visit.dest_host,
             bytes_up,
             bytes_down,
             now_ms,
         );
 
         // Store visit
-        self.recent_visits.entry(dest_host).or_default().push(visit);
-        self.total_visits += 1;
+        self.recent_visits.push_back(visit);
     }
 
     fn update_top_entry(
@@ -91,7 +73,10 @@ impl ShardData {
         bytes_down: u64,
         now_ms: i64,
     ) {
-        let entry = map.entry(key.to_string()).or_default();
+        let entry = match map.get_mut(key) {
+            Some(entry) => entry,
+            None => map.entry(key.to_owned()).or_default(),
+        };
         entry.connections += 1;
         entry.bytes_up += bytes_up;
         entry.bytes_down += bytes_down;
@@ -193,24 +178,8 @@ impl ShardData {
 
     /// Evict oldest visits from this shard, returns number evicted.
     pub fn evict(&mut self, max_evict: usize) -> usize {
-        let mut evicted = 0;
-
-        while evicted < max_evict && !self.recent_visits.is_empty() {
-            // Get first (oldest) entry
-            if let Some((_, visits)) = self.recent_visits.first_mut() {
-                if !visits.is_empty() {
-                    visits.remove(0);
-                    self.total_visits -= 1;
-                    evicted += 1;
-                }
-                if visits.is_empty() {
-                    self.recent_visits.shift_remove_index(0);
-                }
-            } else {
-                break;
-            }
-        }
-
-        evicted
+        let count = self.recent_visits.len().min(max_evict);
+        self.recent_visits.drain(..count);
+        count
     }
 }

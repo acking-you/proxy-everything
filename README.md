@@ -126,8 +126,10 @@ and [managed SOCKS5](docs/managed-socks5.md).
 ## Development
 
 ```bash
-cargo build --workspace
-cargo test --workspace
+cargo build --workspace --locked
+make clippy
+make fmt
+cargo test --workspace --locked
 ```
 
 On Windows (MSVC toolchain, VS 2022 Build Tools with C++, CMake, FVM):
@@ -136,6 +138,11 @@ On Windows (MSVC toolchain, VS 2022 Build Tools with C++, CMake, FVM):
 .\scripts\windows\build.ps1 -Configuration Debug   # Rust, FFI DLL and the Flutter app
 .\scripts\windows\run-ui.ps1                       # app with hot reload
 ```
+
+Workspace packages live in `crates/*`. Node storage, metrics, state files and
+relay policy build independently as `proxy-nodes`, `proxy-metrics`, `proxy-state`
+and `proxy-relay`. Their previous public paths remain available via
+`proxy-core`. For a focused iteration, run `make test CRATES="proxy-nodes proxy-relay"`.
 
 The Flutter app lives in the `ui/flutter` submodule and runs only through FVM.
 `proxy-core` owns the single mimalloc build (`deps/better_mimalloc_rs`) used by

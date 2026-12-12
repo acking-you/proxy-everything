@@ -17,7 +17,7 @@ use proxy_core::datagram::{
     udp_association_idle_timeout,
 };
 use proxy_core::metrics::current_time_ms;
-use proxy_core::relay::{ExternalProxyKind, RelayRoute, ResolvedTarget};
+use proxy_core::relay::{ExternalProxyKind, RelayRoute, TargetLease};
 use proxy_core::secure_transport::ProxyStream;
 use proxy_core::session::NativeSession;
 use proxy_core::socks5::{
@@ -297,7 +297,7 @@ async fn handle(
                 return;
             }
         };
-    let egress = Egress::select(ctx);
+    let egress = ctx.relay.acquire();
     let (destination, result) = match request.command {
         socks5::CONNECT => {
             let (host, port) = match &request.address {
@@ -310,7 +310,7 @@ async fn handle(
         }
         socks5::UDP_ASSOCIATE => {
             generation.describe(id, "udp_associate", None);
-            let destination = match &egress.target {
+            let destination = match &egress {
                 Some(target) => format!("udp:relay:{}", target.addr),
                 None => "udp-associate".to_string(),
             };
@@ -384,31 +384,6 @@ async fn negotiate(stream: &mut TcpStream, auth: &Authenticator) -> io::Result<s
     }
 }
 
-/// The route a session leaves through: direct, or the relay target selected
-/// for it, which stays counted for least-connection balancing while it lives.
-struct Egress<'a> {
-    ctx: &'a ServerContext,
-    target: Option<ResolvedTarget>,
-}
-
-impl<'a> Egress<'a> {
-    fn select(ctx: &'a ServerContext) -> Self {
-        let target = ctx.relay.select();
-        if let Some(target) = &target {
-            ctx.relay.on_connect(&target.id);
-        }
-        Self { ctx, target }
-    }
-}
-
-impl Drop for Egress<'_> {
-    fn drop(&mut self) {
-        if let Some(target) = &self.target {
-            self.ctx.relay.on_disconnect(&target.id);
-        }
-    }
-}
-
 fn split_node(addr: &str) -> io::Result<(String, u16)> {
     let endpoint = proxy_core::upstream::UpstreamAddress::parse(addr)?;
     Ok((endpoint.qualified_host(), endpoint.port))
@@ -430,14 +405,14 @@ async fn open_tcp(
     host: &str,
     port: u16,
     config: &Socks5Config,
-    egress: &Egress<'_>,
+    egress: &Option<TargetLease>,
 ) -> io::Result<TcpUpstream> {
     if let Ok(ip) = host.parse::<IpAddr>()
         && !config.allows_destination(ip)
     {
         return Err(denied("SOCKS5 destination is not allowed"));
     }
-    let Some(target) = &egress.target else {
+    let Some(target) = egress else {
         let resolved = proxy_core::transport::resolve_host_addresses(host).await?;
         let allowed: Vec<IpAddr> = resolved
             .iter()
@@ -477,7 +452,7 @@ async fn connect(
     host: &str,
     port: u16,
     config: &Socks5Config,
-    egress: &Egress<'_>,
+    egress: &Option<TargetLease>,
     handshake: OwnedSemaphorePermit,
 ) -> Result<Option<TransferStats>, ServerError> {
     let opened = tokio::time::timeout(CONNECT_TIMEOUT, open_tcp(host, port, config, egress))
@@ -649,7 +624,7 @@ impl UdpSink {
 
 async fn open_udp(
     config: &Socks5Config,
-    egress: &Egress<'_>,
+    egress: &Option<TargetLease>,
 ) -> io::Result<(
     UdpSource,
     UdpSink,
@@ -660,7 +635,7 @@ async fn open_udp(
         direct,
         allow_private: config.allow_private_destinations,
     };
-    match egress.target.as_ref().map(|target| &target.route) {
+    match egress.as_ref().map(|target| &target.route) {
         None => {
             let (reader, writer, guard) = create_direct_datagram_relay()
                 .await
@@ -727,7 +702,7 @@ async fn associate(
     peer: SocketAddr,
     requested: DatagramAddress,
     generation: &Generation,
-    egress: &Egress<'_>,
+    egress: &Option<TargetLease>,
     handshake: OwnedSemaphorePermit,
 ) -> Result<Option<TransferStats>, ServerError> {
     let config = &generation.config;

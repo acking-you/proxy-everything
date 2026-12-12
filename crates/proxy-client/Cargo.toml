@@ -16,8 +16,8 @@ hyper-util.workspace = true
 subtle.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
-proxy-core = { path = "../proxy-core", features = ["cli-dep"] }
-tokio = { workspace = true }
+proxy-core = { workspace = true, features = ["cli-dep"] }
+tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 log = { workspace = true }
@@ -45,23 +45,23 @@ async-broadcast = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libloading = "0.8"
+libloading.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
-nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
+libc.workspace = true
+nix = { workspace = true, features = ["fs", "user"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-png = "0.18"
+png.workspace = true
 sysinfo = { workspace = true }
-winreg = "0.56"
-windows = { version = "0.62", features = [
+winreg.workspace = true
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Networking_WinInet",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -87,8 +87,8 @@ path = "src/bin/tun_helper.rs"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-etherparse = "0.21"
-proxy-server = { path = "../proxy-server" }
+etherparse.workspace = true
+proxy-server.workspace = true
 
 [build-dependencies]
-cc = "1"
+cc.workspace = true

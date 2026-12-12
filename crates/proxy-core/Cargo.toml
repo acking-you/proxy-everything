@@ -6,12 +6,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-proxy-crypto = { path = "../proxy-crypto" }
+proxy-state.workspace = true
+proxy-nodes.workspace = true
+proxy-metrics.workspace = true
+proxy-relay.workspace = true
+proxy-crypto.workspace = true
 # Process-wide allocator
 better_mimalloc_rs = { workspace = true }
 
 # Async runtime
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["full"], optional = true }
 tokio-util = { workspace = true, optional = true }
 
 # Serialization
@@ -29,13 +33,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # Concurrency
-dashmap = { workspace = true }
 arc-swap = { workspace = true }
 once_cell = { workspace = true }
 parking_lot = { workspace = true }
 
 # Collections
-indexmap = { workspace = true }
 moka = { workspace = true }
 
 # Async utilities
@@ -46,7 +48,7 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 hickory-proto = { workspace = true }
 quinn = { workspace = true }
-webpki-roots = "1"
+webpki-roots.workspace = true
 tokio-socks = { workspace = true }
 ipnet = { workspace = true }
 percent-encoding = { workspace = true }
@@ -86,13 +88,10 @@ http-body-util = { workspace = true }
 
 # Descriptor-limit policy (see src/rlimit.rs)
 [target.'cfg(unix)'.dependencies]
-# nix 0.31.3 still references iOS system-control types removed by libc 0.2.190.
-# nix-rust/nix#2821 restricts them to macOS but is not released yet; lift this
-# pin (and move parking_lot to 0.13) once a nix release carries it.
-libc = "=0.2.189"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",

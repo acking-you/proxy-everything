@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use parking_lot::RwLock;
 use proxy_core::nodes::NodeStore;
 use proxy_core::relay::{
-    ExternalProxyTarget, LoadBalanceAlgo, LoadBalancer, RelayConfig, RelayRoute, RelayStatus,
-    ResolvedTarget, UpstreamTarget, create_balancer,
+    Balancer, ExternalProxyTarget, LoadBalanceAlgo, LoadBalancer, RelayConfig, RelayRoute,
+    RelayStatus, ResolvedTarget, UpstreamTarget,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -25,7 +25,7 @@ fn default_config_dir() -> PathBuf {
 /// Relay manager for dynamic upstream selection.
 pub struct RelayManager {
     config: RwLock<RelayConfig>,
-    balancer: RwLock<Box<dyn LoadBalancer>>,
+    balancer: RwLock<Balancer>,
     nodes: Arc<NodeStore>,
     config_path: PathBuf,
 }
@@ -35,7 +35,7 @@ impl RelayManager {
     pub fn new(nodes: Arc<NodeStore>, config_dir: impl AsRef<Path>) -> Self {
         let config_path = config_dir.as_ref().join("relay.json");
         let config = Self::load_config(&config_path).unwrap_or_default();
-        let balancer = create_balancer(config.algo);
+        let balancer = Balancer::with_algorithm(config.algo);
 
         let manager = Self {
             config: RwLock::new(config),
@@ -59,19 +59,9 @@ impl RelayManager {
 
     fn save_config(&self) -> std::io::Result<()> {
         let config = self.config.read();
-        let content = serde_json::to_string_pretty(&*config)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        let content = serde_json::to_vec_pretty(&*config)?;
         drop(config);
-
-        if let Some(parent) = self.config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let temp_path = self.config_path.with_extension("json.tmp");
-        std::fs::write(&temp_path, &content)?;
-        std::fs::rename(&temp_path, &self.config_path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&temp_path);
-        })
+        proxy_state::replace(&self.config_path, &content)
     }
 
     /// Check if relay is enabled.
@@ -85,6 +75,13 @@ impl RelayManager {
             return None;
         }
         self.balancer.read().select()
+    }
+
+    pub(super) fn acquire(&self) -> Option<proxy_core::relay::TargetLease> {
+        if !self.is_enabled() {
+            return None;
+        }
+        self.balancer.read().acquire()
     }
 
     /// Get current config.
@@ -222,28 +219,13 @@ impl RelayManager {
     }
 
     fn update_balancer(&self, algo: LoadBalanceAlgo) {
-        *self.balancer.write() = create_balancer(algo);
+        *self.balancer.write() = Balancer::with_algorithm(algo);
     }
 
     fn refresh_targets(&self) {
         let config = self.config.read();
-        let mut resolved = self.resolve_targets_inner(&config);
-        drop(config);
-
-        let health_map: HashMap<String, bool> = self
-            .balancer
-            .read()
-            .get_statuses()
-            .into_iter()
-            .map(|s| (s.addr, s.healthy))
-            .collect();
-        for target in &mut resolved {
-            if let Some(healthy) = health_map.get(&target.addr) {
-                target.healthy = *healthy;
-            }
-        }
-
-        self.balancer.read().update_targets(resolved);
+        let resolved = self.resolve_targets_inner(&config);
+        self.balancer.read().refresh(resolved);
     }
 
     fn resolve_targets_inner(&self, config: &RelayConfig) -> Vec<ResolvedTarget> {
@@ -262,13 +244,8 @@ impl RelayManager {
                     });
                 }
                 UpstreamTarget::NodeRef { node_id, weight } => {
-                    if let Some(node) = self
-                        .nodes
-                        .list_peers()
-                        .into_iter()
-                        .find(|n| &n.node_id == node_id)
-                    {
-                        let route = RelayRoute::ProxyServer { addr: node.addr };
+                    if let Some(addr) = self.nodes.peer_addr(node_id) {
+                        let route = RelayRoute::ProxyServer { addr };
                         resolved.push(ResolvedTarget {
                             id: route.stable_id(),
                             addr: route.display_addr(),
@@ -292,7 +269,7 @@ impl RelayManager {
                 }
                 UpstreamTarget::ExternalProxy { proxy_url, weight } => {
                     let Ok(proxy) = ExternalProxyTarget::parse(proxy_url) else {
-                        tracing::warn!("invalid external relay proxy url: {}", proxy_url);
+                        tracing::warn!("invalid external relay proxy URL");
                         continue;
                     };
                     let route = RelayRoute::ExternalProxy(proxy);

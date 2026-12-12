@@ -11,7 +11,12 @@ workflows below in order. Local packaging and verification rules are in
 Dispatch `build-deploy.yaml` on the intended source branch with a new
 `release_version` (for example `0.4.37`), or push a numeric tag. Either one
 rebuilds the server, client, admin and TUI programs for all eight targets, plus
-twelve FFI archives that include the macOS TUN helper.
+twelve FFI archives. The macOS archives include the TUN helper. The 16 matrix
+jobs share a single Cargo invocation per target. The four desktop targets
+(macOS and Windows on x64 and arm64) each emit both binaries and a library
+bundle. Linux uses distinct musl binary and GNU library targets. Windows
+bundles must include Wintun, the launcher and the updater. Changes to this
+matrix must also pass the release verifier under `scripts/release/`.
 
 Publishing requires all 44 archives to pass content and source-commit
 verification. Each archive contains `build-info.json`, and the release adds

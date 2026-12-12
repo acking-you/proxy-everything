@@ -296,21 +296,3 @@ async fn response_with_code(stream: &mut TcpStream, reply_code: u8) -> Result<()
             detail: "send SOCKS5 response",
         })
 }
-
-#[cfg(test)]
-mod test {
-    use std::net::Ipv6Addr;
-
-    #[test]
-    fn test_ip_display() {
-        let buf: [u8; 16] = [0; 16]; // 假设 buf 包含了长度为 16 的字节数据，表示 IPv6 地址
-
-        // 将 buf 中的字节数据转换为 Ipv6Addr 对象
-        let ipv6_addr = Ipv6Addr::from(buf);
-
-        // 将 Ipv6Addr 对象转换为字符串表示
-        let ipv6_str = ipv6_addr.to_string();
-
-        println!("IPv6 address: {}", ipv6_str);
-    }
-}

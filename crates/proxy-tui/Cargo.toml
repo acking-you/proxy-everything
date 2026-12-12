@@ -6,8 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-proxy-core = { path = "../proxy-core" }
-tokio = { workspace = true }
+proxy-core.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 clap = { workspace = true }
 crossterm = { workspace = true }

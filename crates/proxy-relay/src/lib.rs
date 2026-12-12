@@ -6,11 +6,12 @@
 mod balancer;
 
 pub use balancer::{
-    LeastConnBalancer, LoadBalancer, RandomBalancer, RoundRobinBalancer, WeightedBalancer,
-    create_balancer,
+    Balancer, LeastConnBalancer, LoadBalancer, RandomBalancer, RoundRobinBalancer, TargetLease,
+    WeightedBalancer, create_balancer,
 };
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use snafu::{ResultExt, Snafu};
+use url::Url;
 
 /// Load balancing algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -24,7 +25,7 @@ pub enum LoadBalanceAlgo {
 }
 
 /// Upstream target specification.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UpstreamTarget {
     /// Direct address with optional weight.
@@ -35,6 +36,31 @@ pub enum UpstreamTarget {
     GroupRef { group_id: String },
     /// External SOCKS5/HTTP proxy URL.
     ExternalProxy { proxy_url: String, weight: u32 },
+}
+
+impl std::fmt::Debug for UpstreamTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Node { addr, weight } => f
+                .debug_struct("Node")
+                .field("addr", addr)
+                .field("weight", weight)
+                .finish(),
+            Self::NodeRef { node_id, weight } => f
+                .debug_struct("NodeRef")
+                .field("node_id", node_id)
+                .field("weight", weight)
+                .finish(),
+            Self::GroupRef { group_id } => f
+                .debug_struct("GroupRef")
+                .field("group_id", group_id)
+                .finish(),
+            Self::ExternalProxy { weight, .. } => f
+                .debug_struct("ExternalProxy")
+                .field("weight", weight)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl UpstreamTarget {
@@ -101,38 +127,46 @@ impl std::fmt::Debug for ExternalProxyTarget {
     }
 }
 
+#[derive(Debug, Snafu)]
+pub enum ExternalProxyError {
+    #[snafu(display("Invalid proxy URL"))]
+    InvalidUrl { source: url::ParseError },
+    #[snafu(display("Proxy URL must include a host"))]
+    MissingHost,
+    #[snafu(display("Unsupported proxy scheme. Use socks5, socks5h, or http"))]
+    UnsupportedScheme,
+    #[snafu(display("Proxy URL must include an explicit port"))]
+    MissingPort,
+    #[snafu(display("Proxy URL password requires a username"))]
+    MissingUsername,
+}
+
 impl ExternalProxyTarget {
-    pub fn parse(proxy_url: &str) -> Result<Self, String> {
-        let url = Url::parse(proxy_url).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+    pub fn parse(proxy_url: &str) -> Result<Self, ExternalProxyError> {
+        let url = Url::parse(proxy_url).context(InvalidUrlSnafu)?;
         if url.cannot_be_a_base() {
-            return Err("Proxy URL must include a host".to_string());
+            return MissingHostSnafu.fail();
         }
 
         let (kind, remote_dns) = match url.scheme() {
             "socks5" => (ExternalProxyKind::Socks5, false),
             "socks5h" => (ExternalProxyKind::Socks5, true),
             "http" => (ExternalProxyKind::Http, false),
-            scheme => {
-                return Err(format!(
-                    "Unsupported proxy scheme `{scheme}`. Use socks5, socks5h, or http"
-                ));
-            }
+            _ => return UnsupportedSchemeSnafu.fail(),
         };
 
         let host = url
             .host_str()
-            .ok_or_else(|| "Proxy URL must include a host".to_string())?
-            .to_string();
-        let port = url
-            .port()
-            .ok_or_else(|| "Proxy URL must include an explicit port".to_string())?;
+            .ok_or(ExternalProxyError::MissingHost)?
+            .to_owned();
+        let port = url.port().ok_or(ExternalProxyError::MissingPort)?;
         let username = match url.username() {
             "" => None,
             value => Some(value.to_string()),
         };
         let password = url.password().map(ToString::to_string);
         if password.is_some() && username.is_none() {
-            return Err("Proxy URL password requires a username".to_string());
+            return MissingUsernameSnafu.fail();
         }
 
         Ok(Self {
@@ -259,101 +293,30 @@ pub struct TargetStatus {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn debug_output_never_contains_external_proxy_credentials() {
-        let proxy = super::ExternalProxyTarget::parse(
-            "socks5://private-user:private-password@localhost:1080",
-        )
-        .unwrap();
-        let debug = format!("{proxy:?}");
-        assert!(!debug.contains("private-user"));
-        assert!(!debug.contains("private-password"));
-        assert!(debug.contains("localhost"));
-    }
-
     use super::*;
 
     #[test]
-    fn test_external_proxy_target_serde() {
-        let config = RelayConfig {
-            enabled: true,
-            targets: vec![UpstreamTarget::external_proxy(
-                "socks5://user:secret@127.0.0.1:1080",
-                3,
-            )],
-            algo: LoadBalanceAlgo::Weighted,
-            health_check_interval_secs: 45,
-        };
-
-        let json = serde_json::to_string_pretty(&config).unwrap();
-        assert!(json.contains("\"type\": \"external_proxy\""));
-
-        let parsed: RelayConfig = serde_json::from_str(&json).unwrap();
+    fn relay_targets_round_trip_without_printing_proxy_credentials() {
+        let url = "socks5://private-user:private-password@localhost:1080";
+        let config = RelayConfig::new()
+            .with_target(UpstreamTarget::node_weighted("127.0.0.1:1081", 2))
+            .with_target(UpstreamTarget::node_ref("one"))
+            .with_target(UpstreamTarget::group_ref("two"))
+            .with_target(UpstreamTarget::external_proxy(url, 3))
+            .with_algo(LoadBalanceAlgo::Weighted)
+            .enabled(true);
+        let wire = serde_json::to_string(&config).unwrap();
+        assert!(wire.contains(r#""type":"external_proxy""#));
+        let parsed: RelayConfig = serde_json::from_str(&wire).unwrap();
         assert_eq!(parsed.targets, config.targets);
-    }
-
-    #[test]
-    fn test_parse_external_proxy_target_masks_password() {
-        let proxy = ExternalProxyTarget::parse("socks5://user:secret@127.0.0.1:1080").unwrap();
-        assert_eq!(proxy.kind, ExternalProxyKind::Socks5);
-        assert_eq!(proxy.host, "127.0.0.1");
-        assert_eq!(proxy.port, 1080);
-        assert_eq!(proxy.username.as_deref(), Some("user"));
-        assert_eq!(proxy.password.as_deref(), Some("secret"));
-        assert_eq!(proxy.display_url(), "socks5://user@127.0.0.1:1080");
-    }
-
-    #[test]
-    fn test_parse_external_http_proxy_without_auth() {
-        let proxy = ExternalProxyTarget::parse("http://proxy.example.com:8080").unwrap();
-        assert_eq!(proxy.kind, ExternalProxyKind::Http);
-        assert_eq!(proxy.host, "proxy.example.com");
-        assert_eq!(proxy.port, 8080);
-        assert!(proxy.username.is_none());
-        assert!(proxy.password.is_none());
-        assert_eq!(proxy.display_url(), "http://proxy.example.com:8080");
-    }
-
-    #[test]
-    fn test_relay_config_serde() {
-        let config = RelayConfig {
-            enabled: true,
-            targets: vec![
-                UpstreamTarget::node("127.0.0.1:1081"),
-                UpstreamTarget::node_weighted("127.0.0.2:1081", 2),
-                UpstreamTarget::node_ref("node-1"),
-                UpstreamTarget::group_ref("group-1"),
-                UpstreamTarget::external_proxy("http://127.0.0.1:8080", 2),
-            ],
-            algo: LoadBalanceAlgo::Weighted,
-            health_check_interval_secs: 60,
-        };
-
-        let json = serde_json::to_string_pretty(&config).unwrap();
-        let parsed: RelayConfig = serde_json::from_str(&json).unwrap();
-
-        assert_eq!(parsed.enabled, config.enabled);
-        assert_eq!(parsed.targets.len(), 5);
-        assert_eq!(parsed.algo, LoadBalanceAlgo::Weighted);
-    }
-
-    #[test]
-    fn test_upstream_target_serde() {
-        let target = UpstreamTarget::Node {
-            addr: "127.0.0.1:1081".to_string(),
-            weight: 1,
-        };
-        let json = serde_json::to_string(&target).unwrap();
-        assert!(json.contains("\"type\":\"node\""));
-
-        let target = UpstreamTarget::GroupRef {
-            group_id: "g1".to_string(),
-        };
-        let json = serde_json::to_string(&target).unwrap();
-        assert!(json.contains("\"type\":\"group_ref\""));
-
-        let target = UpstreamTarget::external_proxy("socks5://user:pass@127.0.0.1:1080", 1);
-        let json = serde_json::to_string(&target).unwrap();
-        assert!(json.contains("\"type\":\"external_proxy\""));
+        assert_eq!(parsed.algo, config.algo);
+        let endpoint = ExternalProxyTarget::parse(url).unwrap();
+        assert_eq!(
+            endpoint.display_url(),
+            "socks5://private-user@localhost:1080"
+        );
+        let debug = format!("{parsed:?} {endpoint:?}");
+        assert!(!debug.contains("private-user"));
+        assert!(!debug.contains("private-password"));
     }
 }

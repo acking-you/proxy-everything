@@ -447,7 +447,7 @@ fn draw_relay_tab(f: &mut Frame, area: Rect, data: &FetchedData, selected: usize
                 UpstreamTarget::ExternalProxy { proxy_url, weight } => {
                     let display_url = ExternalProxyTarget::parse(proxy_url)
                         .map(|proxy| proxy.display_url())
-                        .unwrap_or_else(|_| proxy_url.clone());
+                        .unwrap_or_else(|_| "<invalid proxy>".to_owned());
                     format!("proxy:{display_url} w={weight}")
                 }
             };

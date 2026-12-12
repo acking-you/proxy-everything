@@ -62,7 +62,7 @@ def verify(directory, version, source_commit):
                 required.append("wintun.dll")
         elif "windows" in target:
             # App proxies copy cipherrelay-app-launcher into every launcher.
-            required = ["http_proxy.dll", "http_proxy.lib", "wintun.dll", "cipherrelay-app-launcher.exe"]
+            required = ["http_proxy.dll", "http_proxy.lib", "wintun.dll", "cipherrelay-app-launcher.exe", "cipherrelay-updater.exe"]
         else:
             required = ["libhttp_proxy.a"]
             if "apple-darwin" in target:

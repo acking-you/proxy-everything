@@ -186,7 +186,7 @@ async fn handle_connect_inner(
         source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
     })?;
     let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
-    let relay_target = ctx.relay.select();
+    let relay_target = ctx.relay.acquire();
     if let CarrierStream::Tcp(ref tcp) = conn {
         tcp.set_nodelay(true).context(IoSnafu {
             detail: "set client TCP_NODELAY",
@@ -239,7 +239,7 @@ async fn handle_connect_inner(
                     detail: "relay v3 preface",
                 })?;
             drop(_header_permit);
-            ctx.relay.on_connect(&target.id);
+
             let (cr, cw) = ProxyStream::from(conn).into_split();
             let (sr, sw) = ProxyStream::from(upstream).into_split();
             let result = proxy_with_metrics_normal(
@@ -249,7 +249,7 @@ async fn handle_connect_inner(
                 AsyncWriter::new(sw),
             )
             .await;
-            ctx.relay.on_disconnect(&target.id);
+
             record_connection(
                 &ctx,
                 &peer_ip,
@@ -452,14 +452,11 @@ async fn handle_connect_inner(
 
         if relay_context.is_none() || external_relay.is_some() {
             let (mode, destination, upstream_proxy) = match external_relay {
-                Some((target, proxy)) => {
-                    ctx.relay.on_connect(&target.id);
-                    (
-                        "udp-relay",
-                        format!("udp:relay:{}", target.addr),
-                        Some(proxy),
-                    )
-                }
+                Some((target, proxy)) => (
+                    "udp-relay",
+                    format!("udp:relay:{}", target.addr),
+                    Some(proxy),
+                ),
                 None => ("udp", "udp-associate".to_string(), None),
             };
             tracing::Span::current().record("mode", mode);
@@ -471,9 +468,6 @@ async fn handle_connect_inner(
                 upstream_proxy,
             )
             .await;
-            if let Some((target, _)) = external_relay {
-                ctx.relay.on_disconnect(&target.id);
-            }
             record_connection(
                 &ctx,
                 &peer_ip,
@@ -505,7 +499,6 @@ async fn handle_connect_inner(
                     detail: format!("Connect to relay_server:{addr}"),
                 })?;
 
-                ctx.relay.on_connect(&relay_target.id);
                 let (r, w) = ProxyStream::from(relay_stream).into_split();
                 let (server_reader, mut server_writer) = (AsyncReader::new(r), AsyncWriter::new(w));
                 set_data_size(&mut server_writer, msg_len)
@@ -524,7 +517,7 @@ async fn handle_connect_inner(
                     server_writer,
                 )
                 .await;
-                ctx.relay.on_disconnect(&relay_target.id);
+
                 record_connection(
                     &ctx,
                     &peer_ip,
@@ -548,7 +541,7 @@ async fn handle_connect_inner(
                 )
                 .await
                 .context(TransportSnafu)?;
-                ctx.relay.on_connect(&relay_target.id);
+
                 let (r, w) = ProxyStream::from(server_stream).into_split();
                 let (server_reader, server_writer) = (AsyncReader::new(r), AsyncWriter::new(w));
                 let result = if let Some(key) = header.key.as_ref() {
@@ -569,7 +562,7 @@ async fn handle_connect_inner(
                     )
                     .await
                 };
-                ctx.relay.on_disconnect(&relay_target.id);
+
                 record_connection(
                     &ctx,
                     &peer_ip,
