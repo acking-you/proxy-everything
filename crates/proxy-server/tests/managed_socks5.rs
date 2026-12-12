@@ -19,10 +19,16 @@ use proxy_server::server::Socks5Manager;
 use proxy_server::{RelayManager, ServerConfig, run_server_with_listener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const TOKEN: &str = "managed-socks5-test-admin";
+
+// A child being spawned can briefly hold a copy of a listener even with
+// close-on-exec. Keep CLI launches out of same-port handoffs. Handoffs on
+// distinct ports can still run in parallel.
+static SPAWN_BARRIER: RwLock<()> = RwLock::const_new(());
 
 struct Server {
     address: SocketAddr,
@@ -596,6 +602,7 @@ async fn destination_policy_and_source_allowlist_are_enforced() {
 
 #[tokio::test]
 async fn rotation_revokes_sessions_and_persists_credentials_and_enabled_state() {
+    let _no_spawn = SPAWN_BARRIER.read().await;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path()).await;
     // The restarted server restores this exact port.
@@ -880,6 +887,7 @@ async fn admin_cli_manages_listener_and_returns_failure_for_occupied_port() {
             .args(args)
             .kill_on_drop(true);
         async move {
+            let _no_handoff = SPAWN_BARRIER.write().await;
             let output = tokio::time::timeout(Duration::from_secs(10), command.output())
                 .await
                 .unwrap()
@@ -942,6 +950,7 @@ async fn admin_cli_manages_listener_and_returns_failure_for_occupied_port() {
 
 #[tokio::test]
 async fn failed_restore_keeps_management_available_and_can_retry() {
+    let _no_spawn = SPAWN_BARRIER.read().await;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path()).await;
     // The test occupies, releases and binds this exact port again.
@@ -980,6 +989,7 @@ async fn failed_restore_keeps_management_available_and_can_retry() {
 
 #[tokio::test]
 async fn overlapping_listen_addresses_on_one_port_can_be_switched() {
+    let _no_spawn = SPAWN_BARRIER.read().await;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path()).await;
     // Switching releases the port and binds it again (see `restartable_address`).
