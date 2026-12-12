@@ -81,7 +81,7 @@ impl Driver<'_> {
                 if let Some(expiry) = graph.expiry(self.policy) {
                     self.expiry_ms = Some(self.expiry_ms.map_or(expiry, |t| t.min(expiry)));
                 }
-                for node in &graph.chain {
+                for node in graph.nodes() {
                     if !active.insert(node.id) {
                         continue;
                     }
@@ -343,6 +343,12 @@ mod tests {
         until(|| rules.status().nodes[0].state == Reachability::Reachable).await;
         let state = rules.status();
         assert_eq!(state.nodes[0].state, Reachability::Reachable);
+        // Health is shared. An in-flight success counts for its own graph
+        // even when a more recent failure has won the health race.
+        assert_eq!(state.graphs[0].flows.len(), 1);
+        assert_eq!(state.graphs[0].flows[0].active_connections, 1);
+        assert_eq!(state.graphs[0].flows[0].routes_60s, 1);
+        assert!(state.graphs[1].flows.is_empty());
         assert!(state.graphs[0].active);
         assert!(!state.graphs[1].active);
         assert!(rules.events(1)[0].recovered);
@@ -390,7 +396,14 @@ mod tests {
         rules.set_default(Some(held.id().clone())).unwrap();
         rules.update_scheduler(|p| p.enabled = false).unwrap();
         until(|| rules.status().nodes[0].next_in_ms.is_none()).await;
+        // Pausing checks leaves the live stream visible. Its selection
+        // expires independently, and dropping it removes the last trace.
+        advance(Duration::from_secs(60)).await;
+        let activity = rules.activity();
+        assert_eq!(activity[0].flows[0].active_connections, 1);
+        assert_eq!(activity[0].flows[0].routes_60s, 0);
         drop(held);
+        assert!(rules.activity()[0].flows.is_empty());
         advance(Duration::from_secs(90)).await;
         assert_eq!(rules.status().nodes[0].state, Reachability::Unknown);
         assert!(rules.preview(&site).unwrap().chosen.is_some());

@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod check;
+mod flow;
 mod runtime;
 mod scheduler;
 
 use arc_swap::ArcSwap;
 pub use check::CheckError;
+pub use flow::HopFlow;
 use parking_lot::Mutex;
 use proxy_core::upstream::UpstreamAddress;
 pub use proxy_route_policy::*;
@@ -470,6 +472,51 @@ mod tests {
             node_id: id.to_owned().try_into().unwrap(),
             endpoint: UpstreamAddress::parse(address).unwrap(),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flows_follow_exact_pins_across_reordering_and_window_rollover() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+        let mut graph = Graph {
+            id: "work".to_owned().try_into().unwrap(),
+            name: "Work".into(),
+            chain: [1081, 1082]
+                .map(|port| Hop {
+                    node_id: format!("node-{port}").try_into().unwrap(),
+                    endpoint: UpstreamAddress::parse(&format!("127.0.0.1:{port}")).unwrap(),
+                })
+                .into(),
+            connect_timeout_ms: 500,
+        };
+        rules.set_graph(graph.clone(), true).unwrap();
+        let open = || {
+            let Decision::Graph(stream) = rules.decide("example.org", 443) else {
+                panic!("missing default graph")
+            };
+            stream
+                .candidates()
+                .next()
+                .unwrap()
+                .finish(Outcome::Reachable);
+            stream
+        };
+        let held = open();
+        tokio::time::advance(std::time::Duration::from_secs(59)).await;
+        drop(open());
+        assert_eq!(rules.activity()[0].flows[0].routes_60s, 2);
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        drop(open());
+        graph.chain.reverse();
+        rules.set_graph(graph.clone(), false).unwrap();
+        let snapshot = rules.activity();
+        let flow = &snapshot[0].flows[0];
+        assert_eq!(flow.hop, graph.chain[1]);
+        assert_eq!((flow.routes_60s, flow.active_connections), (2, 1));
+        graph.chain[1].endpoint.port += 10;
+        rules.set_graph(graph, false).unwrap();
+        assert!(rules.activity()[0].flows.is_empty());
+        drop(held);
     }
 
     #[test]

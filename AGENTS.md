@@ -160,6 +160,10 @@ cargo fmt --manifest-path deps/tun2proxy/Cargo.toml -- --check
   Retry only before handing user payload to the selected session. Never replay
   bytes or fall through to a different policy on exhaustion. Preserve protected
   DNS, process bypass and forced-direct precedence. See [routing](docs/routing.md).
+- Count a successful graph selection once per stream, keyed by the graph and
+  exact pin. Hold the open count for the session lifetime. Keep probe results,
+  predictions and failed attempts out of flow totals and keep counters off the
+  packet path.
 - SOCKS5 UDP preserves datagram boundaries. Drop `FRAG != 0` packets without
   ending an otherwise valid association. A UDP association belongs to its
   control connection and stays pinned to the validated client endpoint.

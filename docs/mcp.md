@@ -12,7 +12,7 @@ for response details.
 | `get_proxy_state` | Read listener, ordinary upstream, default graph, nodes and rules | `include_nodes` defaults to `true` |
 | `switch_node` | Select the ordinary upstream | `node_id`, optional `transport` and `close_existing` |
 | `set_website_rule` | Set or remove one website rule | `site`, `route` (`direct`, `node`, `graph` or `default`), `graph_id` for a graph or `node_id` and optional `transport` for a node, optional `previous` to rename |
-| `list_route_graphs` | Read ordered pins, activity and default graph | `{}` |
+| `list_route_graphs` | Read ordered pins, per-pin flows and default graph | `{}` |
 | `set_route_graph` | Create or replace a graph | `id`, `name`, `chain` of `{node_id,transport}` and optional `connect_timeout_ms`, `make_default` |
 | `set_default_route` | Choose a graph for unmatched sites, or clear it | `graph_id`, explicitly `null` to clear |
 | `delete_route_graph` | Remove an unreferenced graph | `id` |
@@ -156,7 +156,15 @@ await cipherrelay.set_website_rule({
 });
 const preview = await cipherrelay.resolve_route({url: 'https://api.example.org/'});
 const activity = await cipherrelay.get_probe_scheduler({});
+const work = activity.graphs.find(g => g.graph_id === 'work');
+const exits = work?.flows;
 ```
+
+Native 0.8.0 also exposes these rows through `list_route_graphs({}).activity`.
+Use `routes_60s` for successful selections and `active_connections` for live
+streams on each pinned endpoint. Empty `flows` means neither count is positive.
+A missing field indicates an older runtime. The [route galaxy](routing.md#read-the-route-galaxy)
+uses the same counters.
 
 `route: "default"` removes the site's explicit rule. It can still match a
 wildcard or the default graph. To restore ordinary routing for unmatched

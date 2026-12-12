@@ -169,6 +169,21 @@ A JSON request body may occupy up to 16 KiB.
 | `POST /v1/probes` | `run_node_probe` | Choose `{"scope":"active"}`, `{"graph_id":"work"}` or `{"node_id":"west","transport":"tcp"}`. Add `graph_id` to the node selection for that graph's saved pin. Returns counts of `queued` and `coalesced` checks |
 | `GET /v1/scheduler/events?limit=20` | `list_probe_events` | Latest events first. Default 20, range 1–128 |
 
+From 0.8.0, `GET /v1/routes` returns `activity[].flows` and `GET /v1/scheduler`
+returns the same data under `graphs[].flows`. Each row includes the exact
+pin and its successful selections in the last minute (`routes_60s`) and open
+selected streams (`active_connections`).
+
+```json
+{"node_id":"west","host":"192.0.2.8","port":1081,"transport":"tcp","routes_60s":27,"active_connections":2}
+```
+
+Pins with both counts zero are omitted. An empty array means no observed
+selections. A missing field means the library predates these statistics.
+Graph `connections` also includes pending attempts and streams on retired pins.
+Graph `active` tracks eligibility for scheduled checks, including idle grace.
+Neither value measures successful selections. [Reading the counts](routing.md#read-the-route-galaxy).
+
 Nodes must be in the catalogue when creating or replacing a graph. Use a graph
 probe to check saved pins after the catalogue changes. A successful probe
 request only means the scheduler accepted the work. Read `/v1/health` or

@@ -1,8 +1,8 @@
 //! Runtime-only state. The connection path reads one published profile and
 //! checks one atomic deadline per candidate. No network I/O holds a profile or status lock.
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -11,6 +11,7 @@ use snafu::Snafu;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use super::flow::{Flow, HopFlow};
 use super::{GraphId, Hop, ProbePolicy, RuleSet, Site, SiteRules, Target, UpstreamAddress};
 
 const EVENT_LIMIT: usize = 128;
@@ -29,15 +30,13 @@ impl Profile {
         let mut endpoints = HashMap::new();
         let mut graphs = HashMap::new();
         for spec in config.graphs() {
-            let usage = previous
-                .and_then(|p| p.graphs.get(&spec.id))
-                .map(|g| g.usage.clone())
-                .unwrap_or_default();
+            let old = previous.and_then(|p| p.graphs.get(&spec.id));
+            let usage = old.map(|g| g.usage.clone()).unwrap_or_default();
             let chain = spec
                 .chain
                 .iter()
                 .map(|hop| {
-                    endpoints
+                    let node = endpoints
                         .entry(hop.clone())
                         .or_insert_with(|| {
                             previous
@@ -47,7 +46,12 @@ impl Profile {
                                 .cloned()
                                 .unwrap_or_else(|| Arc::new(Endpoint::new(hop.clone())))
                         })
-                        .clone()
+                        .clone();
+                    let flow = old
+                        .and_then(|g| g.chain.iter().find(|pin| pin.node.hop == *hop))
+                        .map(|pin| pin.flow.clone())
+                        .unwrap_or_default();
+                    LiveHop { node, flow }
                 })
                 .collect();
             graphs.insert(
@@ -75,14 +79,39 @@ struct Usage {
 }
 
 #[derive(Debug)]
+struct LiveHop {
+    node: Arc<Endpoint>,
+    flow: Arc<Flow>,
+}
+
+#[derive(Debug)]
 pub(crate) struct LiveGraph {
     pub id: GraphId,
-    pub chain: Box<[Arc<Endpoint>]>,
+    chain: Box<[LiveHop]>,
     usage: Arc<Usage>,
     timeout: Duration,
 }
 
 impl LiveGraph {
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = &Arc<Endpoint>> {
+        self.chain.iter().map(|pin| &pin.node)
+    }
+
+    fn activity(&self, now: u64, running: bool, policy: ProbePolicy) -> GraphActivity {
+        let last = self.usage.last.load(Ordering::Acquire);
+        GraphActivity {
+            graph_id: self.id.clone(),
+            active: running && self.active(now, policy),
+            connections: self.usage.count.load(Ordering::Acquire),
+            last_use_ago_ms: (last != 0).then(|| now.saturating_sub(last)),
+            flows: self
+                .chain
+                .iter()
+                .filter_map(|pin| pin.flow.snapshot(&pin.node.hop, now))
+                .collect(),
+        }
+    }
+
     pub fn expiry(&self, policy: ProbePolicy) -> Option<u64> {
         (self.usage.count.load(Ordering::Acquire) == 0)
             .then(|| self.usage.last.load(Ordering::Acquire) + policy.idle_grace_s * 1000)
@@ -339,6 +368,7 @@ pub enum Decision {
 
 /// Held by the local frontend for the complete stream, including cancellation.
 pub struct GraphSession {
+    selected: OnceLock<usize>,
     graph: Arc<LiveGraph>,
     runtime: Arc<Runtime>,
     policy: ProbePolicy,
@@ -346,6 +376,9 @@ pub struct GraphSession {
 
 impl Drop for GraphSession {
     fn drop(&mut self) {
+        if let Some(&index) = self.selected.get() {
+            self.graph.chain[index].flow.close();
+        }
         let usage = &self.graph.usage;
         usage.last.fetch_max(self.runtime.now(), Ordering::Release);
         if usage.count.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -368,16 +401,19 @@ impl GraphSession {
         self.graph
             .chain
             .iter()
-            .filter(|n| !n.blocked(self.runtime.now()))
-            .map(|node| Attempt {
+            .enumerate()
+            .filter(|(_, pin)| !pin.node.blocked(self.runtime.now()))
+            .map(|(index, pin)| Attempt {
                 session: self,
-                node,
+                node: &pin.node,
+                index,
                 measurement: self.runtime.begin(Source::Connection),
             })
     }
 }
 
 pub struct Attempt<'a> {
+    index: usize,
     session: &'a GraphSession,
     node: &'a Endpoint,
     measurement: Measurement,
@@ -397,6 +433,13 @@ impl Attempt<'_> {
     }
 
     pub fn finish(self, outcome: Outcome) {
+        // Count an established stream even if a newer measurement superseded
+        // this attempt's health result. Checks themselves never call finish.
+        if outcome == Outcome::Reachable && self.session.selected.set(self.index).is_ok() {
+            self.session.graph.chain[self.index]
+                .flow
+                .open(self.session.runtime.now());
+        }
         self.session.runtime.report(
             self.node,
             Some(&self.session.graph.id),
@@ -429,6 +472,8 @@ pub struct GraphActivity {
     pub active: bool,
     pub connections: u64,
     pub last_use_ago_ms: Option<u64>,
+    /// Only pins with open connections or recent successful routes.
+    pub flows: Vec<HopFlow>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -532,6 +577,7 @@ impl SiteRules {
             self.runtime.changed.notify_one();
         }
         Decision::Graph(GraphSession {
+            selected: OnceLock::new(),
             graph: graph.clone(),
             runtime: self.runtime.clone(),
             policy,
@@ -572,7 +618,7 @@ impl SiteRules {
             Some(Target::Graph { graph_id }) => {
                 let now = self.runtime.now();
                 if let Some(graph) = profile.graphs.get(graph_id) {
-                    for node in &graph.chain {
+                    for node in graph.nodes() {
                         if node.blocked(now) {
                             preview.skipped.push(node.hop.clone());
                         } else {
@@ -614,6 +660,22 @@ impl SiteRules {
         (profile.config.clone(), self.status_for(&profile))
     }
 
+    /// Small, read-only projection for visible flow monitors. No health
+    /// locks, event log, rule serialization or activation of idle graphs.
+    pub fn activity(&self) -> Vec<GraphActivity> {
+        let profile = self.current.load();
+        let running = self.runtime.control.lock().running;
+        let now = self.runtime.now();
+        let policy = profile.config.scheduler();
+        profile
+            .config
+            .graphs()
+            .iter()
+            .filter_map(|spec| profile.graphs.get(&spec.id))
+            .map(|graph| graph.activity(now, running, policy))
+            .collect()
+    }
+
     fn status_for(&self, profile: &Profile) -> SchedulerStatus {
         let now = self.runtime.now();
         let policy = profile.config.scheduler();
@@ -626,14 +688,8 @@ impl SiteRules {
             let Some(graph) = profile.graphs.get(&definition.id) else {
                 continue;
             };
-            let last = graph.usage.last.load(Ordering::Acquire);
-            graphs.push(GraphActivity {
-                graph_id: graph.id.clone(),
-                active: running && graph.active(now, policy),
-                connections: graph.usage.count.load(Ordering::Acquire),
-                last_use_ago_ms: (last != 0).then(|| now.saturating_sub(last)),
-            });
-            for node in &graph.chain {
+            graphs.push(graph.activity(now, running, policy));
+            for node in graph.nodes() {
                 if seen.insert(node.id) {
                     nodes.push(node.health(now));
                 }
@@ -664,7 +720,7 @@ impl SiteRules {
         match request {
             ProbeRequest::Graph(id) => {
                 let graph = profile.graphs.get(&id).ok_or(ProbeError::UnknownGraph)?;
-                targets.extend(graph.chain.iter().cloned());
+                targets.extend(graph.nodes().cloned());
             }
             ProbeRequest::Active => {
                 let now = self.runtime.now();
@@ -674,7 +730,7 @@ impl SiteRules {
                     .values()
                     .filter(|g| g.active(now, profile.config.scheduler()))
                 {
-                    targets.extend(graph.chain.iter().filter(|n| seen.insert(n.id)).cloned());
+                    targets.extend(graph.nodes().filter(|n| seen.insert(n.id)).cloned());
                 }
             }
             ProbeRequest::Pinned(hop) => {
