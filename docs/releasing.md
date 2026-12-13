@@ -30,8 +30,11 @@ Native objects and executables are always built from the release source.
 
 Dispatch `ui/flutter/.github/workflows/build.yaml` from `main` in
 `Proxy-UI/Proxy-UI-Flutter` with the native `lib_version`, a new UI
-`release_tag`, and `create_release=true`. The workflow checks native input
-sizes, checksums and embedded source commits with
+`release_tag`, and `create_release=true`. Include app release notes at
+`docs/releases/<release_tag>.md` in the Flutter PR (for example,
+`docs/releases/v2.5.0.md`). The publishing job adds the native release
+link and download options. The workflow checks native input sizes, checksums
+and embedded source commits with
 `scripts/stage_native_release.py` before building. Each desktop job receives
 only its platform inputs. Android stages its own three ABIs. The final job
 checks that desktop and Android have the same native commit. The publication job
@@ -82,5 +85,7 @@ build number. Each APK must have a greater effective code than the installed
 APK for that ABI to upgrade in place. The workflow checks the certificate,
 package, native library, ABI, version name and effective version code.
 
-The native CI matrix includes iOS static libraries. For an iOS app delivery,
-build and sign the IPA locally as described in [iOS development](ios-development.md).
+The native CI matrix builds all three iOS static libraries with
+`proxy-ffi/network-extension` and verifies the packet tunnel, traffic usage
+and string release exports before packaging. For an iOS app delivery, build
+and sign the IPA locally as described in [iOS development](ios-development.md).
