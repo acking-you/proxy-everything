@@ -433,11 +433,34 @@ the runtime process-bypass policy and cannot be removed through CLI, TOML,
 Flutter, or FFI input. Without these protections, the remote connection would
 be captured by Wintun, returned to the local SOCKS5 listener, and repeated.
 
-Windows binds new TCP and QUIC proxy connections, including fallback hops and
-health checks, to the physical interface selected before capture. New dials
-follow interface changes. An unbound QUIC pool entry from before TUN startup
-cannot satisfy a bound dial. This does not exempt a whole graph's addresses
-from capture for unrelated applications.
+Windows binds new native connections to the physical interface selected before
+capture. Some Windows setups redirect connections through another local socket.
+Binding to the physical interface can then fail immediately with
+[Winsock error 10049](https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-error-codes-2).
+With native 0.9.1, the client asks the TUN route monitor to confirm an exact
+physical host route for that server IP before retrying TCP once without the
+interface constraint. This retry happens before any proxy or application bytes
+are sent. Other TCP errors keep the usual failure policy. QUIC confirms the
+route before the first packet because a captured datagram may time out silently.
+Both paths cover node tests, graph probes and live proxy connections.
+
+**Scope of the route.** A Windows host route affects all applications and
+ports using the same server IP while it exists. Only a dialed address receives
+a temporary route. Saving a graph or opening the catalogue installs none.
+Concurrent carriers share the route. A pooled QUIC connection holds it until
+the connection is retired. The existing one-second monitor removes temporary
+rows after the last carrier closes and retries failed deletions. A committed
+upstream switch retains its routes until TUN shutdown. Pre-existing routes
+are never claimed for deletion. New dials follow interface changes, and QUIC
+pools cannot reuse a connection from another TUN session.
+
+If most nodes fail with TUN enabled, compare **Nodes → List → Test all** for
+the same catalogue and carrier preference in both modes, where temporarily
+leaving capture is appropriate. Read the last line of a failed node's details.
+An immediate local bind failure, a remote reset and a response timeout have
+different causes. The catalogue checks a response through the proxy. The
+[scheduler](routing.md#probe-schedule) checks each graph pin independently.
+These results do not measure ICMP latency.
 
 To keep TCP and DNS available during a burst, ordinary UDP can occupy up to
 896 of the desktop client's 1024 session slots. DNS can still use the reserve.

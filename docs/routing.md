@@ -115,6 +115,14 @@ Older native libraries do not expose the new graph actions.
 
 ## Probe schedule
 
+On Windows with TUN, graph probes, live fallback attempts and the catalogue
+use the same native carrier routing. With 0.9.1, QUIC and TCP connections
+affected by Winsock 10049 can temporarily select a physical host route for
+the server IP. This route applies to all applications using that IP.
+See [route lifetime and diagnostics](client-usage.md#loop-prevention-invariant).
+Catalogue tests also require an echo response through the node, so their
+success count can differ from the graph's health count.
+
 The listener owns one scheduler for its profile. A graph becomes active on
 real use. It stays active while a session is open and for the idle grace
 period after the last session ends. A default graph with no traffic costs
