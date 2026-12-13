@@ -92,8 +92,9 @@ unreachable nodes. Background checks follow active graphs and restore recovered
 endpoints automatically. Existing connections stay pinned. Captured shared
 DNS uses the default graph for native failover while process exclusions retain
 their physical routes. The 3D galaxy shows both single-node and graph paths.
-Lights move along equal-width arcs toward the actual exits. Their density
-reflects selections in the last minute. Choose a numbered pin to inspect its
+Lights on equal-width arcs show the exits and reflect selections in the last
+minute. They move with camera interaction and rest when the view settles.
+Traffic counts still update. Choose a numbered pin to inspect its
 endpoint, use it on its own or move it to the front of a graph. Returning to
 graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
