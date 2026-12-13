@@ -551,20 +551,49 @@ pub async fn resolve_host(host: &str) -> std::io::Result<IpAddr> {
 /// fail. Dropping this future cancels all outstanding sockets. A caller's
 /// protocol handshake deadline must not truncate TCP's SYN retransmissions.
 pub async fn connect_tcp_host(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    connect_tcp_resolved(host, port, Purpose::Destination).await
+    connect_tcp_resolved(host, port, Purpose::Destination, connect_socket).await
 }
 
 /// [`connect_tcp_host`] for a remote proxy endpoint, whose name is resolved
 /// under the endpoint DNS policy.
 pub async fn connect_tcp_endpoint(host: &str, port: u16) -> std::io::Result<TcpStream> {
-    connect_tcp_resolved(host, port, Purpose::Endpoint).await
+    connect_tcp_resolved(host, port, Purpose::Endpoint, connect_socket).await
 }
 
-async fn connect_tcp_resolved(
+/// Native proxy carriers can retain a Windows host route for the entire
+/// session. Never apply this to arbitrary user destinations.
+pub(crate) async fn connect_tcp_carrier(
+    host: &str,
+    port: u16,
+) -> std::io::Result<crate::upstream::CarrierStream> {
+    connect_tcp_resolved(host, port, Purpose::Endpoint, |address, egress| async move {
+        let result = connect_socket(address, egress).await;
+        #[cfg(windows)]
+        if let Err(error) = &result
+            && egress.needs_tcp_route(address, error)
+        {
+            // Local TCP redirection can require a loopback source, which is
+            // incompatible with IP_UNICAST_IF. This is still socket setup:
+            // no protocol bytes or user payload have been handed off.
+            let route = egress.endpoint_route(address).await?;
+            tracing::debug!(%address, %error, "retrying native TCP connect over confirmed physical host route");
+            let stream = connect_socket(address, Egress::default()).await?;
+            return Ok(crate::upstream::CarrierStream::RoutedTcp(stream, route));
+        }
+        result.map(Into::into)
+    }).await
+}
+
+async fn connect_tcp_resolved<T, F, Fut>(
     host: &str,
     port: u16,
     purpose: Purpose,
-) -> std::io::Result<TcpStream> {
+    connect: F,
+) -> std::io::Result<T>
+where
+    F: Fn(SocketAddr, Egress) -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
     crate::diagnostics::phase("resolve");
     let addresses = resolve_addresses(host, false, purpose).await?;
     crate::diagnostics::phase("tcp_connect");
@@ -572,7 +601,8 @@ async fn connect_tcp_resolved(
         Purpose::Endpoint => Egress::snapshot(),
         Purpose::Destination => Egress::default(),
     };
-    match dial_addresses(&addresses, port, egress).await {
+    let dial = |address| connect(address, egress);
+    match race_addresses(&addresses, port, cfg!(target_os = "ios"), &dial).await {
         Ok(stream) => Ok(stream),
         Err(error) if host.parse::<IpAddr>().is_err() => {
             crate::diagnostics::phase("resolve_refresh");
@@ -581,7 +611,7 @@ async fn connect_tcp_resolved(
                 return Err(error);
             }
             crate::diagnostics::phase("tcp_connect");
-            dial_addresses(&refreshed, port, egress).await
+            race_addresses(&refreshed, port, cfg!(target_os = "ios"), dial).await
         }
         Err(error) => Err(error),
     }
@@ -591,16 +621,8 @@ async fn connect_tcp_resolved(
 /// Uses the normal family staggering and TCP diagnostics without resolving a
 /// different address behind the caller's installed bypass routes.
 pub async fn connect_tcp_addresses(addresses: &[IpAddr], port: u16) -> std::io::Result<TcpStream> {
-    dial_addresses(addresses, port, Egress::default()).await
-}
-
-async fn dial_addresses(
-    addresses: &[IpAddr],
-    port: u16,
-    egress: Egress,
-) -> std::io::Result<TcpStream> {
     race_addresses(addresses, port, cfg!(target_os = "ios"), |address| {
-        connect_socket(address, egress)
+        connect_socket(address, Egress::default())
     })
     .await
 }

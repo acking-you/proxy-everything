@@ -27,7 +27,9 @@ App ─► local client (HTTP · SOCKS5 · TUN) ══ encrypted, over TCP or QU
   on desktop. Desktop TUN and Android VPN block ordinary captured non-DNS UDP
   by default. [Direct UDP fallback](docs/client-usage.md) is opt-in. Windows
   process-bypassed UDP preserves source mappings across STUN/P2P targets
-  when ownership is unambiguous
+  when ownership is unambiguous. Windows can temporarily route an active
+  proxy server IP through the physical adapter for QUIC or an incompatible
+  TCP interface binding. This affects all programs using that IP
   ([details](docs/client-usage.md#loop-prevention-invariant)).
 - **Routing**: geo-based direct or proxy decisions, a reverse mode and keyword lists.
 - **Control plane**: nodes, groups, relay chains with load balancing, metrics

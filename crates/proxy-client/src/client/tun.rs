@@ -1006,7 +1006,12 @@ async fn run_with_ready_inner(
         .bypass
         .set_proxied_dns_servers(proxied_dns_servers.clone())?;
     #[cfg(windows)]
-    let (_egress, physical_egress) = proxy_core::transport::WindowsEndpointEgress::begin()?;
+    let (_egress, physical_egress) = {
+        let routes = config.bypass.upstream_routes.clone();
+        proxy_core::transport::WindowsEndpointEgress::begin_with_routes(move |address, reply| {
+            routes.request_endpoint_route(address, reply)
+        })?
+    };
     let mut args = Args {
         proxy,
         // Android's VpnService already owns addresses, routes, DNS, and the

@@ -24,6 +24,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::transport::egress::EndpointRoute;
+
 mod health;
 mod selector;
 
@@ -255,17 +257,24 @@ async fn authenticate(connection: &Connection, key: &hmac::Key, server: bool) ->
 struct SharedConnection {
     connection: Connection,
     owner: Arc<EndpointOwner>,
+    _route: EndpointRoute,
     health: Arc<health::Health>,
     /// Streams opened so far, so the pool can tell idle from short-lived use.
     opened: AtomicU64,
 }
 
 impl SharedConnection {
-    fn new(connection: Connection, owner: Arc<EndpointOwner>, side: quinn::Side) -> Arc<Self> {
+    fn new(
+        connection: Connection,
+        owner: Arc<EndpointOwner>,
+        side: quinn::Side,
+        route: EndpointRoute,
+    ) -> Arc<Self> {
         let health = health::Health::start(&connection, owner.0.local_addr().ok(), side);
         Arc::new(Self {
             connection,
             owner,
+            _route: route,
             health,
             opened: AtomicU64::new(0),
         })
@@ -315,7 +324,12 @@ impl AuthenticatedConnection {
             connection.close(AUTH_FAILED, b"authentication failed");
             return Err(error);
         }
-        let shared = SharedConnection::new(connection, owner, quinn::Side::Server);
+        let shared = SharedConnection::new(
+            connection,
+            owner,
+            quinn::Side::Server,
+            EndpointRoute::default(),
+        );
         tracing::info!(carrier = "quic", connection_id = shared.health.id,
             local_addr = ?shared.owner.0.local_addr().ok(), peer = %shared.connection.remote_address(),
             "authenticated QUIC connection");
@@ -1458,7 +1472,7 @@ async fn dial_shared(
         _ = abort.cancelled() => Err(io::Error::other("QUIC dial rejected")),
         result = race => result,
     };
-    let (connection, owner) = match raced {
+    let (connection, owner, route) = match raced {
         Ok(pair) => pair,
         Err(last_error) => {
             return Err(rejection.into_inner().unwrap_or_else(|| {
@@ -1470,7 +1484,7 @@ async fn dial_shared(
         connection.close(AUTH_FAILED, b"authentication failed");
         return Err(error);
     }
-    let shared = SharedConnection::new(connection, owner, quinn::Side::Client);
+    let shared = SharedConnection::new(connection, owner, quinn::Side::Client, route);
     tracing::info!(
         carrier = "quic",
         ingress = ingress.as_str(),
@@ -1488,7 +1502,13 @@ async fn handshake_classified(
     host: &str,
     config: &quinn::ClientConfig,
     egress: crate::transport::Egress,
-) -> Result<(Connection, Arc<EndpointOwner>), SharedDialError> {
+) -> Result<(Connection, Arc<EndpointOwner>, EndpointRoute), SharedDialError> {
+    // A redirected datagram can time out silently. Confirm the route before
+    // the first QUIC packet; no extra request is needed for pooled streams.
+    let route = egress
+        .endpoint_route(address)
+        .await
+        .map_err(|err| SharedDialError::from_io(FailureKind::Unreachable, err))?;
     let endpoint = egress
         .quic_client(address)
         .map_err(|err| SharedDialError::from_io(FailureKind::Unreachable, err))?;
@@ -1501,7 +1521,7 @@ async fn handshake_classified(
         .await
         .map_err(|_| SharedDialError::timeout())?
         .map_err(|err| selector::classify_connection_error(err, false))?;
-    Ok((connection, owner))
+    Ok((connection, owner, route))
 }
 
 #[cfg(test)]
@@ -1512,6 +1532,7 @@ async fn handshake(
 ) -> io::Result<(Connection, Arc<EndpointOwner>)> {
     handshake_classified(address, host, config, crate::transport::Egress::default())
         .await
+        .map(|(connection, owner, _)| (connection, owner))
         .map_err(SharedDialError::into_carrier_io_error)
 }
 
@@ -1696,7 +1717,12 @@ mod tests {
             )
             .await
             .unwrap();
-            SharedConnection::new(connection, owner, quinn::Side::Client)
+            SharedConnection::new(
+                connection,
+                owner,
+                quinn::Side::Client,
+                EndpointRoute::default(),
+            )
         };
         let (server, client) = tokio::join!(server, client);
         (endpoint, server, client)
