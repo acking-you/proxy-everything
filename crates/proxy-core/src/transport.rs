@@ -3,6 +3,7 @@
 //! This module provides low-level TCP connection utilities that are shared
 //! between the client and control modules, avoiding circular dependencies.
 
+pub(crate) mod egress;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -12,6 +13,9 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use base64::Engine;
+pub(crate) use egress::Egress;
+#[cfg(windows)]
+pub use egress::WindowsEndpointEgress;
 use futures::future::BoxFuture;
 use moka::sync::Cache;
 use snafu::{ResultExt, Snafu};
@@ -564,7 +568,11 @@ async fn connect_tcp_resolved(
     crate::diagnostics::phase("resolve");
     let addresses = resolve_addresses(host, false, purpose).await?;
     crate::diagnostics::phase("tcp_connect");
-    match connect_tcp_addresses(&addresses, port).await {
+    let egress = match purpose {
+        Purpose::Endpoint => Egress::snapshot(),
+        Purpose::Destination => Egress::default(),
+    };
+    match dial_addresses(&addresses, port, egress).await {
         Ok(stream) => Ok(stream),
         Err(error) if host.parse::<IpAddr>().is_err() => {
             crate::diagnostics::phase("resolve_refresh");
@@ -573,7 +581,7 @@ async fn connect_tcp_resolved(
                 return Err(error);
             }
             crate::diagnostics::phase("tcp_connect");
-            connect_tcp_addresses(&refreshed, port).await
+            dial_addresses(&refreshed, port, egress).await
         }
         Err(error) => Err(error),
     }
@@ -583,12 +591,23 @@ async fn connect_tcp_resolved(
 /// Uses the normal family staggering and TCP diagnostics without resolving a
 /// different address behind the caller's installed bypass routes.
 pub async fn connect_tcp_addresses(addresses: &[IpAddr], port: u16) -> std::io::Result<TcpStream> {
-    race_addresses(addresses, port, cfg!(target_os = "ios"), connect_socket).await
+    dial_addresses(addresses, port, Egress::default()).await
 }
 
-async fn connect_socket(address: SocketAddr) -> std::io::Result<TcpStream> {
+async fn dial_addresses(
+    addresses: &[IpAddr],
+    port: u16,
+    egress: Egress,
+) -> std::io::Result<TcpStream> {
+    race_addresses(addresses, port, cfg!(target_os = "ios"), |address| {
+        connect_socket(address, egress)
+    })
+    .await
+}
+
+async fn connect_socket(address: SocketAddr, egress: Egress) -> std::io::Result<TcpStream> {
     let started = Instant::now();
-    let result = TcpStream::connect(address).await;
+    let result = egress.connect(address).await;
     crate::diagnostics::tcp_connect_finished(address, started.elapsed(), &result);
     let stream = result?;
     stream.set_nodelay(true)?;

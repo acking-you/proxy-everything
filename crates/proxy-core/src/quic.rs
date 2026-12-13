@@ -4,7 +4,7 @@
 //! fallback is used: once a stream is returned, its request must never be replayed.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -423,6 +423,7 @@ struct PoolKey {
     host: Box<str>,
     port: u16,
     credential: [u8; 32],
+    egress: crate::transport::Egress,
     trust_generation: u64,
     addresses: Arc<[IpAddr]>,
 }
@@ -592,7 +593,7 @@ fn checkout_or_dial(
     port: u16,
     addresses: &Arc<[IpAddr]>,
     config: &quinn::ClientConfig,
-    credential: &Credential,
+    profile: &DialProfile,
 ) -> Checkout {
     let (dial, tx, rx, stale) = {
         let mut state = entry.lock();
@@ -638,7 +639,7 @@ fn checkout_or_dial(
             port,
             addresses: Arc::clone(addresses),
             config: config.clone(),
-            credential: credential.clone(),
+            profile: profile.clone(),
         },
     ));
     Checkout::Dialing(DialWaiter {
@@ -656,7 +657,7 @@ struct DialSpec {
     port: u16,
     addresses: Arc<[IpAddr]>,
     config: quinn::ClientConfig,
-    credential: Credential,
+    profile: DialProfile,
 }
 
 /// Frees the dial slot if the dial task ends without publishing an outcome.
@@ -705,7 +706,7 @@ async fn run_inflight_dial(
                 spec.port,
                 &spec.addresses,
                 &spec.config,
-                &spec.credential,
+                &spec.profile,
             ),
         ) => match timed {
             Ok(result) => result,
@@ -843,16 +844,18 @@ fn trust() -> io::Result<Arc<Trust>> {
 }
 
 #[derive(Clone)]
-struct Credential {
+struct DialProfile {
+    egress: crate::transport::Egress,
     digest: [u8; 32],
     key: hmac::Key,
 }
 
-impl Credential {
+impl DialProfile {
     fn new(secret: &[u8]) -> Self {
         let mut digest = [0; 32];
         digest.copy_from_slice(digest::digest(&digest::SHA256, secret).as_ref());
         Self {
+            egress: crate::transport::Egress::snapshot(),
             digest,
             key: hmac::Key::new(hmac::HMAC_SHA256, secret),
         }
@@ -918,7 +921,7 @@ async fn connect_addresses_until(
     let standby_table = selector::standby()?;
     // Pool identity, selector state and authentication share immutable snapshots,
     // even if configuration changes while waiting for a slot or handshake.
-    let credential = Credential::snapshot();
+    let profile = DialProfile::snapshot();
     let runtime = tokio::runtime::Handle::current().id();
     if !standby_table.is_empty()
         && let Ok(normalized_host) = selector::normalize_node_host(host)
@@ -932,7 +935,7 @@ async fn connect_addresses_until(
             standby_port.get(),
             addresses,
             &trust,
-            &credential,
+            &profile,
             standby_table.generation,
             deadline,
         )
@@ -942,7 +945,8 @@ async fn connect_addresses_until(
         runtime,
         host: host.into(),
         port,
-        credential: credential.digest,
+        credential: profile.digest,
+        egress: profile.egress,
         trust_generation: trust.generation,
         addresses: Arc::clone(addresses),
     };
@@ -953,7 +957,7 @@ async fn connect_addresses_until(
         port,
         addresses,
         &trust.config,
-        &credential,
+        &profile,
         deadline,
     )
     .await
@@ -966,7 +970,7 @@ async fn connect_pooled(
     port: u16,
     addresses: &Arc<[IpAddr]>,
     config: &quinn::ClientConfig,
-    credential: &Credential,
+    profile: &DialProfile,
 ) -> io::Result<QuicStream> {
     connect_single_until(
         entry,
@@ -974,7 +978,7 @@ async fn connect_pooled(
         port,
         addresses,
         config,
-        credential,
+        profile,
         Instant::now() + CONNECT_TIMEOUT,
     )
     .await
@@ -986,7 +990,7 @@ async fn connect_single_until(
     port: u16,
     addresses: &Arc<[IpAddr]>,
     config: &quinn::ClientConfig,
-    credential: &Credential,
+    profile: &DialProfile,
     deadline: Instant,
 ) -> io::Result<QuicStream> {
     let mut replaced = false;
@@ -1002,7 +1006,7 @@ async fn connect_single_until(
             port,
             addresses,
             config,
-            credential,
+            profile,
         ) {
             Checkout::Pooled(shared) => shared,
             Checkout::Dialing(mut waiter) => {
@@ -1048,7 +1052,7 @@ async fn connect_dual_until(
     standby_port: u16,
     addresses: &Arc<[IpAddr]>,
     trust: &Trust,
-    credential: &Credential,
+    profile: &DialProfile,
     standby_generation: u64,
     deadline: Instant,
 ) -> io::Result<QuicStream> {
@@ -1060,7 +1064,8 @@ async fn connect_dual_until(
             runtime,
             host: host.into(),
             port: primary_port,
-            credential: credential.digest,
+            credential: profile.digest,
+            egress: profile.egress,
             trust_generation: trust.generation,
             addresses: Arc::clone(addresses),
         },
@@ -1071,7 +1076,8 @@ async fn connect_dual_until(
             runtime,
             host: host.into(),
             port: standby_port,
-            credential: credential.digest,
+            credential: profile.digest,
+            egress: profile.egress,
             trust_generation: trust.generation,
             addresses: Arc::clone(addresses),
         },
@@ -1083,7 +1089,7 @@ async fn connect_dual_until(
         primary_port,
         standby_port,
         standby_generation,
-        credential: credential.digest,
+        credential: profile.digest,
         trust_generation: trust.generation,
     });
 
@@ -1164,7 +1170,7 @@ async fn connect_dual_until(
         port_for(cand0),
         addresses,
         &trust.config,
-        credential,
+        profile,
         cand0_deadline,
         deadline,
     )
@@ -1210,7 +1216,7 @@ async fn connect_dual_until(
         port_for(cand1),
         addresses,
         &trust.config,
-        credential,
+        profile,
         deadline,
         deadline,
     )
@@ -1262,7 +1268,7 @@ async fn dial_or_checkout_until(
     port: u16,
     addresses: &Arc<[IpAddr]>,
     config: &quinn::ClientConfig,
-    credential: &Credential,
+    profile: &DialProfile,
     dial_deadline: Instant,
     overall_deadline: Instant,
 ) -> Result<(QuicStream, bool), SharedDialError> {
@@ -1279,7 +1285,7 @@ async fn dial_or_checkout_until(
             port,
             addresses,
             config,
-            credential,
+            profile,
         ) {
             Checkout::Pooled(shared) => match open_stream_on(entry, shared, overall_deadline).await
             {
@@ -1328,9 +1334,9 @@ pub async fn probe(host: &str, port: u16) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let trust = trust()?;
     let standby_table = selector::standby()?;
-    let credential = Credential::snapshot();
+    let profile = DialProfile::snapshot();
     let dial = |ingress: Ingress, port: u16| {
-        let (addresses, config, credential) = (&addresses, &trust.config, &credential);
+        let (addresses, config, profile) = (&addresses, &trust.config, &profile);
         async move {
             let dialed = dial_shared(
                 ingress,
@@ -1339,7 +1345,7 @@ pub async fn probe(host: &str, port: u16) -> io::Result<()> {
                 port,
                 addresses,
                 config,
-                credential,
+                profile,
             );
             match tokio::time::timeout_at(deadline, dialed).await {
                 Ok(Ok(shared)) => {
@@ -1418,7 +1424,7 @@ async fn dial_shared(
     port: u16,
     addresses: &[IpAddr],
     config: &quinn::ClientConfig,
-    credential: &Credential,
+    profile: &DialProfile,
 ) -> Result<Arc<SharedConnection>, SharedDialError> {
     let _permit = DIAL_SLOTS
         .acquire()
@@ -1433,7 +1439,7 @@ async fn dial_shared(
     let race = crate::transport::race_addresses(addresses, port, false, |address| {
         let (abort, rejection) = (&abort, &rejection);
         async move {
-            handshake_classified(address, host, config)
+            handshake_classified(address, host, config, profile.egress)
                 .await
                 .map_err(|error| {
                     if !error.kind.is_retryable() {
@@ -1460,7 +1466,7 @@ async fn dial_shared(
             }));
         }
     };
-    if let Err(error) = authenticate_classified(&connection, &credential.key, false).await {
+    if let Err(error) = authenticate_classified(&connection, &profile.key, false).await {
         connection.close(AUTH_FAILED, b"authentication failed");
         return Err(error);
     }
@@ -1481,13 +1487,10 @@ async fn handshake_classified(
     address: SocketAddr,
     host: &str,
     config: &quinn::ClientConfig,
+    egress: crate::transport::Egress,
 ) -> Result<(Connection, Arc<EndpointOwner>), SharedDialError> {
-    let bind = if address.is_ipv4() {
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
-    };
-    let endpoint = Endpoint::client(bind)
+    let endpoint = egress
+        .quic_client(address)
         .map_err(|err| SharedDialError::from_io(FailureKind::Unreachable, err))?;
     let owner = Arc::new(EndpointOwner(endpoint));
     let connecting = owner
@@ -1507,7 +1510,7 @@ async fn handshake(
     host: &str,
     config: &quinn::ClientConfig,
 ) -> io::Result<(Connection, Arc<EndpointOwner>)> {
-    handshake_classified(address, host, config)
+    handshake_classified(address, host, config, crate::transport::Egress::default())
         .await
         .map_err(SharedDialError::into_carrier_io_error)
 }
@@ -1754,7 +1757,7 @@ mod tests {
         let address = endpoint.0.local_addr().unwrap();
         let addresses: Arc<[IpAddr]> = Arc::from([address.ip()]);
         let config = client_config(Some(CERT)).unwrap();
-        let credential = Credential::new(SECRET);
+        let credential = DialProfile::new(SECRET);
         let pending = connect_pooled(
             &entry,
             "localhost",
@@ -1839,7 +1842,7 @@ mod tests {
         let address = endpoint.0.local_addr().unwrap();
         let addresses: Arc<[IpAddr]> = Arc::from([address.ip()]);
         let config = client_config(Some(CERT)).unwrap();
-        let credential = Credential::new(SECRET);
+        let credential = DialProfile::new(SECRET);
         let entry = PoolEntry::default();
 
         // Hold server acceptance briefly so two callers coalesce onto one dial,

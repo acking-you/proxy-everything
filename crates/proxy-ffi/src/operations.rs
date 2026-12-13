@@ -110,6 +110,7 @@ struct StartConfig {
     cache_directory: String,
     auto_proxy: bool,
     udp_enabled: bool,
+    #[serde(default)]
     udp_direct_fallback: bool,
     tun_enabled: bool,
     tun_fake_ip: bool,
@@ -859,7 +860,6 @@ mod endpoint_dns_tests {
                 "cache_directory": "/tmp",
                 "auto_proxy": false,
                 "udp_enabled": true,
-                "udp_direct_fallback": true,
                 "tun_enabled": false,
                 "tun_fake_ip": false,
                 "tun_dns_server": "223.5.5.5",
@@ -874,11 +874,14 @@ mod endpoint_dns_tests {
             panic!("not a start request");
         };
         assert!(config.endpoint_dns.is_none());
+        assert!(!config.udp_direct_fallback);
 
+        body["config"]["udp_direct_fallback"] = json!(true);
         body["config"]["endpoint_dns"] = json!("encrypted");
         let Request::Start { config } = serde_json::from_value(body.clone()).unwrap() else {
             panic!("not a start request");
         };
+        assert!(config.udp_direct_fallback);
         assert_eq!(
             config.endpoint_dns.unwrap().parse().unwrap(),
             EndpointDnsPolicy::encrypted()

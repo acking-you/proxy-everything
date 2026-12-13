@@ -53,6 +53,7 @@ pub struct HelperConfig {
     pub mtu: u16,
     pub ipv6_enabled: bool,
     pub udp_enabled: bool,
+    #[serde(default)]
     pub udp_direct_fallback: bool,
     #[serde(default = "legacy_fake_ip")]
     pub fake_ip: bool,

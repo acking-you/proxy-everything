@@ -93,7 +93,7 @@ struct Cli {
     /// Resolver IP for the TUN DNS portal, reached through the remote proxy.
     #[arg(long)]
     tun_dns_server: Option<std::net::IpAddr>,
-    /// [optional] Send TUN UDP directly when SOCKS5 UDP is disabled; false blocks it
+    /// [optional] Send TUN UDP directly when SOCKS5 UDP is disabled (default: false)
     #[arg(long, value_name = "DIRECT")]
     tun_udp_direct_fallback: Option<bool>,
     /// [optional] Executable name that should bypass TUN capture (repeatable)
@@ -429,7 +429,7 @@ async fn main() -> Result<()> {
                 .ok()
                 .and_then(|v| parse_bool_env(&v))
         })
-        .unwrap_or(true);
+        .unwrap_or(false);
     let tun_bypass_processes = if cli.tun_bypass_processes.is_empty() {
         config.tun_bypass_processes.clone().unwrap_or_default()
     } else {

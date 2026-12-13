@@ -429,7 +429,7 @@ impl TunConfig {
             ipv6_enabled: false,
             mtu: tun2proxy::DEFAULT_MTU,
             udp_enabled: false,
-            udp_direct_fallback: true,
+            udp_direct_fallback: false,
             remote_endpoint: None,
             cache_dir: None,
         })
@@ -520,8 +520,8 @@ impl TunConfig {
     }
 
     /// Proxy non-DNS UDP through SOCKS5 when enabled. When disabled, keep DNS
-    /// available through proxied TCP (or the opt-in virtual resolver), and relay
-    /// other captured UDP directly.
+    /// available through proxied TCP (or the opt-in virtual resolver). Other
+    /// captured UDP is blocked unless direct fallback is explicitly enabled.
     pub fn with_udp_enabled(mut self, enabled: bool) -> Self {
         self.udp_enabled = enabled;
         self
@@ -655,7 +655,15 @@ pub fn running_processes() -> Vec<RunningProcessInfo> {
         }
         group.instances.push(RunningProcessInstance {
             pid,
-            parent_pid: process.parent().map(|pid| pid.as_u32()),
+            // ToolHelp retains a creator PID after exit. Keep the picker in
+            // sync with the socket matcher when Windows has reused that PID.
+            parent_pid: process
+                .parent()
+                .and_then(|pid| system.process(pid))
+                .filter(|parent| {
+                    parent.start_time() <= process.start_time() || process.start_time() == 0
+                })
+                .map(|parent| parent.pid().as_u32()),
             executable_path,
         });
     }
@@ -997,6 +1005,8 @@ async fn run_with_ready_inner(
     config
         .bypass
         .set_proxied_dns_servers(proxied_dns_servers.clone())?;
+    #[cfg(windows)]
+    let (_egress, physical_egress) = proxy_core::transport::WindowsEndpointEgress::begin()?;
     let mut args = Args {
         proxy,
         // Android's VpnService already owns addresses, routes, DNS, and the
@@ -1015,7 +1025,13 @@ async fn run_with_ready_inner(
         tcp_read_buffer_size: EMBEDDED_TUN_TCP_READ_BUFFER,
         bypass_process: config.bypass.effective_processes(),
         #[cfg(windows)]
-        upstream_bypass: Some(config.bypass.upstream_routes.clone()),
+        upstream_bypass: Some(
+            config
+                .bypass
+                .upstream_routes
+                .clone()
+                .with_physical_egress(physical_egress),
+        ),
         ..Args::default()
     };
 
@@ -1150,7 +1166,7 @@ async fn validate_local_socks5_udp(local_port: u16) -> io::Result<()> {
                     io::ErrorKind::Unsupported,
                     "UDP preflight failed: the remote proxy closed the association before \
                      readiness. Upgrade and restart http-proxy-server with the same release as \
-                     this client, or disable SOCKS5 UDP to use direct UDP fallback",
+                     this client, or disable SOCKS5 UDP for TCP-only operation",
                 ));
             }
             return Err(error);
@@ -1279,9 +1295,13 @@ mod tests {
 
     #[test]
     fn tun_udp_policy_selects_proxy_direct_or_block() {
+        let config = TunConfig::new([]).unwrap();
+        assert_eq!(
+            tun_udp_strategy(config.udp_enabled, config.udp_direct_fallback),
+            ArgUdpStrategy::Block
+        );
         assert_eq!(tun_udp_strategy(true, true), ArgUdpStrategy::Proxy);
         assert_eq!(tun_udp_strategy(true, false), ArgUdpStrategy::Proxy);
-        assert_eq!(tun_udp_strategy(false, false), ArgUdpStrategy::Block);
 
         // Every desktop platform can bind the direct relay to the physical
         // interface, so the fallback is honoured rather than downgraded.
