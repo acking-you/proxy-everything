@@ -361,6 +361,8 @@ impl Runtime {
 pub enum Decision {
     Unavailable,
     Default,
+    /// Replace a graph with the selected upstream, even in automatic mode.
+    Upstream,
     Direct,
     Node(UpstreamAddress),
     Graph(GraphSession),
@@ -496,6 +498,8 @@ pub struct RoutePreview {
     pub skipped: Vec<Hop>,
     pub exhausted: bool,
     pub protected: bool,
+    /// This destination would use a graph, but the user chose single-node mode.
+    pub use_upstream: bool,
 }
 
 pub enum ProbeRequest {
@@ -563,6 +567,9 @@ impl SiteRules {
                 None => return Decision::Default,
             },
         };
+        if profile.config.graphs_paused() {
+            return Decision::Upstream;
+        }
         let Some(graph) = profile.graphs.get(id) else {
             // Config validation forbids dangling references. Fail closed if
             // an inconsistent snapshot ever reaches the runtime.
@@ -604,15 +611,18 @@ impl SiteRules {
                     .map(|graph_id| Target::Graph { graph_id })
             })
         };
+        let use_upstream =
+            profile.config.graphs_paused() && matches!(target, Some(Target::Graph { .. }));
         let mut preview = RoutePreview {
             host: host.to_owned(),
             port,
             matched_rule: rule.map(|r| r.site.clone()),
-            target,
+            target: if use_upstream { None } else { target },
             chosen: None,
             skipped: Vec::new(),
             exhausted: false,
             protected,
+            use_upstream,
         };
         match &preview.target {
             Some(Target::Graph { graph_id }) => {

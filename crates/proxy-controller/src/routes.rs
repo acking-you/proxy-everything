@@ -45,6 +45,23 @@ pub(super) struct GraphKey {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(super) struct PromoteInput {
+    pub id: GraphId,
+    node: NodeRef,
+    /// Also resume all saved graph bindings in the same update.
+    #[serde(default)]
+    resume: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PauseInput {
+    /// Use the ordinary upstream for graph destinations until resumed.
+    paused: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 // Required property, nullable value. A field-level schemars(required)
 // would remove null from the advertised schema and break clearing via MCP.
 #[schemars(extend("required" = ["graph_id"]))]
@@ -58,6 +75,7 @@ pub(super) struct DefaultInput {
 pub(super) struct RouteList {
     graphs: Vec<Graph>,
     default_graph: Option<GraphId>,
+    graphs_paused: bool,
     activity: Vec<GraphActivity>,
 }
 
@@ -189,6 +207,7 @@ impl<H: Host> Shared<H> {
         RouteList {
             graphs: config.graphs().to_vec(),
             default_graph: config.default_graph().cloned(),
+            graphs_paused: config.graphs_paused(),
             activity: status.graphs,
         }
     }
@@ -215,6 +234,19 @@ impl<H: Host> Shared<H> {
 
     pub(super) async fn delete_graph(&self, id: GraphId) -> Result<RouteList, ApiError> {
         self.edit_rules(move |rules| rules.delete_graph(&id))
+            .await?;
+        Ok(self.routes())
+    }
+
+    pub(super) async fn promote(&self, input: PromoteInput) -> Result<RouteList, ApiError> {
+        let node = pin(&self.host.nodes().await?, input.node)?;
+        self.edit_rules(move |rules| rules.promote_graph_node(&input.id, node, input.resume))
+            .await?;
+        Ok(self.routes())
+    }
+
+    pub(super) async fn pause_graphs(&self, input: PauseInput) -> Result<RouteList, ApiError> {
+        self.edit_rules(move |rules| rules.set_graphs_paused(input.paused))
             .await?;
         Ok(self.routes())
     }

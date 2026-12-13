@@ -27,19 +27,26 @@ Existing profiles have no default graph. Adding one is an explicit change.
 
 ## Read the route galaxy
 
-With CipherRelay 2.2.0 and native 0.8.0, follow **Route flow** from this
-device through each graph to its actual exits. Open it on the desktop dashboard
-or the node map. Select a graph to see its rules and ordered pins, or choose
-**All nodes** for the catalogue. **Proxy Configuration** keeps the ordinary
-upstream separate from the graph. Changing one leaves the other in place.
+Follow **Route flow** from this device through each graph to its actual exits.
+Select a graph to see its rules and ordered pins. With CipherRelay 2.3.0 and
+native 0.9.0, **All nodes** keeps the live paths on the 3D galaxy. Choose a
+graph in the bottom bar and tap a numbered pin to focus the corresponding
+planet and transport. The connection summary on the dashboard jumps to the
+leading exit, preferring open connections, then recent activity. When a saved
+address no longer matches the catalogue, inspect it in the graph details.
 
 - Line width and planet diameter use the square root of successful selections
   in the current and previous 59 one-second buckets, relative to the busiest
   graph on the page. A selection is one established graph TCP stream. A single
   long-lived stream may carry many requests. Byte volume does not affect size.
 - A ring marks an open stream. A stream older than the window remains visible
-  until it closes. An exit with only recent selections stays visible without
-  the ring. A graph without traffic shows its ordered pins as dotted paths.
+  until it closes. Trails move while a stream is open or a selection occurred
+  in the current or preceding two one-second buckets. A short request can
+  therefore leave a moving trail without an open ring. Older selections fade
+  to stationary lines. Dotted paths show configured alternatives. Reduced
+  motion keeps direction indicators and counts.
+- In the 3D view the inspected graph gets priority, followed by the busiest
+  other exits, up to 24 paths. Use the graph picker to inspect the rest.
 - The flag comes from the matching catalogue node and endpoint. A new address
   for the same ID cannot inherit the old endpoint's counts or flag. An
   unknown location remains unlabelled by country.
@@ -53,6 +60,29 @@ only bounded per-pin counters in memory. Renaming or reordering a graph keeps
 unchanged pins' counters. Removing or replacing a pin retires its row without
 interrupting an established stream. An agent can read the same data through
 [REST](local-controller.md#route-graphs-and-health) or [MCP](mcp.md).
+
+## Use one node or change priority
+
+Select a planet, check its TCP or QUIC port, then choose an action.
+
+- **Use this node** selects the ordinary upstream and pauses the default and
+  website graphs for new connections. A failed switch leaves the graphs in
+  charge. If saving the pause fails, the new upstream is selected and the app
+  reports that graph routing is still in effect. Direct and fixed-node rules,
+  process bypass and protected DNS retain their priority. Unmatched traffic
+  outside graph policy keeps its usual handling.
+- **Resume graphs** re-enables both kinds of binding. The pause survives a
+  restart and clears when the last graph binding is removed. Existing graph
+  streams can still appear while they drain. Pausing the probe schedule is a
+  separate setting.
+- **Make first choice** moves the exact endpoint to the front or adds it
+  there. Other candidates retain their order. A full chain admits only a
+  reorder. For a bound graph in single-node mode, the action explicitly
+  resumes all graph bindings in the same edit. Promoting a pin never assigns
+  a default graph or changes a website rule.
+
+Changing the upstream in **Proxy Configuration** alone leaves graphs enabled.
+Older native libraries do not expose the new graph actions.
 
 ## What happens on each connection
 

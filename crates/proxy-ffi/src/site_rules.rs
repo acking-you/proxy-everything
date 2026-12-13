@@ -58,6 +58,15 @@ pub(crate) enum Change {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         graph_id: Option<GraphId>,
     },
+    SetGraphsPaused {
+        paused: bool,
+    },
+    PromoteGraphNode {
+        id: GraphId,
+        node: Hop,
+        #[serde(default)]
+        resume: bool,
+    },
     SetEnabled {
         enabled: bool,
     },
@@ -121,6 +130,14 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
         Change::SetDefault { graph_id } => {
             rules.set_default(graph_id).map_err(storage)?;
         }
+        Change::SetGraphsPaused { paused } => {
+            rules.set_graphs_paused(paused).map_err(storage)?;
+        }
+        Change::PromoteGraphNode { id, node, resume } => {
+            rules
+                .promote_graph_node(&id, node, resume)
+                .map_err(storage)?;
+        }
         Change::SetEnabled { enabled } => {
             rules
                 .update_scheduler(|p| p.enabled = enabled)
@@ -149,6 +166,7 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
     Ok(json!({
         "rules": config.rules(), "graphs": config.graphs(),
         "default_graph": config.default_graph(), "scheduler": config.scheduler(),
+        "graphs_paused": config.graphs_paused(),
         "status": status, "events": rules.events(20),
     }))
 }

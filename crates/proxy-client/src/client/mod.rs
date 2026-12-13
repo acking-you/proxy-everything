@@ -185,6 +185,18 @@ impl ProxyContext<'_> {
         };
         match rules.decide(host, port) {
             Decision::Default => Ok(None),
+            // Replacing a graph with a single node must not turn a proxied
+            // destination into a geo-based direct connection.
+            Decision::Upstream => resolve_server_connection(
+                host,
+                port,
+                #[cfg(feature = "auto-proxy")]
+                None,
+                self.upstream_proxy,
+                self.honor_forced_direct,
+            )
+            .await
+            .map(Some),
             Decision::Unavailable => Err(ClientError::RouteUnavailable),
             Decision::Direct if !self.allow_direct => Ok(None),
             Decision::Direct => Ok(Some(ServerConnection {

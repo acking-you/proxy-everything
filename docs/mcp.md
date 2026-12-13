@@ -2,7 +2,7 @@
 
 The [local controller](local-controller.md) also speaks the Model Context
 Protocol. It serves Streamable HTTP at `http://127.0.0.1:<port>/mcp` on the
-same port and with the same bearer token as the REST API. The 13 tools share
+same port and with the same bearer token as the REST API. The 15 tools share
 the listener's live configuration. See [route graphs and node health](routing.md)
 for matching order and [the REST table](local-controller.md#route-graphs-and-health)
 for response details.
@@ -12,7 +12,9 @@ for response details.
 | `get_proxy_state` | Read listener, ordinary upstream, default graph, nodes and rules | `include_nodes` defaults to `true` |
 | `switch_node` | Select the ordinary upstream | `node_id`, optional `transport` and `close_existing` |
 | `set_website_rule` | Set or remove one website rule | `site`, `route` (`direct`, `node`, `graph` or `default`), `graph_id` for a graph or `node_id` and optional `transport` for a node, optional `previous` to rename |
-| `list_route_graphs` | Read ordered pins, per-pin flows and default graph | `{}` |
+| `list_route_graphs` | Read ordered pins, per-pin flows, default graph and `graphs_paused` | `{}` |
+| `set_route_graphs_paused` | Use the ordinary upstream for all graph destinations or restore graph routing | `paused` (boolean) |
+| `promote_route_node` | Move or add one endpoint at the front without dropping other candidates | Graph `id`, `node` with `node_id` and `transport`, optional `resume` to restore all graph bindings |
 | `set_route_graph` | Create or replace a graph | `id`, `name`, `chain` of `{node_id,transport}` and optional `connect_timeout_ms`, `make_default` |
 | `set_default_route` | Choose a graph for unmatched sites, or clear it | `graph_id`, explicitly `null` to clear |
 | `delete_route_graph` | Remove an unreferenced graph | `id` |
@@ -165,6 +167,13 @@ Use `routes_60s` for successful selections and `active_connections` for live
 streams on each pinned endpoint. Empty `flows` means neither count is positive.
 A missing field indicates an older runtime. The [route galaxy](routing.md#read-the-route-galaxy)
 uses the same counters.
+
+Since 0.9.0, `recent_selection` covers the current and preceding two seconds
+in one-second buckets. For single-node mode, first call `switch_node`. After
+success, call `set_route_graphs_paused({paused: true})`. Check both results.
+Direct and fixed-node rules still apply. To restore the saved bindings, use
+`set_route_graphs_paused({paused: false})` or promote a pin and resume in one
+edit with `promote_route_node({id: 'work', node: chain[0], resume: true})`.
 
 `route: "default"` removes the site's explicit rule. It can still match a
 wildcard or the default graph. To restore ordinary routing for unmatched
