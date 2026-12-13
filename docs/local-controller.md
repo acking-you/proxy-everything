@@ -126,7 +126,7 @@ node that fails reports a forwarding failure.
 The CLI stores rules next to its TOML profile as `<filename>.sites.json`. The app
 uses `website-rules.json` in its support directory. Both files hold the same
 policy fields that `GET /v1/rules` returns. These include `rules` and optional
-`graphs`, `default_graph` and `scheduler`. Extra file metadata is preserved
+`graphs`, `default_graph`, `graphs_paused` and `scheduler`. Extra file metadata is preserved
 privately. A running process owns its file. Each edit starts from the
 published rules, atomically replaces the file and then publishes the new
 snapshot. Make changes through the app or the API. A file that cannot be read stops the proxy from
@@ -157,7 +157,9 @@ A JSON request body may occupy up to 16 KiB.
 
 | REST | MCP equivalent | Request and result |
 | --- | --- | --- |
-| `GET /v1/routes` | `list_route_graphs` | Returns `graphs`, `default_graph` and `activity` |
+| `GET /v1/routes` | `list_route_graphs` | Returns `graphs`, `default_graph`, `graphs_paused` and `activity` |
+| `PATCH /v1/routes` | `set_route_graphs_paused` | `{"paused":true}` uses the ordinary upstream for graph destinations. Send `false` to resume. Returns the route list |
+| `PATCH /v1/routes/{id}` | `promote_route_node` | `{"id":"daily","node":{"node_id":"west","transport":"quic"},"resume":true}` moves or inserts the pin first. Body ID must match the path. Optional `resume` re-enables all bindings, default false. Returns the route list |
 | `PUT /v1/routes/{id}` | `set_route_graph` | Body `id` must match the path. Include `name`, ordered `chain` of `{node_id,transport}`, optional `connect_timeout_ms` and `make_default`. Returns the route list |
 | `DELETE /v1/routes/{id}` | `delete_route_graph` | Remove an unreferenced graph. Returns the route list |
 | `PUT /v1/routes/default` | `set_default_route` | `{"graph_id":"daily"}` or `{"graph_id":null}`. Returns the route list |
@@ -169,13 +171,21 @@ A JSON request body may occupy up to 16 KiB.
 | `POST /v1/probes` | `run_node_probe` | Choose `{"scope":"active"}`, `{"graph_id":"work"}` or `{"node_id":"west","transport":"tcp"}`. Add `graph_id` to the node selection for that graph's saved pin. Returns counts of `queued` and `coalesced` checks |
 | `GET /v1/scheduler/events?limit=20` | `list_probe_events` | Latest events first. Default 20, range 1–128 |
 
+From 0.9.0, select a single upstream with `POST /v1/switch`, then pause graphs
+only if the switch succeeded. These are two operations. Verify both responses.
+Direct and fixed-node rules still apply. A preview of a paused graph destination
+returns `use_upstream: true` with no target or chosen pin. Removing the last
+graph binding clears the pause. Promotion and optional resumption are one
+profile edit. A ninth distinct endpoint is rejected without changing the chain.
+
 From 0.8.0, `GET /v1/routes` returns `activity[].flows` and `GET /v1/scheduler`
 returns the same data under `graphs[].flows`. Each row includes the exact
 pin and its successful selections in the last minute (`routes_60s`) and open
-selected streams (`active_connections`).
+selected streams (`active_connections`). Since 0.9.0, `recent_selection` indicates
+a successful selection in the current or preceding two one-second buckets.
 
 ```json
-{"node_id":"west","host":"192.0.2.8","port":1081,"transport":"tcp","routes_60s":27,"active_connections":2}
+{"node_id":"west","host":"192.0.2.8","port":1081,"transport":"tcp","routes_60s":27,"active_connections":2,"recent_selection":true}
 ```
 
 Pins with both counts zero are omitted. An empty array means no observed

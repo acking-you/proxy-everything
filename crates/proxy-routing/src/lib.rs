@@ -70,6 +70,18 @@ pub struct Hop {
     pub endpoint: UpstreamAddress,
 }
 
+impl Hop {
+    fn same_endpoint(&self, other: &Self) -> bool {
+        let a = &self.endpoint;
+        let b = &other.endpoint;
+        a.port == b.port
+            && a.carrier == b.carrier
+            && a.host
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(b.host.trim_end_matches('.'))
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Graph {
@@ -92,6 +104,8 @@ pub struct RuleSet {
     graphs: Vec<Graph>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_graph: Option<GraphId>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    graphs_paused: bool,
     #[serde(skip_serializing_if = "ProbePolicy::is_default")]
     scheduler: ProbePolicy,
     #[serde(skip)]
@@ -107,6 +121,7 @@ struct RawRuleSet {
     rules: Vec<Rule>,
     graphs: Vec<Graph>,
     default_graph: Option<GraphId>,
+    graphs_paused: bool,
     scheduler: ProbePolicy,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -136,6 +151,7 @@ impl TryFrom<RawRuleSet> for RuleSet {
             mut rules,
             graphs,
             default_graph,
+            graphs_paused,
             scheduler,
             extra,
         }: RawRuleSet,
@@ -154,6 +170,7 @@ impl TryFrom<RawRuleSet> for RuleSet {
             rules,
             graphs,
             default_graph,
+            graphs_paused,
             scheduler,
             extra,
             priority: vec![],
@@ -171,6 +188,11 @@ impl RuleSet {
 
     pub fn default_graph(&self) -> Option<&GraphId> {
         self.default_graph.as_ref()
+    }
+
+    /// Use the selected upstream for graph destinations, retaining all bindings.
+    pub fn graphs_paused(&self) -> bool {
+        self.graphs_paused
     }
 
     pub fn scheduler(&self) -> ProbePolicy {
@@ -203,12 +225,11 @@ impl RuleSet {
                 if host.len() > 253
                     || host.is_empty()
                     || endpoint.port == 0
-                    || graph.chain.iter().take(index).any(|other| {
-                        let other = &other.endpoint;
-                        other.port == endpoint.port
-                            && other.carrier == endpoint.carrier
-                            && other.host.trim_end_matches('.').eq_ignore_ascii_case(host)
-                    })
+                    || graph
+                        .chain
+                        .iter()
+                        .take(index)
+                        .any(|other| hop.same_endpoint(other))
                 {
                     return InvalidGraphSnafu.fail();
                 }
@@ -371,6 +392,37 @@ impl SiteRules {
         })
     }
 
+    /// Temporarily replace both default and site-specific graphs for new streams.
+    pub fn set_graphs_paused(&self, paused: bool) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            config.graphs_paused = paused;
+            Ok(())
+        })
+    }
+
+    /// Edit the latest chain under the writer lock. An existing endpoint can
+    /// move even in a full graph, but a new one must never evict a fallback.
+    pub fn promote_graph_node(
+        &self,
+        id: &GraphId,
+        node: Hop,
+        resume: bool,
+    ) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            let graph = config
+                .graphs
+                .iter_mut()
+                .find(|g| &g.id == id)
+                .ok_or(InvalidRuleSet::UnknownGraph)?;
+            graph.chain.retain(|hop| !node.same_endpoint(hop));
+            graph.chain.insert(0, node);
+            if resume {
+                config.graphs_paused = false;
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_graph(&self, id: &GraphId) -> Result<Arc<RuleSet>, RulesError> {
         self.edit(|config| {
             if config.default_graph.as_ref() == Some(id)
@@ -410,6 +462,16 @@ impl SiteRules {
         let previous = self.current.load_full();
         let mut rules = (*previous.config).clone();
         change(&mut rules)?;
+        // A new binding made later must not inherit an invisible pause.
+        if rules.graphs_paused
+            && rules.default_graph.is_none()
+            && !rules
+                .rules
+                .iter()
+                .any(|r| matches!(r.target, Target::Graph { .. }))
+        {
+            rules.graphs_paused = false;
+        }
         if rules == *previous.config {
             return Ok(previous.config.clone());
         }
@@ -502,13 +564,19 @@ mod tests {
             stream
         };
         let held = open();
-        tokio::time::advance(std::time::Duration::from_secs(59)).await;
+        assert!(rules.activity()[0].flows[0].recent_selection);
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        assert!(!rules.activity()[0].flows[0].recent_selection);
+        tokio::time::advance(std::time::Duration::from_secs(56)).await;
         drop(open());
+        assert!(rules.activity()[0].flows[0].recent_selection);
         assert_eq!(rules.activity()[0].flows[0].routes_60s, 2);
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         drop(open());
         graph.chain.reverse();
-        rules.set_graph(graph.clone(), false).unwrap();
+        rules
+            .promote_graph_node(&graph.id, graph.chain[0].clone(), false)
+            .unwrap();
         let snapshot = rules.activity();
         let flow = &snapshot[0].flows[0];
         assert_eq!(flow.hop, graph.chain[1]);
@@ -517,6 +585,99 @@ mod tests {
         rules.set_graph(graph, false).unwrap();
         assert!(rules.activity()[0].flows.is_empty());
         drop(held);
+    }
+
+    #[test]
+    fn single_node_mode_keeps_bindings_and_promotes_without_evicting_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let rules = SiteRules::open(path.clone()).unwrap();
+        let pin = |i| Hop {
+            node_id: format!("node-{i}").try_into().unwrap(),
+            endpoint: UpstreamAddress::parse(&format!("127.0.0.1:108{i}")).unwrap(),
+        };
+        let graph = Graph {
+            id: "work".to_owned().try_into().unwrap(),
+            name: "Work".into(),
+            chain: (0..MAX_HOPS).map(pin).collect(),
+            connect_timeout_ms: 825,
+        };
+        rules.set_graph(graph.clone(), true).unwrap();
+        for (name, target) in [
+            (
+                "*.example.org",
+                Target::Graph {
+                    graph_id: graph.id.clone(),
+                },
+            ),
+            ("direct.example.org", Target::Direct),
+            ("fixed.example.org", node("fixed", "127.0.0.1:1180")),
+        ] {
+            rules
+                .set(Rule {
+                    site: site(name),
+                    target,
+                })
+                .unwrap();
+        }
+        let paused = rules.set_graphs_paused(true).unwrap();
+        let rules = SiteRules::open(path).unwrap();
+        for name in ["otherwise.test", "www.example.org"] {
+            assert!(matches!(rules.decide(name, 443), Decision::Upstream));
+            let preview = rules.preview(&site(name)).unwrap();
+            assert!(preview.use_upstream && preview.target.is_none() && preview.chosen.is_none());
+        }
+        assert!(matches!(
+            rules.decide("direct.example.org", 443),
+            Decision::Direct
+        ));
+        assert!(matches!(
+            rules.decide("fixed.example.org", 443),
+            Decision::Node(_)
+        ));
+        assert!(
+            !rules
+                .preview(&site("dns.example.org:53"))
+                .unwrap()
+                .use_upstream
+        );
+        assert!(!rules.activity()[0].active);
+        assert!(
+            rules
+                .promote_graph_node(&graph.id, pin(MAX_HOPS), true)
+                .is_err()
+        );
+        assert_eq!(rules.snapshot(), paused);
+        let next = rules.promote_graph_node(&graph.id, pin(3), true).unwrap();
+        let mut expected = graph.clone();
+        expected.chain[..=3].rotate_right(1);
+        assert_eq!(next.graphs(), &[expected]);
+        assert_eq!(next.rules(), paused.rules());
+        assert_eq!(next.default_graph(), paused.default_graph());
+        assert_eq!(
+            rules.preview(&site("www.example.org")).unwrap().chosen,
+            Some(pin(3))
+        );
+        assert!(matches!(
+            rules.decide("otherwise.test", 443),
+            Decision::Graph(_)
+        ));
+        rules.set_graphs_paused(true).unwrap();
+        rules.set_default(None).unwrap();
+        assert!(matches!(
+            rules.decide("otherwise.test", 443),
+            Decision::Default
+        ));
+        assert!(matches!(
+            rules.decide("www.example.org", 443),
+            Decision::Upstream
+        ));
+        assert!(
+            !rules
+                .remove(&site("*.example.org"))
+                .unwrap()
+                .graphs_paused()
+        );
     }
 
     #[test]

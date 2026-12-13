@@ -371,7 +371,9 @@ enum Route {
     SetRule,
     RemoveRule,
     Graphs,
+    PauseGraphs,
     SetGraph,
+    PromoteGraphNode,
     DeleteGraph,
     DefaultGraph,
     Resolve,
@@ -390,11 +392,15 @@ impl Route {
             "/v1/nodes" => &[(Method::GET, Self::Nodes)],
             "/v1/status" => &[(Method::GET, Self::Status)],
             "/v1/switch" => &[(Method::POST, Self::Switch)],
-            "/v1/routes" => &[(Method::GET, Self::Graphs)],
+            "/v1/routes" => &[
+                (Method::GET, Self::Graphs),
+                (Method::PATCH, Self::PauseGraphs),
+            ],
             "/v1/routes/default" => &[(Method::PUT, Self::DefaultGraph)],
             "/v1/routes/resolve" => &[
                 (Method::POST, Self::Resolve),
                 (Method::PUT, Self::SetGraph),
+                (Method::PATCH, Self::PromoteGraphNode),
                 (Method::DELETE, Self::DeleteGraph),
             ],
             "/v1/scheduler" => &[
@@ -411,6 +417,7 @@ impl Route {
             {
                 &[
                     (Method::PUT, Self::SetGraph),
+                    (Method::PATCH, Self::PromoteGraphNode),
                     (Method::DELETE, Self::DeleteGraph),
                 ]
             }
@@ -484,7 +491,11 @@ impl<H: Host> Shared<H> {
                 encode(&self.host.switch(selection).await?)
             }
             Route::Graphs => encode(&self.routes()),
-            Route::SetGraph | Route::DeleteGraph => {
+            Route::PauseGraphs => {
+                let input = read_json(request, ApiError::InvalidRequest).await?;
+                encode(&self.pause_graphs(input).await?)
+            }
+            Route::SetGraph | Route::DeleteGraph | Route::PromoteGraphNode => {
                 let id: proxy_routing::GraphId = request
                     .uri()
                     .path()
@@ -494,6 +505,14 @@ impl<H: Host> Shared<H> {
                     .map_err(|_| ApiError::InvalidGraph)?;
                 if request.method() == Method::DELETE {
                     return encode(&self.delete_graph(id).await?);
+                }
+                if request.method() == Method::PATCH {
+                    let input: routes::PromoteInput =
+                        read_json(request, ApiError::InvalidGraph).await?;
+                    if input.id != id {
+                        return Err(ApiError::InvalidGraph);
+                    }
+                    return encode(&self.promote(input).await?);
                 }
                 let graph: routes::GraphInput = read_json(request, ApiError::InvalidGraph).await?;
                 if graph.id != id {

@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::routes::{
-    DefaultInput, Destination, EventInput, Events, GraphInput, GraphKey, NodeHealth, ProbeInput,
-    RouteList, SchedulerPatch,
+    DefaultInput, Destination, EventInput, Events, GraphInput, GraphKey, NodeHealth, PauseInput,
+    ProbeInput, PromoteInput, RouteList, SchedulerPatch,
 };
 use super::{ApiError, Host, Node, Selection, Shared, Status};
 
@@ -29,10 +29,11 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const INSTRUCTIONS: &str =
     "CipherRelay is the local encrypted proxy on this computer. get_proxy_state reads the \
      listener, the ordinary upstream, the default graph, available nodes and website rules. \
-     switch_node changes the ordinary upstream. set_website_rule sends one website directly, \
-     through a node or through a saved route graph. list_route_graphs and resolve_route explain \
-     new connections. get_probe_scheduler shows health checks. Changes apply to new connections. \
-     Only switch_node can also close open ones.";
+     switch_node changes the ordinary upstream. set_route_graphs_paused can route graph \
+     destinations through it without deleting bindings. set_website_rule sends one website \
+     directly, through a node or through a saved route graph. list_route_graphs and resolve_route \
+     explain new connections. get_probe_scheduler shows health checks. Changes apply to new \
+     connections. Only switch_node can also close open ones.";
 
 pub(super) type Service<H> = StreamableHttpService<Tools<H>, NeverSessionManager>;
 
@@ -142,6 +143,8 @@ pub(super) struct ProxyState {
     /// Graph used for unmatched websites, when configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     default_graph: Option<String>,
+    /// The ordinary upstream replaces all graph routes until resumed.
+    graphs_paused: bool,
     /// Selectable nodes, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     nodes: Option<Vec<NodeEntry>>,
@@ -164,6 +167,7 @@ impl ProxyState {
                 endpoint: (&active.endpoint).into(),
             }),
             default_graph: rules.default_graph().map(|id| id.as_str().to_owned()),
+            graphs_paused: rules.graphs_paused(),
             nodes: nodes.map(|nodes| {
                 nodes
                     .into_iter()
@@ -294,6 +298,32 @@ impl<H: Host> Tools<H> {
     ) -> Result<Json<RouteList>, String> {
         self.shared
             .set_graph(params.0)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Add or move one catalogue endpoint to first priority, keeping the other fallbacks in order.
+    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
+    async fn promote_route_node(
+        &self,
+        params: Parameters<PromoteInput>,
+    ) -> Result<Json<RouteList>, String> {
+        self.shared
+            .promote(params.0)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Pause or resume default and website graphs. Direct and fixed node rules remain in force.
+    #[tool(annotations(destructive_hint = false, open_world_hint = false))]
+    async fn set_route_graphs_paused(
+        &self,
+        params: Parameters<PauseInput>,
+    ) -> Result<Json<RouteList>, String> {
+        self.shared
+            .pause_graphs(params.0)
             .await
             .map(Json)
             .map_err(failure)

@@ -18,6 +18,9 @@ pub struct HopFlow {
     pub active_connections: u64,
     /// Successful stream selections in the current and previous 59 seconds.
     pub routes_60s: u64,
+    /// At least one successful selection in this or the previous two
+    /// one-second buckets, including streams shorter than a UI poll.
+    pub recent_selection: bool,
 }
 
 #[derive(Debug)]
@@ -56,17 +59,24 @@ impl Flow {
     pub fn snapshot(&self, hop: &Hop, now_ms: u64) -> Option<HopFlow> {
         let active_connections = self.active.load(Relaxed);
         let second = now_ms / 1000;
-        let routes_60s = self
-            .seconds
-            .iter()
-            .map(|slot| slot.load(Relaxed))
-            .filter(|word| second.saturating_sub(word >> 32) < WINDOW as u64)
-            .map(|word| u64::from(word as u32))
-            .sum();
+        // Read each bucket once. An extra write on every stream would be
+        // wasteful when no traffic view is open.
+        let mut routes_60s = 0;
+        let mut recent_selection = false;
+        for slot in &self.seconds {
+            let word = slot.load(Relaxed);
+            let age = second.saturating_sub(word >> 32);
+            if age < WINDOW as u64 {
+                let count = u64::from(word as u32);
+                routes_60s += count;
+                recent_selection |= age < 3 && count != 0;
+            }
+        }
         (active_connections != 0 || routes_60s != 0).then(|| HopFlow {
             hop: hop.clone(),
             active_connections,
             routes_60s,
+            recent_selection,
         })
     }
 }

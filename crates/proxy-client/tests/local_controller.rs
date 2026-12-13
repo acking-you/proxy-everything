@@ -303,11 +303,13 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
             "get_proxy_state",
             "list_probe_events",
             "list_route_graphs",
+            "promote_route_node",
             "resolve_route",
             "run_node_probe",
             "set_default_route",
             "set_probe_scheduler",
             "set_route_graph",
+            "set_route_graphs_paused",
             "set_website_rule",
             "switch_node",
         ]
@@ -438,6 +440,51 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     assert_eq!(preview["chosen"]["transport"], "quic");
     assert_eq!(preview["matched_rule"], "*.example.org");
     assert!(!preview.to_string().contains("private"));
+    let single = api(reqwest::Method::PATCH, "routes")
+        .json(&json!({"paused":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(single["graphs_paused"], true);
+    assert_eq!(single["default_graph"], "work");
+    let view = answer(
+        call(12, "resolve_route", json!({"host":"api.example.org"}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(view["structuredContent"]["use_upstream"], true);
+    let promote = json!({"id":"work","node":graph["chain"][1],"resume":true});
+    let changed = answer(call(13, "promote_route_node", promote).await.unwrap()).await;
+    assert_eq!(changed["structuredContent"]["graphs_paused"], false);
+    assert_eq!(
+        changed["structuredContent"]["graphs"][0]["chain"][0]["node_id"],
+        "startup"
+    );
+    let paused_graphs = answer(
+        call(14, "set_route_graphs_paused", json!({"paused":true}))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(paused_graphs["structuredContent"]["graphs_paused"], true);
+    let changed = api(reqwest::Method::PATCH, "routes/work")
+        .json(&json!({"id":"work","node":graph["chain"][0],"resume":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(changed["graphs"], saved["graphs"]);
+    assert_eq!(changed["graphs_paused"], false);
     let removed = api(reqwest::Method::DELETE, "routes/work")
         .send()
         .await
