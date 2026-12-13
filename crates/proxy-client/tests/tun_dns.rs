@@ -1,7 +1,6 @@
 //! Exercise DNS upgrades through packet capture and SOCKS on loopback only.
 //! No real adapter, routing table, system DNS or user cache is accessed.
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use etherparse::{PacketBuilder, SlicedPacket, TransportSlice};
 use proxy_client::client::tun::TunConfig;
@@ -319,22 +318,26 @@ async fn default_fallback_chain_recovers_from_failed_primary_and_hot_switches() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_listener_forces_dns_through_remote_without_forcing_other_traffic() {
+    use std::sync::Arc;
+
+    #[cfg(feature = "auto-proxy")]
     use proxy_client::client::auto_proxy::PROXY_CACHE;
-    use proxy_client::client::{ClientConfig, run_client_with_listener};
+    use proxy_client::client::{
+        ClientConfig, ClientRuntimeConfig, run_client_with_listener_runtime_config,
+    };
+    use proxy_client::site_rules::{Graph, Hop, Outcome, ProbeMode, Rule, SiteRules, Target};
     use proxy_core::codec::{AsyncReader, AsyncWriter};
+    use proxy_core::config::runtime;
     use proxy_core::protocol::{FrameReader, FrameWriter, ProxyHeader};
+    use proxy_core::upstream::UpstreamAddress;
     use tokio_util::task::TaskTracker;
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "proxy-dns-routing-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        )));
-        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = local.local_addr().unwrap();
-        proxy_core::config::runtime::init_config(
+        runtime::init_config(
             "127.0.0.1".into(),
             remote.local_addr().unwrap().port(),
             true,
@@ -343,14 +346,19 @@ async fn real_listener_forces_dns_through_remote_without_forcing_other_traffic()
         let cancel = CancellationToken::new();
         let _guard = cancel.clone().drop_guard();
         let tracker = TaskTracker::new();
-        tracker.spawn(run_client_with_listener(
+        let rules = Arc::new(SiteRules::open(dir.path().join("rules.json")).unwrap());
+        tracker.spawn(run_client_with_listener_runtime_config(
             local,
             cancel.clone(),
             Some(tracker.clone()),
-            Some(ClientConfig {
-                enable_auto_proxy: true,
-                enable_udp: false,
-                cache_dir: Some(dir.0.clone()),
+            Some(ClientRuntimeConfig {
+                client: ClientConfig {
+                    enable_auto_proxy: true,
+                    enable_udp: false,
+                    cache_dir: Some(dir.path().to_path_buf()),
+                },
+                site_rules: Some(rules.clone()),
+                ..Default::default()
             }),
         ));
 
@@ -358,9 +366,10 @@ async fn real_listener_forces_dns_through_remote_without_forcing_other_traffic()
             .unwrap()
             .dns_server
             .to_string();
-        for resolver in [default_dns.as_str(), "127.0.0.2", "::1"] {
-            // Model an auto-proxy direct decision, including for Cloudflare.
+        let exchange = async |resolver: &str| {
+            // Model an auto-proxy direct decision for this resolver.
             // The listener connects only to the mock remote, which decodes and answers DNS.
+            #[cfg(feature = "auto-proxy")]
             PROXY_CACHE.insert(resolver.to_owned(), false);
             let peer = async {
                 for _ in 0..2 {
@@ -432,42 +441,88 @@ async fn real_listener_forces_dns_through_remote_without_forcing_other_traffic()
             tokio::join!(peer, application);
             tunnel_cancel.cancel();
             tunnel.await.unwrap().unwrap();
+            #[cfg(feature = "auto-proxy")]
             PROXY_CACHE.remove(resolver);
-        }
+        };
+        exchange(&default_dns).await;
 
-        // A non-DNS connection to the same direct-cached host still uses the
-        // direct listener, rather than globally forcing all TUN destinations.
-        // macOS does not assign 127.0.0.2 to lo0 without an explicit alias.
-        let direct = TcpListener::bind("[::1]:0").await.unwrap();
-        PROXY_CACHE.insert("::1".into(), false);
-        let mut stream = tokio::net::TcpStream::connect(local_addr).await.unwrap();
-        stream.write_all(&[5, 1, 0]).await.unwrap();
-        let mut method = [0; 2];
-        stream.read_exact(&mut method).await.unwrap();
-        let mut request = vec![5, 1, 0, 4];
-        request.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
-        request.extend_from_slice(&direct.local_addr().unwrap().port().to_be_bytes());
-        stream.write_all(&request).await.unwrap();
-        let (_direct_stream, _) = direct.accept().await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), remote.accept())
-                .await
-                .is_err()
-        );
-        PROXY_CACHE.remove("::1");
+        // The ordinary upstream and the default graph's first pin can be
+        // the same stalled QUIC peer. A shared OS resolver must still work.
+        let stalled = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary = stalled.local_addr().unwrap();
+        let pin = |id: &str, addr: String| Hop {
+            node_id: id.to_owned().try_into().unwrap(),
+            endpoint: UpstreamAddress::parse(&addr).unwrap(),
+        };
+        let graph = Graph {
+            id: "dns".to_owned().try_into().unwrap(),
+            name: "Local".into(),
+            chain: vec![
+                pin("primary", format!("quic://{primary}")),
+                pin("secondary", remote.local_addr().unwrap().to_string()),
+            ],
+            connect_timeout_ms: 10_000,
+        };
+        rules
+            .update_scheduler(|policy| {
+                policy.enabled = false;
+                policy.mode = ProbeMode::Carrier;
+            })
+            .unwrap();
+        rules
+            .set(Rule {
+                site: "127.0.0.2:53".parse().unwrap(),
+                target: Target::Direct,
+            })
+            .unwrap();
+        rules.set_graph(graph.clone(), true).unwrap();
+        runtime::set_server_endpoint("quic://127.0.0.1".into(), primary.port());
+        exchange("127.0.0.2").await;
+        let status = rules.status();
+        assert_eq!(status.nodes[0].outcome, Some(Outcome::Timeout));
+        let flows = &status.graphs[0].flows;
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].hop, graph.chain[1]);
+        assert_eq!(flows[0].routes_60s, 2);
+        let preview = rules.preview(&"127.0.0.2:53".parse().unwrap()).unwrap();
+        assert!(preview.protected && preview.matched_rule.is_none());
+        assert_eq!(preview.skipped, graph.chain[..1]);
+        assert_eq!(preview.chosen.as_ref(), graph.chain.get(1));
+        rules.set_graphs_paused(true).unwrap();
+        runtime::set_server_endpoint("127.0.0.1".into(), remote.local_addr().unwrap().port());
+        exchange("::1").await;
+        assert_eq!(rules.activity()[0].flows[0].routes_60s, 2);
+
+        #[cfg(feature = "auto-proxy")]
+        {
+            rules.set_default(None).unwrap();
+            // A non-DNS connection to the same direct-cached host still uses the
+            // direct listener. DNS protection is specific to port 53.
+            // macOS does not assign 127.0.0.2 to lo0 without an explicit alias.
+            let direct = TcpListener::bind("[::1]:0").await.unwrap();
+            PROXY_CACHE.insert("::1".into(), false);
+            let mut stream = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+            stream.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0; 2];
+            stream.read_exact(&mut method).await.unwrap();
+            let mut request = vec![5, 1, 0, 4];
+            request.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            request.extend_from_slice(&direct.local_addr().unwrap().port().to_be_bytes());
+            stream.write_all(&request).await.unwrap();
+            let (_direct_stream, _) = direct.accept().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), remote.accept())
+                    .await
+                    .is_err()
+            );
+            PROXY_CACHE.remove("::1");
+        }
         cancel.cancel();
         tracker.close();
         tracker.wait().await;
     })
     .await
     .expect("real listener DNS routing timed out");
-}
-
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 async fn packet(stream: &mut DuplexStream) -> Vec<u8> {
@@ -549,11 +604,7 @@ async fn tcp_exchange(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabling_fake_ip_proxies_udp_and_tcp_dns_and_preserves_cached_domains() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let dir = TempDir(std::env::temp_dir().join(format!(
-            "proxy-dns-test-{}-{}", std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
-        )));
-        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut args = Args {
             setup: false,
@@ -573,7 +624,7 @@ async fn disabling_fake_ip_proxies_udp_and_tcp_dns_and_preserves_cached_domains(
 
         // First run models the old release, with a persistent Fake-IP answer.
         let state = VirtualDnsState::default();
-        state.enable_persistence_in(&dir.0).await.unwrap();
+        state.enable_persistence_in(dir.path()).await.unwrap();
         let (mut host, device) = tokio::io::duplex(65536);
         let cancel = CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
@@ -590,12 +641,12 @@ async fn disabling_fake_ip_proxies_udp_and_tcp_dns_and_preserves_cached_domains(
         assert_eq!(&fake_ip[..2], &[198, 19]);
         cancel.cancel();
         old.await.unwrap().unwrap();
-        let journal = dir.0.join("tun-virtual-dns-v1.jsonl");
+        let journal = dir.path().join("tun-virtual-dns-v1.jsonl");
         let previous = std::fs::read(&journal).unwrap();
 
         // Upgrade reloads the mapping but disables creation of new Fake-IPs.
         let state = VirtualDnsState::default();
-        assert_eq!(state.enable_persistence_in(&dir.0).await.unwrap(), 1);
+        assert_eq!(state.enable_persistence_in(dir.path()).await.unwrap(), 1);
         args.dns = TunConfig::new(Vec::<String>::new()).unwrap().dns_mode();
         let (mut host, device) = tokio::io::duplex(65536);
         let cancel = CancellationToken::new();

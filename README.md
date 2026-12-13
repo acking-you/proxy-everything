@@ -89,9 +89,11 @@ Compatibility and recovery behaviour: [network resilience](docs/network-resilien
 Use **Website rules → Route graphs** to give a site an ordered fallback
 chain or make one graph the default for unmatched sites. New TCP streams skip
 unreachable nodes. Background checks follow active graphs and restore recovered
-endpoints automatically. Existing connections stay pinned. The route galaxy
-shows the named graph and its actual exits, weighted by successful selections
-in the last minute. Choose a numbered pin in the 3D galaxy to inspect its
+endpoints automatically. Existing connections stay pinned. Captured shared
+DNS uses the default graph for native failover while process exclusions retain
+their physical routes. The 3D galaxy shows both single-node and graph paths.
+Lights move along equal-width arcs toward the actual exits. Their density
+reflects selections in the last minute. Choose a numbered pin to inspect its
 endpoint, use it on its own or move it to the front of a graph. Returning to
 graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and

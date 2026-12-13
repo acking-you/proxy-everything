@@ -30,6 +30,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[cfg(feature = "auto-proxy")]
 use auto_proxy::{RouteSelector, run_auto_proxy_by_country};
@@ -52,6 +53,9 @@ pub use error::ClientError;
 use error::*;
 
 pub type Result<T> = std::result::Result<T, ClientError>;
+
+/// Leave room for another pin within tun2proxy's 2.5 s resolver deadline.
+const DNS_SETUP_BEFORE_FALLBACK: Duration = Duration::from_millis(1500);
 
 /// Runtime configuration for client
 #[derive(Debug, Clone, Default)]
@@ -174,9 +178,12 @@ impl ProxyContext<'_> {
         host: &str,
         port: u16,
     ) -> Result<Option<ServerConnection>> {
-        // Captured DNS and compiled-in direct hosts keep their own guarantees.
-        if port == 53
-            || (self.honor_forced_direct && proxy_core::config::is_forced_direct_host(host))
+        // Native DNS may use only the default graph, never a website rule.
+        // An explicit external DNS upstream stays authoritative.
+        if (port == 53 && self.upstream_proxy.is_some())
+            || (port != 53
+                && self.honor_forced_direct
+                && proxy_core::config::is_forced_direct_host(host))
         {
             return Ok(None);
         }
@@ -212,7 +219,12 @@ impl ProxyContext<'_> {
                 // Frontends send the caller's first byte after returning here.
                 for attempt in graph.candidates() {
                     let hop = attempt.hop();
-                    let result = tokio::time::timeout(graph.timeout(), async {
+                    let timeout = if port == 53 && attempt.has_fallback() {
+                        graph.timeout().min(DNS_SETUP_BEFORE_FALLBACK)
+                    } else {
+                        graph.timeout()
+                    };
+                    let result = tokio::time::timeout(timeout, async {
                         attempt.check().await.context(RouteCheckSnafu)?;
                         connect_pinned(host, port, &hop.endpoint).await
                     })
