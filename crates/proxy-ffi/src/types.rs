@@ -78,7 +78,7 @@ pub struct ProxyConfigV3 {
 
 /// Versioned proxy configuration with explicit TUN UDP fallback policy.
 ///
-/// V1-V3 callers retain direct UDP fallback when SOCKS5 UDP is disabled.
+/// V1–V3 cannot opt in. They block captured non-DNS UDP when SOCKS5 UDP is off.
 #[repr(C)]
 pub struct ProxyConfigV4 {
     pub server_host: *const c_char,

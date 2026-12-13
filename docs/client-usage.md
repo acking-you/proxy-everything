@@ -34,7 +34,7 @@ After an interrupted system-proxy session, run `http-proxy-cli --restore-system-
 | `--tun` | Capture device traffic with a local TUN interface |
 | `--tun-fake-ip true` | Opt into virtual DNS; defaults to real answers resolved through the proxy |
 | `--tun-dns-server <IP>` | Pin a single resolver reached through the proxy for the TUN DNS portal (default: ordered fallback `223.5.5.5`, `119.29.29.29`, `223.6.6.6`, `8.8.8.8`, `1.1.1.1`) |
-| `--tun-udp-direct-fallback <true\|false>` | Send UDP directly when proxy UDP is off; `false` blocks it (default: `true`) |
+| `--tun-udp-direct-fallback <true\|false>` | Opt in to direct non-DNS UDP when SOCKS5 UDP is off (default: `false`) |
 | `--tun-bypass-process <name>` | Bypass TUN for an executable name (repeatable) |
 | `--tun-list-processes` | List running Windows executable names and exit |
 
@@ -51,8 +51,9 @@ client is given a temporary UDP relay address.
 
 UDP proxying is opt-in. Use `--udp true` (or `udp = true` in TOML), configure
 the application to use `127.0.0.1:<client-port>` as a SOCKS5 proxy, and enable UDP
-in that application. With UDP proxying off, desktop TUN forwards non-DNS UDP directly
-by default. The SOCKS5 relay does not use Auto or reverse geographic routing: when enabled it
+in that application. With UDP proxying off, desktop TUN blocks captured non-DNS UDP
+by default. Explicit process bypass and local discovery keep their own policies.
+The SOCKS5 relay does not use Auto or reverse geographic routing. When enabled it
 uses the selected server, subject to explicit process bypass rules. A minimal flow is:
 
 ```text
@@ -229,7 +230,11 @@ tun_bypass_processes = ["browser.exe", "downloader"]
 
 Executable matching is case-insensitive and a trailing `.exe` is optional.
 On Windows, selecting a launcher or Task Manager-style application root also
-bypasses its live child-process tree. The matcher uses the ToolHelp process
+bypasses its live child-process tree. Inheritance stops at the desktop shell,
+command interpreters and system hosts. For example, selecting WeChat does not
+also select a browser started by Explorer. The socket owner remains eligible
+for an explicit rule. When creation times are available, the matcher rejects a
+parent PID reused by a newer process. The matcher uses the ToolHelp process
 snapshot, which remains available when a protected game process rejects direct
 process-handle access. If the application already cached a virtual-DNS address,
 the direct route restores the real destination through the physical interface.
@@ -428,6 +433,16 @@ the runtime process-bypass policy and cannot be removed through CLI, TOML,
 Flutter, or FFI input. Without these protections, the remote connection would
 be captured by Wintun, returned to the local SOCKS5 listener, and repeated.
 
+Windows binds new TCP and QUIC proxy connections, including fallback hops and
+health checks, to the physical interface selected before capture. New dials
+follow interface changes. An unbound QUIC pool entry from before TUN startup
+cannot satisfy a bound dial. This does not exempt a whole graph's addresses
+from capture for unrelated applications.
+
+To keep TCP and DNS available during a burst, ordinary UDP can occupy up to
+896 of the desktop client's 1024 session slots. DNS can still use the reserve.
+Established relays keep their permits until they close or expire.
+
 The desktop GUI retains the Auto Proxy preference during TUN capture. The
 mandatory self-process bypass forwards captured client-owned direct sockets
 through the physical interface instead of sending them into the local SOCKS
@@ -503,12 +518,12 @@ SSDP packet such as `239.255.255.250:1900` can return through Wintun, create a
 new proxy-ui UDP socket, and amplify into a self-sustaining relay loop.
 
 TUN TCP continues to work with `--udp false`. DNS still uses the proxy path
-described above (or the virtual resolver when Fake-IP is enabled), while other captured UDP
-is relayed directly instead
-of being sent to the local SOCKS5 listener. This matches the practical fallback
-used when a selected outbound cannot carry UDP, but it means non-DNS UDP
-bypasses the configured proxy. Add `--tun-udp-direct-fallback false` to block
-captured non-DNS UDP instead. Both DNS modes remain available in strict mode so
+described above or the virtual resolver when Fake-IP is enabled. Other captured
+UDP is blocked by default. Set `--tun-udp-direct-fallback true` only if this
+traffic may leave through the physical interface outside the proxy. In the app,
+check **Direct UDP fallback** under **Proxy Configuration** after upgrading.
+Saved values are preserved, including a previous version's saved default.
+Both DNS modes remain available in strict mode so
 TCP applications can still resolve hostnames, including through DNS-over-TCP
 on port 53. Embedders can declare local DNS portal addresses with repeatable
 `--virtual-dns-portal`; opportunistic TLS probes to port 853 on those exact
@@ -531,8 +546,8 @@ resolver and receiving a second fake IP.
 
 When UDP is enabled, TUN startup performs an end-to-end SOCKS5 UDP ASSOCIATE
 preflight before creating Wintun or changing routes. This catches an old remote
-server, blocked UDP relay, or incompatible upstream immediately. Disable UDP
-explicitly and select either the default direct fallback or strict blocking.
+server, blocked UDP relay, or incompatible upstream immediately. Disable
+SOCKS5 UDP to return to TCP-only operation. Direct fallback is a separate opt-in.
 
 ### Desktop log safeguards
 

@@ -84,7 +84,7 @@ fn tcp_info(stream: &TcpStream) -> io::Result<TCP_INFO_v0> {
     Ok(info)
 }
 
-fn bound_interface(stream: &TcpStream, ipv4: bool) -> io::Result<u32> {
+fn bound_interface(stream: &impl AsRawSocket, ipv4: bool) -> io::Result<u32> {
     let mut index: u32 = 0;
     let mut len = size_of::<u32>() as i32;
     let (level, option) = if ipv4 {
@@ -218,33 +218,19 @@ mod tests {
             assert_eq!(status, 0);
             assert_ne!(route.InterfaceIndex, 0);
 
-            let (socket, level, option, value) = if peer.is_ipv4() {
-                (
-                    TcpSocket::new_v4().unwrap(),
-                    IPPROTO_IP,
-                    IP_UNICAST_IF,
-                    route.InterfaceIndex.to_be(),
-                )
+            let (socket, indices) = if peer.is_ipv4() {
+                (TcpSocket::new_v4().unwrap(), (route.InterfaceIndex, 0))
             } else {
-                (
-                    TcpSocket::new_v6().unwrap(),
-                    IPPROTO_IPV6,
-                    IPV6_UNICAST_IF,
-                    route.InterfaceIndex,
-                )
+                (TcpSocket::new_v6().unwrap(), (0, route.InterfaceIndex))
             };
-            // SAFETY: this changes only the test's socket, binding it to the
-            // loopback interface already selected for its loopback peer.
-            let status = unsafe {
-                setsockopt(
-                    socket.as_raw_socket() as SOCKET,
-                    level,
-                    option,
-                    (&value as *const u32).cast(),
-                    size_of::<u32>() as i32,
-                )
-            };
-            assert_eq!(status, 0);
+            // Use the carrier's real binder on both TCP and QUIC's UDP socket.
+            let udp = std::net::UdpSocket::bind(address).unwrap();
+            crate::transport::egress::bind(&udp, peer.is_ipv4(), indices).unwrap();
+            assert_eq!(
+                bound_interface(&udp, peer.is_ipv4()).unwrap(),
+                route.InterfaceIndex
+            );
+            crate::transport::egress::bind(&socket, peer.is_ipv4(), indices).unwrap();
             let mut client = socket.connect(peer).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
             assert_eq!(

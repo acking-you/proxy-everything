@@ -45,16 +45,16 @@ reverse_geo = false
 auto_proxy = true
 
 # [Optional] Accept SOCKS5 UDP ASSOCIATE on the same local port as TCP.
-# Defaults to true when omitted. Set to false to expose TCP-only SOCKS5.
-udp = true
+# Set true to enable UDP proxying with a compatible server.
+udp = false
 
 # Capture all local TCP and UDP traffic at the TUN layer. Administrator/root
 # privileges are required. The client executable always bypasses TUN capture.
 tun = false
 
 # When SOCKS5 UDP is disabled, send captured non-DNS UDP directly instead of
-# blocking it. This defaults to true. Set false for a strict TCP-only TUN.
-tun_udp_direct_fallback = true
+# blocking it. Opt in only if this traffic may bypass the proxy.
+tun_udp_direct_fallback = false
 
 # Additional executable names that should bypass the TUN. Names are
 # case-insensitive and a trailing .exe is optional.

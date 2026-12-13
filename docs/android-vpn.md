@@ -17,9 +17,8 @@ Android application TCP/UDP
 
 Virtual DNS remains local in every UDP policy and accepts both UDP and
 length-prefixed TCP queries on port 53, so TCP applications can still resolve
-hostnames without external UDP. Direct UDP fallback matches
-Mihomo's behavior for an outbound without UDP support, but that traffic does
-not traverse the proxy. Fake-IP hostnames are resolved over the TCP proxy before
+hostnames without external UDP. Direct UDP fallback is off by default.
+Enabling it allows non-DNS UDP outside the proxy when SOCKS5 UDP is off. Fake-IP hostnames are resolved over the TCP proxy before
 the direct UDP socket is opened, preventing resolver recursion through the VPN.
 Internationalized DNS labels are retained in their ASCII/Punycode wire form
 when a fake IP is converted back to a hostname. Rendering an IDN such as
@@ -102,10 +101,9 @@ Open **VPN Applications** on the main Proxy page to choose one of three modes:
 | **Bypass** | Selected applications and CipherRelay bypass the VPN |
 | **Only** | Only selected applications use the VPN |
 
-In **Proxy Configuration**, leave **Direct UDP fallback** enabled to send
-captured UDP directly when **SOCKS5 UDP** is off. Disable both switches for a
-strict TCP-only VPN that blocks captured non-DNS UDP. The same policy is used
-by desktop TUN mode.
+In **Proxy Configuration**, leave **Direct UDP fallback** and **SOCKS5 UDP**
+off to block captured non-DNS UDP. Desktop TUN uses the same defaults. Check
+both switches on upgrade because saved settings are preserved.
 
 Allowed and disallowed application lists are mutually exclusive Android APIs,
 so the UI always applies exactly one policy. Changing the policy while the VPN

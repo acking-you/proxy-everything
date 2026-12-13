@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 
 use futures::Future;
 use snafu::Report;
-#[cfg(not(target_env = "msvc"))]
+#[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -104,7 +104,7 @@ pub struct GracefulShutdownManagerImpl {
     is_cancel: Arc<AtomicBool>,
 }
 
-#[cfg(not(target_env = "msvc"))]
+#[cfg(unix)]
 fn get_signal(kind: SignalKind) -> Option<Signal> {
     match signal(kind) {
         Ok(s) => Some(s),
@@ -134,7 +134,7 @@ impl GracefulShutdownManagerImpl {
         &self.tracker
     }
 
-    #[cfg(not(target_env = "msvc"))]
+    #[cfg(unix)]
     pub fn spawn_graceful_signals(&mut self) -> bool {
         macro_rules! fetch_signal {
             ($signal:expr) => {
@@ -180,7 +180,7 @@ impl GracefulShutdownManagerImpl {
         true
     }
 
-    #[cfg(target_env = "msvc")]
+    #[cfg(windows)]
     pub fn spawn_graceful_signals(&mut self) -> bool {
         use tokio::signal;
 
