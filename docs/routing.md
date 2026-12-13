@@ -9,7 +9,8 @@ Traffic does not pass through all three proxies.
 
 1. Load the **Nodes** catalogue. In **Website rules → Route graphs**, choose
    **New graph**, add one to eight endpoints and order them by priority.
-   Choose the exact TCP or QUIC endpoint for each entry.
+   Choose the exact TCP or QUIC endpoint for each entry. Use **Set priority**
+   to move a node directly to its new position.
 2. Set a per-node connection timeout. Enable **Use as default** to apply it
    to unmatched sites. **Restore normal routing** clears this choice without
    deleting the graph.
@@ -27,26 +28,31 @@ Existing profiles have no default graph. Adding one is an explicit change.
 
 ## Read the route galaxy
 
-Follow **Route flow** from this device through each graph to its actual exits.
-Select a graph to see its rules and ordered pins. With CipherRelay 2.3.0 and
-native 0.9.0, **All nodes** keeps the live paths on the 3D galaxy. Choose a
-graph in the bottom bar and tap a numbered pin to focus the corresponding
-planet and transport. The connection summary on the dashboard jumps to the
-leading exit, preferring open connections, then recent activity. When a saved
-address no longer matches the catalogue, inspect it in the graph details.
+CipherRelay 2.4.0 uses one 3D galaxy on the dashboard and in **Nodes**.
+A single upstream connects directly to the home star in the display. For a
+graph, follow the lights from home to the named graph and then to its exits.
+Move the pointer across the sky for parallax. Drag to orbit, pinch or scroll
+to zoom and select a planet to focus. Closing the details restores the
+previous viewing angle. Reset restores the initial view.
 
-- Line width and planet diameter use the square root of successful selections
-  in the current and previous 59 one-second buckets, relative to the busiest
-  graph on the page. A selection is one established graph TCP stream. A single
-  long-lived stream may carry many requests. Byte volume does not affect size.
-- A ring marks an open stream. A stream older than the window remains visible
-  until it closes. Trails move while a stream is open or a selection occurred
-  in the current or preceding two one-second buckets. A short request can
-  therefore leave a moving trail without an open ring. Older selections fade
-  to stationary lines. Dotted paths show configured alternatives. Reduced
-  motion keeps direction indicators and counts.
-- In the 3D view the inspected graph gets priority, followed by the busiest
-  other exits, up to 24 paths. Use the graph picker to inspect the rest.
+Select a graph by its name or sphere to inspect its rules, priority and
+counts. The bottom bar lets you choose any graph and locate a numbered pin,
+including its exact carrier. The dashboard connection status opens the
+displayed upstream or default graph. The traffic row locates the leading exit,
+preferring open connections. When a saved address no longer matches the
+catalogue, its pin opens the graph details.
+
+- Every path has the same width. More lights on a path indicate higher counts
+  of successful selections over the current and previous 59 one-second buckets.
+  A selection is one established graph TCP stream. A long-lived stream may
+  carry many requests. Zoom and perspective determine apparent planet size.
+- An open stream retains its ring until it closes. Lights travel while a
+  stream is open or its exit was selected in the current or preceding two
+  one-second buckets. Older selections leave faint lines. Dotted paths show
+  configured alternatives. Reduced motion keeps static paths and counts
+  and disables pointer parallax and automatic rotation.
+- The inspected chain takes priority. The galaxy shows up to four named graphs
+  and 24 exit paths at once. Choose another graph to inspect its chain.
 - The flag comes from the matching catalogue node and endpoint. A new address
   for the same ID cannot inherit the old endpoint's counts or flag. An
   unknown location remains unlabelled by country.
@@ -112,6 +118,28 @@ Older native libraries do not expose the new graph actions.
   the catalogue cannot redirect existing pins. Edit a graph to refresh them.
   Each graph allows distinct endpoints only, including the carrier. The client
   only changes carrier if a separately configured candidate specifies it.
+
+## Shared DNS and process exclusions
+
+An excluded application may ask the operating system to resolve a name. The
+resolver can own that socket on behalf of several applications. Excluding the
+application leaves those shared queries under TUN protection. If the ordinary
+upstream was also the first pin and became unreachable, previous versions
+could lose name resolution even after application traffic had switched pins.
+
+Starting with native 0.10.0, new protected port-53 streams on the native
+upstream follow the default graph. Direct, fixed-node and site-specific graph
+rules cannot override that choice. With a later eligible pin, the current
+setup attempt uses the shorter of the graph timeout and 1.5 seconds. This
+leaves time for the next pin within the ordered DNS resolver’s 2.5-second
+attempt. The resolver order and the graph's normal TCP timeouts stay unchanged.
+A successful setup counts once, even if several DNS queries share that stream.
+
+With no default graph, paused graphs or an explicit external upstream, DNS
+keeps its ordinary proxy path. If the entire chosen graph fails, the query
+fails without switching to direct DNS. Excluded processes’ own sockets still
+use [physical DNS](client-usage.md#tun-mode). Existing streams keep their pin.
+A failure after setup can still interrupt an in-flight query.
 
 ## Probe schedule
 

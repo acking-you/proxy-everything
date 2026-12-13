@@ -171,6 +171,13 @@ A JSON request body may occupy up to 16 KiB.
 | `POST /v1/probes` | `run_node_probe` | Choose `{"scope":"active"}`, `{"graph_id":"work"}` or `{"node_id":"west","transport":"tcp"}`. Add `graph_id` to the node selection for that graph's saved pin. Returns counts of `queued` and `coalesced` checks |
 | `GET /v1/scheduler/events?limit=20` | `list_probe_events` | Latest events first. Default 20, range 1–128 |
 
+From 0.10.0 a native port-53 preview can return `protected: true` together
+with the default graph, skipped pins and a chosen candidate. A website rule
+never matches this traffic. The preview describes the routing profile only.
+It cannot see process exclusions or a listener’s external upstream override.
+Each protected DNS stream set up through a graph counts once in its activity.
+See [shared DNS](routing.md#shared-dns-and-process-exclusions).
+
 From 0.9.0, select a single upstream with `POST /v1/switch`, then pause graphs
 only if the switch succeeded. These are two operations. Verify both responses.
 Direct and fixed-node rules still apply. A preview of a paused graph destination

@@ -111,6 +111,15 @@ proxy, returning real addresses even when ordinary UDP forwarding is disabled.
 Keeping DNS inside the proxy prevents incorrect answers from the local network
 from directing proxied connections to unrelated servers.
 
+An excluded app can depend on a shared system resolver. If it can connect by
+IP but fails to resolve names during a node outage, check the default graph
+and its pin health. Starting with native 0.10.0, new captured port-53 streams
+use [default graph failover](routing.md#shared-dns-and-process-exclusions)
+with the native upstream. A site rule cannot force those queries direct.
+A paused or absent default graph keeps the ordinary proxy path. An explicit
+external upstream keeps its DNS traffic. All pins failing still stops the
+query. Excluding the system resolver would affect other applications as well.
+
 Apple packet-tunnel builds apply a fixed UDP destination policy: mainland China
 and local-network destinations are direct; other destinations receive ICMP port
 unreachable unless **UDP proxy** is explicitly enabled. Enabling it requires

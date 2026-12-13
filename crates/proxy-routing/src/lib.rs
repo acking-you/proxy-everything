@@ -190,6 +190,16 @@ impl RuleSet {
         self.default_graph.as_ref()
     }
 
+    /// Pausing graphs restores the reserved DNS policy. Other graph
+    /// destinations still need the explicit single-node override.
+    fn default_for_port(&self, port: u16) -> Option<&GraphId> {
+        if port == 53 && self.graphs_paused() {
+            None
+        } else {
+            self.default_graph()
+        }
+    }
+
     /// Use the selected upstream for graph destinations, retaining all bindings.
     pub fn graphs_paused(&self) -> bool {
         self.graphs_paused
@@ -259,13 +269,15 @@ impl RuleSet {
         &self.rules
     }
 
-    /// The most specific rule for a destination, if any.
+    /// The most specific website rule, excluding protected DNS.
     pub fn resolve(&self, host: &str, port: u16) -> Option<&Target> {
         self.matching_rule(host, port).map(|r| &r.target)
     }
 
     fn matching_rule(&self, host: &str, port: u16) -> Option<&Rule> {
-        if self.rules.is_empty() {
+        // A shared resolver can serve both captured and excluded processes.
+        // Never let a website rule redirect its queries or make them direct.
+        if port == 53 || self.rules.is_empty() {
             return None;
         }
         let host = normalize_host(host)?;
@@ -658,12 +670,34 @@ mod tests {
             rules.preview(&site("www.example.org")).unwrap().chosen,
             Some(pin(3))
         );
+        // Website exceptions must not send shared DNS outside the graph.
+        let Decision::Graph(dns) = rules.decide("fixed.example.org", 53) else {
+            panic!("protected DNS did not use the default graph");
+        };
+        for attempt in dns.candidates() {
+            attempt.finish(Outcome::ConnectionFailed);
+        }
+        let preview = rules.preview(&site("direct.example.org:53")).unwrap();
+        assert!(preview.protected && preview.exhausted);
+        assert!(preview.matched_rule.is_none() && preview.chosen.is_none());
+        let Decision::Graph(blocked) = rules.decide("direct.example.org", 53) else {
+            panic!("exhaustion allowed DNS to leave the graph");
+        };
+        assert!(blocked.candidates().next().is_none());
         assert!(matches!(
             rules.decide("otherwise.test", 443),
             Decision::Graph(_)
         ));
         rules.set_graphs_paused(true).unwrap();
+        assert!(matches!(
+            rules.decide("direct.example.org", 53),
+            Decision::Default
+        ));
         rules.set_default(None).unwrap();
+        assert!(matches!(
+            rules.decide("fixed.example.org", 53),
+            Decision::Default
+        ));
         assert!(matches!(
             rules.decide("otherwise.test", 443),
             Decision::Default

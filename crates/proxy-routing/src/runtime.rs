@@ -434,6 +434,16 @@ impl Attempt<'_> {
         &self.node.hop
     }
 
+    /// Whether a later pin is eligible now. Selection rechecks health at dial time.
+    pub fn has_fallback(&self) -> bool {
+        let now = self.session.runtime.now();
+        self.session
+            .graph
+            .nodes()
+            .skip(self.index + 1)
+            .any(|node| !node.blocked(now))
+    }
+
     pub fn finish(self, outcome: Outcome) {
         // Count an established stream even if a newer measurement superseded
         // this attempt's health result. Checks themselves never call finish.
@@ -556,13 +566,15 @@ impl SiteRules {
         self.runtime.changed.notify_one();
     }
 
+    /// Protected DNS ignores website rules but participates in default graph
+    /// failover. Without one, the listener keeps DNS on the ordinary upstream.
     pub fn decide(&self, host: &str, port: u16) -> Decision {
         let profile = self.current.load();
         let id = match profile.config.resolve(host, port) {
             Some(Target::Direct) => return Decision::Direct,
             Some(Target::Node { endpoint, .. }) => return Decision::Node(endpoint.clone()),
             Some(Target::Graph { graph_id }) => graph_id,
-            None => match profile.config.default_graph() {
+            None => match profile.config.default_for_port(port) {
                 Some(id) => id,
                 None => return Decision::Default,
             },
@@ -600,13 +612,13 @@ impl SiteRules {
             .config
             .matching_rule(host, port)
             .filter(|_| !protected);
-        let target = if protected {
+        let target = if protected && port != 53 {
             None
         } else {
             rule.map(|r| r.target.clone()).or_else(|| {
                 profile
                     .config
-                    .default_graph()
+                    .default_for_port(port)
                     .cloned()
                     .map(|graph_id| Target::Graph { graph_id })
             })
