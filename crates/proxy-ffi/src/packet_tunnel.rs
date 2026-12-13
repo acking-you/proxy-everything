@@ -169,6 +169,39 @@ pub unsafe extern "C" fn proxy_packet_tunnel_routing_stats(
         .map_or(ptr::null_mut(), CString::into_raw)
 }
 
+/// Read the extension's live counters or, without a session, its last checkpoint.
+/// The caller releases the returned JSON with `proxy_free_string`.
+///
+/// # Safety
+/// `handle` must be null or remain live until return. Both strings must be
+/// valid NUL-terminated UTF-8. Use an empty date for a full read.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn proxy_packet_tunnel_traffic_usage(
+    handle: *const PacketTunnelRuntime,
+    cache_dir: *const c_char,
+    known_today: *const c_char,
+) -> *mut c_char {
+    if cache_dir.is_null() || known_today.is_null() {
+        return ptr::null_mut();
+    }
+    let known = unsafe { CStr::from_ptr(known_today) }.to_str().ok();
+    let snapshot = if let Some(tunnel) = unsafe { handle.as_ref() } {
+        tunnel.traffic_usage(known)
+    } else {
+        unsafe { CStr::from_ptr(cache_dir) }
+            .to_str()
+            .ok()
+            .map(std::path::Path::new)
+            .filter(|path| path.is_absolute())
+            .and_then(|directory| crate::usage::open(directory).ok())
+            .map(|history| history.snapshot_since(known))
+    };
+    snapshot
+        .and_then(|value| serde_json::to_vec(&value).ok())
+        .and_then(|bytes| CString::new(bytes).ok())
+        .map_or(ptr::null_mut(), CString::into_raw)
+}
+
 /// Select the carrier/address for new packet-tunnel flows without restarting capture.
 ///
 /// # Safety

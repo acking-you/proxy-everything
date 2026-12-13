@@ -637,6 +637,29 @@ pub async fn relay_udp_association(
     upstream_writer: &mut impl DatagramSink,
     idle_timeout: Duration,
 ) -> Result<UdpRelayReport, UdpRelayError> {
+    relay_udp_association_observed(
+        control,
+        socket,
+        endpoint,
+        upstream_reader,
+        upstream_writer,
+        idle_timeout,
+        |_, _| {},
+    )
+    .await
+}
+
+/// As `relay_udp_association`, reporting only successfully relayed application
+/// payload bytes (upload, download), without the SOCKS5 envelope.
+pub async fn relay_udp_association_observed(
+    control: &mut TcpStream,
+    socket: &UdpSocket,
+    endpoint: &mut UdpClientEndpoint,
+    upstream_reader: &mut impl DatagramSource,
+    upstream_writer: &mut impl DatagramSink,
+    idle_timeout: Duration,
+    mut forwarded: impl FnMut(u64, u64) + Send,
+) -> Result<UdpRelayReport, UdpRelayError> {
     let mut report = UdpRelayReport::default();
     let relay = async {
         let mut buffer = vec![0u8; MAX_SOCKS5_UDP_DATAGRAM_SIZE];
@@ -671,6 +694,7 @@ pub async fn relay_udp_association(
                     first_sent.get_or_insert_with(Instant::now);
                     report.packets_up += 1;
                     report.bytes_up += payload as u64;
+                    forwarded(payload as u64, 0);
                     idle.as_mut().reset(Instant::now() + idle_timeout);
                 }
                 response = upstream_reader.recv() => {
@@ -701,6 +725,7 @@ pub async fn relay_udp_association(
                     }
                     report.packets_down += 1;
                     report.bytes_down += payload as u64;
+                    forwarded(0, payload as u64);
                     idle.as_mut().reset(Instant::now() + idle_timeout);
                 }
                 () = &mut idle => return Ok("idle_timeout"),

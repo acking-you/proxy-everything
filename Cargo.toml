@@ -34,6 +34,7 @@ proxy-state = { path = "crates/proxy-state" }
 proxy-timing-wheel = { path = "crates/proxy-timing-wheel" }
 proxy-ui-services = { path = "crates/proxy-ui-services" }
 proxy-updater = { path = "crates/proxy-updater" }
+proxy-usage = { path = "crates/proxy-usage" }
 
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }

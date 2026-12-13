@@ -1,11 +1,8 @@
-use std::borrow::Cow;
-
 use base64::Engine;
 use proxy_core::MyAsyncWriteExt;
 use proxy_core::codec::AsyncReaderWriterRef;
 use proxy_core::config::runtime;
 use proxy_core::relay::{ExternalProxyKind, ExternalProxyTarget};
-use proxy_core::secure_transport::ProxyStream;
 use snafu::{OptionExt, ResultExt, Snafu};
 use tokio::io::AsyncWriteExt;
 
@@ -213,7 +210,20 @@ impl ForwarderProvider for HttpProxierProvider {
 
     // when it is https proxy we will decide start proxy or not
     async fn try_build_forwarder(self, mut context: ProxyContext<'_>) -> super::Result<Self::Item> {
-        let (server_stream, need_proxy, msg_key) = self.get_server_stream(&mut context).await?;
+        let ServerConnection {
+            stream: server_stream,
+            need_proxy,
+            msg_key,
+            mut meter,
+        } = self.get_server_stream(&mut context).await?;
+        // Legacy headers are prepended below and pass through the copy observer.
+        // CONNECT itself is local proxy negotiation, not a payload.
+        if !self.has_ssl
+            && msg_key.is_none()
+            && let Some(meter) = &mut meter
+        {
+            meter.record(context.buffer.len() as u64, 0);
+        }
         let initial_request = if !self.has_ssl && need_proxy && msg_key.is_some() {
             context.buffer.to_vec()
         } else {
@@ -231,6 +241,7 @@ impl ForwarderProvider for HttpProxierProvider {
                 host: self.host,
                 port: self.port,
                 msg_key,
+                meter,
             },
             client_reader,
             client_writer,
@@ -248,7 +259,7 @@ impl HttpProxierProvider {
     async fn get_server_stream(
         &self,
         context: &mut ProxyContext<'_>,
-    ) -> super::Result<(ProxyStream, bool, Option<Cow<'static, str>>)> {
+    ) -> super::Result<ServerConnection> {
         // if we don't have ssl,only use proxy when host is part of `PROXY_KEYWORDS`
         if !self.has_ssl {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -263,7 +274,7 @@ impl HttpProxierProvider {
                         detail: "write process-bypass HTTP request",
                     })
                     .context(HttpProxySnafu)?;
-                return Ok((connection.stream, false, None));
+                return Ok(connection);
             }
             // Compiled-in direct hosts win over the upstream proxy and over
             // `force_proxy`; see `proxy_core::config::FORCED_DIRECT_HOSTS`.
@@ -284,7 +295,12 @@ impl HttpProxierProvider {
                         detail: "http forced-direct first write error",
                     })
                     .context(HttpProxySnafu)?;
-                return Ok((server_stream, false, None));
+                return Ok(ServerConnection {
+                    stream: server_stream,
+                    need_proxy: false,
+                    msg_key: None,
+                    meter: None,
+                });
             }
 
             if let Some(mut connection) =
@@ -300,7 +316,7 @@ impl HttpProxierProvider {
                         })
                         .context(HttpProxySnafu)?;
                 }
-                return Ok((connection.stream, connection.need_proxy, connection.msg_key));
+                return Ok(connection);
             }
 
             if let Some(upstream_proxy) = context.upstream_proxy {
@@ -347,21 +363,30 @@ impl HttpProxierProvider {
                     })
                     .context(HttpProxySnafu)?;
 
-                return Ok((server_stream, true, None));
+                return Ok(ServerConnection {
+                    stream: server_stream,
+                    need_proxy: true,
+                    msg_key: None,
+                    meter: super::usage::meter(
+                        context.usage,
+                        &upstream_proxy.host,
+                        upstream_proxy.port,
+                    ),
+                });
             }
 
             // Hold one endpoint snapshot for the full connection setup so a
             // concurrent node switch cannot mix address generations.
             let server_endpoint = runtime::server_endpoint();
-            let (mut server_stream, need_proxy, msg_key) = if context.force_proxy {
-                let connection = connect_native(
+            let mut connection = if context.force_proxy {
+                connect_native(
                     &self.host,
                     self.port,
                     &server_endpoint.host,
                     server_endpoint.port,
+                    context.usage,
                 )
-                .await?;
-                (connection.stream, connection.need_proxy, connection.msg_key)
+                .await?
             } else {
                 let proxy_keywords = runtime::proxy_keywords();
                 let has_proxy_status = proxy_keywords
@@ -373,27 +398,32 @@ impl HttpProxierProvider {
                             .proxy_server
                             .as_ref()
                             .unwrap_or(&server_endpoint.host);
-                        let connection =
-                            connect_native(&self.host, self.port, server_ip, server_endpoint.port)
-                                .await?;
-                        (connection.stream, connection.need_proxy, connection.msg_key)
+                        connect_native(
+                            &self.host,
+                            self.port,
+                            server_ip,
+                            server_endpoint.port,
+                            context.usage,
+                        )
+                        .await?
                     }
-                    None => (
-                        get_tcp_stream(
+                    None => ServerConnection {
+                        stream: get_tcp_stream(
                             &self.host,
                             self.port,
                             "[NOPROXY-HTTP] we will start connect http server directly",
                         )
                         .await?,
-                        false,
-                        None,
-                    ),
+                        need_proxy: false,
+                        msg_key: None,
+                        meter: None,
+                    },
                 }
             };
             // An encrypted stream must send the initial HTTP header through
             // the same codec and nonce sequence as the body that follows it.
-            if !need_proxy || msg_key.is_none() {
-                AsyncReaderWriterRef::new(&mut server_stream)
+            if connection.msg_key.is_none() {
+                AsyncReaderWriterRef::new(&mut connection.stream)
                     .write_all(context.buffer)
                     .await
                     .with_context(|_| IoSnafu {
@@ -403,14 +433,10 @@ impl HttpProxierProvider {
                     .context(HttpProxySnafu)?;
             }
 
-            Ok((server_stream, need_proxy, msg_key))
+            Ok(connection)
         } else {
             // Use unified server connection resolution for HTTPS
-            let ServerConnection {
-                stream,
-                need_proxy,
-                msg_key,
-            } = match context.connect(self.host.as_str(), self.port).await {
+            let connection = match context.connect(self.host.as_str(), self.port).await {
                 Ok(connection) => connection,
                 Err(error) => {
                     let _ = context.stream.write_all(
@@ -430,7 +456,7 @@ impl HttpProxierProvider {
                 })
                 .context(HttpProxySnafu)?;
 
-            Ok((stream, need_proxy, msg_key))
+            Ok(connection)
         }
     }
 }

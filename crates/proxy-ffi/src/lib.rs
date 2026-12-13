@@ -24,6 +24,7 @@ mod runtime;
 mod site_rules;
 mod types;
 mod updates;
+mod usage;
 
 /// Apply the process-wide startup policy shared by every FFI entry point.
 ///

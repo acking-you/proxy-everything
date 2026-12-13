@@ -11,6 +11,7 @@ async fn a_client_that_stalls_after_socks_greeting_still_times_out() {
         honor_forced_direct: false,
         enable_udp: false,
         site_rules: None,
+        usage: None,
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         process_matcher: None,
     }));
@@ -66,6 +67,7 @@ async fn client_input_deadline_does_not_cancel_outbound_setup() {
         honor_forced_direct: false,
         enable_udp: false,
         site_rules: None,
+        usage: None,
         stream,
     };
     let slots = tokio::sync::Semaphore::new(1);
@@ -561,13 +563,18 @@ async fn failed_native_upstream_reports_target_and_node_without_none_uri() {
     let closed_port = unused.local_addr().unwrap().port();
     drop(unused);
 
-    let err =
-        match super::connection::connect_native("ab.chatgpt.com", 443, "127.0.0.1", closed_port)
-            .await
-        {
-            Ok(_) => panic!("closed loopback port must fail"),
-            Err(err) => err,
-        };
+    let err = match super::connection::connect_native(
+        "ab.chatgpt.com",
+        443,
+        "127.0.0.1",
+        closed_port,
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("closed loopback port must fail"),
+        Err(err) => err,
+    };
     let report = proxy_core::util::error_report(&err);
     assert!(
         report.contains("ab.chatgpt.com:443"),

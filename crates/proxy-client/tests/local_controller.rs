@@ -99,6 +99,22 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
         u16::try_from(status["local_port"].as_u64().unwrap()).unwrap(),
     );
     assert_eq!(status["active"]["node_id"], "startup");
+    let usage_url = format!("{base}/v1/usage");
+    assert_eq!(
+        http.get(&usage_url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let usage: Value = http
+        .get(&usage_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["retained_days"], 30);
+    assert_eq!(usage["days"], json!([]));
     let nodes: Value = http
         .get(format!("{base}/v1/nodes"))
         .bearer_auth(token)
@@ -301,6 +317,7 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
             "get_node_health",
             "get_probe_scheduler",
             "get_proxy_state",
+            "get_traffic_usage",
             "list_probe_events",
             "list_route_graphs",
             "promote_route_node",
@@ -314,6 +331,10 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
             "switch_node",
         ]
     );
+
+    let report = answer(call(90, "get_traffic_usage", json!({})).await.unwrap()).await;
+    assert_eq!(report["structuredContent"]["retained_days"], 30);
+    assert_eq!(report["structuredContent"]["days"], json!([]));
 
     let routed = answer(
         call(

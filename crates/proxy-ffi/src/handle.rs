@@ -685,7 +685,8 @@ fn proxy_start_inner(
             return ProxyResult::RuntimeError;
         }
     };
-    if let Some(cache_dir) = &cache_dir
+    // A local-only session leaves the user's persistent profile untouched.
+    let usage = if let Some(cache_dir) = &cache_dir
         && !local_only
     {
         if let Err(error) = crate::disk_log::configure(&cache_dir.join("logs")) {
@@ -709,8 +710,14 @@ fn proxy_start_inner(
                 "TUN virtual DNS mappings will not survive a process restart"
             ),
         }
-    }
-
+        crate::usage::open(cache_dir)
+            .inspect_err(|error| {
+                tracing::warn!(error = %error_report(error), "traffic history unavailable");
+            })
+            .ok()
+    } else {
+        None
+    };
     let temporary_cache = match local_only.then(tempfile::tempdir).transpose() {
         Ok(directory) => directory,
         Err(error) => {
@@ -795,6 +802,7 @@ fn proxy_start_inner(
         }),
         packet_routing: None,
         site_rules,
+        usage: usage.clone(),
         drain: Some(handle.drain.clone()),
     };
 
@@ -914,6 +922,9 @@ fn proxy_start_inner(
 
         connections.close();
         connections.wait().await;
+        if let Some(history) = usage {
+            proxy_client::client::usage::flush(history).await;
+        }
         if let Ok(mut tun_bypass) = tun_bypass_cleanup.lock() {
             *tun_bypass = None;
         }

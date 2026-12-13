@@ -18,6 +18,7 @@ use tokio::net::TcpListener;
 const STARTUP_NODE: &str = "startup";
 
 struct CliHost {
+    usage: Option<Arc<proxy_usage::History>>,
     catalogue: BTreeMap<NodeId, Vec<UpstreamAddress>>,
     local_port: u16,
     active: Mutex<(NodeId, UpstreamAddress)>,
@@ -87,6 +88,13 @@ impl Host for CliHost {
                 endpoints: endpoints.clone(),
             })
             .collect())
+    }
+
+    async fn usage(&self) -> Result<proxy_usage::Snapshot, ApiError> {
+        let history = self.usage.clone().ok_or(ApiError::Unavailable)?;
+        tokio::task::spawn_blocking(move || history.snapshot())
+            .await
+            .map_err(|_| ApiError::Unavailable)
     }
 
     async fn status(&self) -> Result<Status, ApiError> {
@@ -180,6 +188,7 @@ pub(super) async fn run(
     let drain = ListenerDrain::default();
     config.drain = Some(drain.clone());
     let host = CliHost {
+        usage: config.usage.clone(),
         catalogue,
         local_port: listener.local_addr()?.port(),
         active: Mutex::new((active_id, initial)),

@@ -2929,6 +2929,7 @@ dependencies = [
  "proxy-core",
  "proxy-routing",
  "proxy-server",
+ "proxy-usage",
  "reqwest",
  "serde",
  "serde_json",
@@ -2957,6 +2958,7 @@ dependencies = [
  "hyper-util",
  "proxy-core",
  "proxy-routing",
+ "proxy-usage",
  "rmcp",
  "schemars",
  "serde",
@@ -3039,6 +3041,7 @@ dependencies = [
  "proxy-core",
  "proxy-ui-services",
  "proxy-updater",
+ "proxy-usage",
  "reqwest",
  "serde",
  "serde_json",
@@ -3209,6 +3212,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "proxy-usage"
+version = "0.10.1"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "proxy-core",
+ "proxy-route-policy",
+ "proxy-state",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snafu",
+ "tempfile",
 ]
 
 [[package]]

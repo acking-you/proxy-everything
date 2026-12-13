@@ -5,7 +5,7 @@
 pub mod auto_proxy;
 mod connection;
 pub use connection::*;
-use connection::{connect_native, connect_pinned};
+use connection::{connect_native, connect_pinned, resolve_with_usage};
 mod forward;
 pub use forward::*;
 pub mod http;
@@ -22,6 +22,7 @@ mod process_bypass;
 pub mod socks;
 pub mod tun;
 mod udp;
+pub mod usage;
 #[cfg(target_os = "windows")]
 mod windows_apps;
 #[cfg(target_os = "windows")]
@@ -92,6 +93,8 @@ pub struct ClientRuntimeConfig {
     pub packet_routing: Option<Arc<packet_routing::PacketRouter>>,
     /// Per-website routes, consulted when a stream opens.
     pub site_rules: Option<Arc<SiteRules>>,
+    /// Optional per-profile counters for successfully forwarded payloads.
+    pub usage: Option<Arc<proxy_usage::History>>,
     /// Lets the owner close the sessions this listener has accepted so far.
     pub drain: Option<ListenerDrain>,
 }
@@ -142,6 +145,7 @@ pub struct ProxyContext<'a> {
     /// Optional external upstream proxy used instead of the encrypted proxy server.
     upstream_proxy: Option<&'a ExternalProxyTarget>,
     site_rules: Option<&'a SiteRules>,
+    usage: usage::HistoryRef<'a>,
     graph: &'a std::sync::OnceLock<GraphSession>,
     /// False only while a dynamic TUN override forces every outbound socket
     /// through the proxy because no process-bypass relay excludes this process.
@@ -194,13 +198,14 @@ impl ProxyContext<'_> {
             Decision::Default => Ok(None),
             // Replacing a graph with a single node must not turn a proxied
             // destination into a geo-based direct connection.
-            Decision::Upstream => resolve_server_connection(
+            Decision::Upstream => resolve_with_usage(
                 host,
                 port,
                 #[cfg(feature = "auto-proxy")]
                 None,
                 self.upstream_proxy,
                 self.honor_forced_direct,
+                self.usage,
             )
             .await
             .map(Some),
@@ -210,8 +215,9 @@ impl ProxyContext<'_> {
                 stream: get_tcp_stream(host, port, "website rule: direct").await?,
                 need_proxy: false,
                 msg_key: None,
+                meter: None,
             })),
-            Decision::Node(endpoint) => connect_pinned(host, port, &endpoint).await.map(Some),
+            Decision::Node(hop) => connect_pinned(host, port, &hop, self.usage).await.map(Some),
             Decision::Graph(session) => {
                 let graph = self.graph.get_or_init(|| session);
                 let mut last_error = None;
@@ -226,7 +232,7 @@ impl ProxyContext<'_> {
                     };
                     let result = tokio::time::timeout(timeout, async {
                         attempt.check().await.context(RouteCheckSnafu)?;
-                        connect_pinned(host, port, &hop.endpoint).await
+                        connect_pinned(host, port, hop, self.usage).await
                     })
                     .await;
                     let outcome = match result {
@@ -280,18 +286,20 @@ impl ProxyContext<'_> {
                 stream: stream.into(),
                 need_proxy: false,
                 msg_key: None,
+                meter: None,
             });
         }
         if let Some(connection) = self.site_rule_connection(host, port).await? {
             return Ok(connection);
         }
-        resolve_server_connection(
+        resolve_with_usage(
             host,
             port,
             #[cfg(feature = "auto-proxy")]
             self.sender,
             self.upstream_proxy,
             self.honor_forced_direct,
+            self.usage,
         )
         .await
     }
@@ -304,6 +312,7 @@ pub struct ClientProxyContext {
     force_proxy: bool,
     upstream_proxy: Option<ExternalProxyTarget>,
     site_rules: Option<Arc<SiteRules>>,
+    usage: Option<Arc<proxy_usage::History>>,
     allow_direct: bool,
     honor_forced_direct: bool,
     enable_udp: bool,
@@ -400,6 +409,7 @@ pub async fn handle_client(mut context: ClientProxyContext) -> Result<()> {
         force_proxy: context.force_proxy,
         upstream_proxy: context.upstream_proxy.as_ref(),
         site_rules: context.site_rules.as_deref(),
+        usage: context.usage.as_ref(),
         allow_direct: context.allow_direct,
         honor_forced_direct: context.honor_forced_direct,
         enable_udp: context.enable_udp,
@@ -517,6 +527,7 @@ pub async fn run_client_with_listener_runtime_config(
         });
     let force_proxy_controller = config.as_ref().and_then(|c| c.force_proxy.clone());
     let site_rules = config.as_ref().and_then(|c| c.site_rules.clone());
+    let usage = config.as_ref().and_then(|c| c.usage.clone());
     let drain = config.as_ref().and_then(|c| c.drain.clone());
     let enable_udp = config
         .as_ref()
@@ -596,10 +607,12 @@ pub async fn run_client_with_listener_runtime_config(
         }
         std::future::pending::<()>().await
     };
-    tokio::pin!(scheduler);
+    let checkpoints = usage::checkpoints(usage.as_ref());
+    tokio::pin!(scheduler, checkpoints);
     loop {
         tokio::select! {
             _ = &mut scheduler => break,
+            _ = &mut checkpoints => break,
             ret = listener.accept() => {
                 let (stream, _) = match ret {
                     Ok(accepted) => accepted,
@@ -637,6 +650,7 @@ pub async fn run_client_with_listener_runtime_config(
                     force_proxy,
                     upstream_proxy: upstream_proxy.clone(),
                     site_rules: site_rules.clone(),
+                    usage: usage.clone(),
                     allow_direct: !force_proxy_override,
                     // Left as-is under TUN. This path calls the same
                     // `get_tcp_stream` as auto-proxy's direct decision, so the
@@ -716,12 +730,16 @@ pub async fn serve_client_until_shutdown(
     let cancel_token = manager.cancellation_token();
     let tracker = manager.tracker().clone();
 
+    let usage = config.as_ref().and_then(|c| c.usage.clone());
     run_client_with_listener_runtime_config(listener, cancel_token, Some(tracker), config).await;
 
     // TUN setup can cancel the listener independently of the signal handler.
     manager.tracker().close();
     tracing::info!("graceful shutdown, waiting for tasks to complete...");
     manager.wait().await;
+    if let Some(history) = usage {
+        usage::flush(history).await;
+    }
     proxy_core::quic::shutdown_clients().await;
     Ok(())
 }

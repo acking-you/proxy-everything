@@ -137,8 +137,13 @@ impl ForwarderProvider for SocksProxierProvider {
                     .fail()
                     .context(SocksProxySnafu);
                 }
-                let forwarder =
-                    super::icmp::EchoForwarder::connect(proxy_context.stream, &host, ipv6).await?;
+                let forwarder = super::icmp::EchoForwarder::connect(
+                    proxy_context.stream,
+                    &host,
+                    ipv6,
+                    proxy_context.usage,
+                )
+                .await?;
                 Ok(SocksForwarder::Echo(Box::new(forwarder)))
             }
             SocksRequest::Connect { host, port } => {
@@ -152,6 +157,7 @@ impl ForwarderProvider for SocksProxierProvider {
                     stream: server_stream,
                     need_proxy,
                     msg_key,
+                    meter,
                 } = match proxy_context.connect(host.as_str(), port).await {
                     Ok(connection) => connection,
                     Err(error) => {
@@ -175,6 +181,7 @@ impl ForwarderProvider for SocksProxierProvider {
                         port,
                         need_proxy,
                         msg_key,
+                        meter,
                     },
                     client_reader,
                     client_writer,
@@ -213,6 +220,7 @@ impl ForwarderProvider for SocksProxierProvider {
                     proxy_context.stream,
                     client_addr,
                     proxy_context.upstream_proxy,
+                    proxy_context.usage,
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                     proxy_context.direct_interface,
                 )

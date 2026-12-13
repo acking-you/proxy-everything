@@ -74,6 +74,10 @@ enum Request {
     /// Runs on the async runtime and holds no blocking worker while it waits.
     LocalController(crate::local_controller::Request),
     CloseListenerSessions,
+    TrafficUsage {
+        directory: std::path::PathBuf,
+        known_today: Option<String>,
+    },
     SiteRules {
         directory: std::path::PathBuf,
         #[serde(flatten)]
@@ -202,6 +206,7 @@ impl Request {
                 | Self::RestoreSystemSettings
                 | Self::ConfigureLogs { .. }
                 | Self::FlushLogs
+                | Self::TrafficUsage { .. }
                 | Self::SiteRules { .. }
                 | Self::LocalController(_)
                 | Self::StartSubscription { .. }
@@ -558,6 +563,14 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 crate::disk_log::flush_result().map_err(|error| error.to_string())?;
                 return Ok(json!({}));
             }
+            Request::TrafficUsage {
+                directory,
+                known_today,
+            } => {
+                let usage = crate::usage::open(&directory).map_err(|error| error.to_string())?;
+                return serde_json::to_value(usage.snapshot_since(known_today.as_deref()))
+                    .map_err(|error| error.to_string());
+            }
             Request::SiteRules { directory, change } => {
                 return Ok(match crate::site_rules::apply(&directory, change) {
                     Ok(state) => Value::Object([("Ok".to_owned(), state)].into_iter().collect()),
@@ -765,6 +778,55 @@ fn subscriptions()
 ))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_reads_the_live_profile_and_its_checkpoint_without_a_handle() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = crate::usage::open(directory.path()).unwrap();
+        let read = |known_today: Option<&str>| {
+            let request: Request = serde_json::from_value(json!({
+                "operation": "traffic_usage", "directory": directory.path(),
+                "known_today": known_today
+            }))
+            .unwrap();
+            assert!(!request.borrows_handle());
+            execute(std::ptr::null_mut(), request).unwrap()
+        };
+        let empty = read(None);
+        assert_eq!(empty["days"], json!([]));
+        let endpoint =
+            proxy_core::upstream::UpstreamAddress::parse("quic://edge.example:1081").unwrap();
+        history.meter(endpoint, None).record(103, 234);
+        let live = read(empty["today"].as_str());
+        let node = &live["days"][0]["nodes"][0];
+        assert_eq!(node["endpoint"]["transport"], "quic");
+        assert_eq!(
+            (node["upload"].as_u64(), node["download"].as_u64()),
+            (Some(103), Some(234))
+        );
+        history.flush().unwrap();
+        drop(history);
+        assert_eq!(read(None), live);
+
+        #[cfg(feature = "network-extension")]
+        {
+            let path = CString::new(directory.path().to_str().unwrap()).unwrap();
+            // SAFETY: the disconnected path accepts null, both strings live through the call.
+            let raw = unsafe {
+                crate::packet_tunnel::proxy_packet_tunnel_traffic_usage(
+                    std::ptr::null(),
+                    path.as_ptr(),
+                    c"".as_ptr(),
+                )
+            };
+            assert!(!raw.is_null());
+            // SAFETY: the extension returns one owned JSON string.
+            let snapshot = unsafe { CStr::from_ptr(raw) }.to_bytes();
+            let stored: Value = serde_json::from_slice(snapshot).unwrap();
+            unsafe { crate::proxy_free_string(raw) };
+            assert_eq!(stored, live);
+        }
+    }
 
     #[test]
     fn ui_requests_reach_the_app_proxy_service_without_a_handle() {

@@ -128,7 +128,13 @@ def main():
     run(["rustup", "target", "add", triple])
     run(["cargo", "build", "--locked", "-p", "proxy-ffi", "--features", "network-extension",
          "--target", triple, "--release"], env=env)
-    shutil.copyfile(cargo_target / triple / "release/libhttp_proxy.a", native / "libhttp_proxy.a")
+    # Some Cargo builds ignore CARGO_TARGET_DIR. Read back the resolved path
+    # so a previous archive in the requested directory can never be staged.
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=ROOT, env=env
+    )
+    built = Path(json.loads(metadata)["target_directory"]) / triple / "release/libhttp_proxy.a"
+    shutil.copyfile(built, native / "libhttp_proxy.a")
     run(["fvm", "flutter", "pub", "get"], cwd=FLUTTER)
     run(["fvm", "flutter", "build", "ios", "--config-only", "--no-codesign",
          "--" + configuration.lower(), *(["--simulator"] if args.simulator else [])], cwd=FLUTTER)

@@ -245,6 +245,9 @@ pub trait Host: Send + Sync + 'static {
 
     fn status(&self) -> impl Future<Output = Result<Status, ApiError>> + Send;
 
+    /// Last 30 local days, including counters from the active listener.
+    fn usage(&self) -> impl Future<Output = Result<proxy_usage::Snapshot, ApiError>> + Send;
+
     /// Select the upstream for new connections and return the committed status.
     fn switch(&self, selection: Selection)
     -> impl Future<Output = Result<Status, ApiError>> + Send;
@@ -366,6 +369,7 @@ enum Route {
     OpenApi,
     Nodes,
     Status,
+    Usage,
     Switch,
     Rules,
     SetRule,
@@ -391,6 +395,7 @@ impl Route {
             "/v1/openapi.json" => &[(Method::GET, Self::OpenApi)],
             "/v1/nodes" => &[(Method::GET, Self::Nodes)],
             "/v1/status" => &[(Method::GET, Self::Status)],
+            "/v1/usage" => &[(Method::GET, Self::Usage)],
             "/v1/switch" => &[(Method::POST, Self::Switch)],
             "/v1/routes" => &[
                 (Method::GET, Self::Graphs),
@@ -486,6 +491,7 @@ impl<H: Host> Shared<H> {
                 nodes: self.host.nodes().await?,
             }),
             Route::Status => encode(&self.host.status().await?),
+            Route::Usage => encode(&self.host.usage().await?),
             Route::Switch => {
                 let selection = read_json(request, ApiError::InvalidRequest).await?;
                 encode(&self.host.switch(selection).await?)

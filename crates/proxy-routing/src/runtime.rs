@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::flow::{Flow, HopFlow};
-use super::{GraphId, Hop, ProbePolicy, RuleSet, Site, SiteRules, Target, UpstreamAddress};
+use super::{GraphId, Hop, ProbePolicy, RuleSet, Site, SiteRules, Target};
 
 const EVENT_LIMIT: usize = 128;
 const EXTRA_LIMIT: usize = 32;
@@ -364,7 +364,7 @@ pub enum Decision {
     /// Replace a graph with the selected upstream, even in automatic mode.
     Upstream,
     Direct,
-    Node(UpstreamAddress),
+    Node(Hop),
     Graph(GraphSession),
 }
 
@@ -572,7 +572,12 @@ impl SiteRules {
         let profile = self.current.load();
         let id = match profile.config.resolve(host, port) {
             Some(Target::Direct) => return Decision::Direct,
-            Some(Target::Node { endpoint, .. }) => return Decision::Node(endpoint.clone()),
+            Some(Target::Node { node_id, endpoint }) => {
+                return Decision::Node(Hop {
+                    node_id: node_id.clone(),
+                    endpoint: endpoint.clone(),
+                });
+            }
             Some(Target::Graph { graph_id }) => graph_id,
             None => match profile.config.default_for_port(port) {
                 Some(id) => id,
