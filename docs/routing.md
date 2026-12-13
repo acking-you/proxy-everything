@@ -28,7 +28,7 @@ Existing profiles have no default graph. Adding one is an explicit change.
 
 ## Read the route galaxy
 
-CipherRelay 2.4.0 uses one 3D galaxy on the dashboard and in **Nodes**.
+CipherRelay uses one 3D galaxy on the dashboard and in **Nodes**.
 A single upstream connects directly to the home star in the display. For a
 graph, follow the lights from home to the named graph and then to its exits.
 Move the pointer across the sky for parallax. Drag to orbit, pinch or scroll
@@ -46,11 +46,13 @@ catalogue, its pin opens the graph details.
   of successful selections over the current and previous 59 one-second buckets.
   A selection is one established graph TCP stream. A long-lived stream may
   carry many requests. Zoom and perspective determine apparent planet size.
-- An open stream retains its ring until it closes. Lights travel while a
-  stream is open or its exit was selected in the current or preceding two
-  one-second buckets. Older selections leave faint lines. Dotted paths show
-  configured alternatives. Reduced motion keeps static paths and counts
-  and disables pointer parallax and automatic rotation.
+- An open stream retains its ring until it closes. Lights mark open streams
+  and exits selected in the current or preceding two one-second buckets.
+  Older selections leave faint lines. Dotted paths show configured alternatives.
+- Starting in 2.4.1 the galaxy opens at rest. Lights move while you interact
+  with the camera and stop when it settles. Connections, probes and the
+  shared one-second traffic sample do not start an animation. Reduced motion
+  keeps static paths and counts and disables pointer parallax.
 - The inspected chain takes priority. The galaxy shows up to four named graphs
   and 24 exit paths at once. Choose another graph to inspect its chain.
 - The flag comes from the matching catalogue node and endpoint. A new address
