@@ -223,6 +223,8 @@ jobs:
           fi
           # Explicit --lib keeps the FFI outputs when --bin filters are present.
           if [[ "$KIND" != binaries ]]; then components+=(-p proxy-ffi --lib); fi
+          # Match the packet tunnel linked by scripts/ios/build.py on devices and simulators.
+          if [[ "$TARGET" == *-apple-ios* ]]; then components+=(--features proxy-ffi/network-extension); fi
           if [[ "$KIND" == desktop ]]; then
             components+=(-p proxy-ui-services --bin cipherrelay-app-launcher)
             if [[ "$RUNNER_OS" == Windows ]]; then
@@ -232,6 +234,16 @@ jobs:
             fi
           fi
           "$builder" build --locked --release --target "$TARGET" "${components[@]}"
+          if [[ "$TARGET" == *-apple-ios* ]]; then
+            # Ignore embedded Rust bitcode that may use a newer LLVM than Xcode.
+            xcrun nm --no-llvm-bc -gU "target/$TARGET/release/libhttp_proxy.a" > "$RUNNER_TEMP/ios-exports"
+            for symbol in proxy_packet_tunnel_create proxy_packet_tunnel_traffic_usage proxy_free_string; do
+              grep -Eq "[[:space:]]T[[:space:]]+_${symbol}$" "$RUNNER_TEMP/ios-exports" || {
+                echo "::error::Missing iOS export $symbol for $TARGET"
+                exit 1
+              }
+            done
+          fi
 
       - name: Archive binaries
         if: matrix.kind != 'ffi'

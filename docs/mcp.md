@@ -2,7 +2,7 @@
 
 The [local controller](local-controller.md) also speaks the Model Context
 Protocol. It serves Streamable HTTP at `http://127.0.0.1:<port>/mcp` on the
-same port and with the same bearer token as the REST API. The 15 tools share
+same port and with the same bearer token as the REST API. The 16 tools share
 the listener's live configuration. See [route graphs and node health](routing.md)
 for matching order and [the REST table](local-controller.md#route-graphs-and-health)
 for response details.
@@ -19,6 +19,7 @@ for response details.
 | `set_default_route` | Choose a graph for unmatched sites, or clear it | `graph_id`, explicitly `null` to clear |
 | `delete_route_graph` | Remove an unreferenced graph | `id` |
 | `resolve_route` | Preview a destination without network activity | `url` or `host` with optional `port` |
+| `get_traffic_usage` | Read [daily upload and download bytes per node](traffic-usage.md) for the last 30 local days | `{}` |
 | `get_probe_scheduler` | Read policy, graph activity, deadlines and health | `{}` |
 | `set_probe_scheduler` | Update the supplied settings | Any subset of the [policy fields](routing.md#probe-schedule) |
 | `get_node_health` | Read cached node status | `{}` |
@@ -27,7 +28,7 @@ for response details.
 
 `get_proxy_state`, `switch_node` and `set_website_rule` return the same typed
 state. The other tools return the relevant route list, preview, scheduler,
-health, probe receipt or event list. A typical state response looks like this.
+health, traffic usage, probe receipt or event list. A typical state response looks like this.
 
 ```json
 {

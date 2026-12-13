@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+proxy-usage.workspace = true
 proxy-controller.workspace = true
 proxy-routing.workspace = true
 tempfile.workspace = true

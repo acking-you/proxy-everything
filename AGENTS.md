@@ -36,6 +36,7 @@ with Liftgate's crates-first approach and a proxy-specific test policy.
 | `crates/proxy-state` | State directories and atomic file replacement |
 | `crates/proxy-nodes` | Node catalogue, groups and persistence |
 | `crates/proxy-metrics` | Bounded connection history and per-host statistics |
+| `crates/proxy-usage` | Local rolling day totals and byte counters per successful upstream |
 | `crates/proxy-relay` | Relay configuration, target selection and connection accounting |
 | `crates/proxy-client` | Local HTTP/HTTPS/SOCKS5 proxy, TUN integration, `http-proxy-cli` |
 | `crates/proxy-route-policy` | Pure site parsing, IDs and probe policy |
@@ -164,6 +165,9 @@ cargo fmt --manifest-path deps/tun2proxy/Cargo.toml -- --check
   exact pin. Hold the open count for the session lifetime. Keep probe results,
   predictions and failed attempts out of flow totals and keep counters off the
   packet path.
+- Record [daily usage](docs/traffic-usage.md) at successful payload writes for
+  the selected upstream. Keep direct paths, probes and headers used only for
+  negotiation out of these counters. Flush after listener tasks drain.
 - SOCKS5 UDP preserves datagram boundaries. Drop `FRAG != 0` packets without
   ending an otherwise valid association. A UDP association belongs to its
   control connection and stays pinned to the validated client endpoint.

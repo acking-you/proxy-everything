@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use proxy_client::client::{
     ClientConfig, ClientRuntimeConfig, run_client_with_listener_runtime_config,
 };
-use proxy_client::site_rules::{Graph, Hop, Outcome, Reachability, SiteRules};
+use proxy_client::site_rules::{Graph, Hop, Outcome, Reachability, Rule, Site, SiteRules, Target};
 use proxy_core::config::{DEFAULT_SECRET_KEY, runtime};
 use proxy_core::control::{ControlClient, ControlOp, ControlRequest, ControlResult};
 use proxy_core::datagram::{DatagramAddress, encode_socks5_udp_packet, parse_socks5_udp_packet};
@@ -118,12 +118,14 @@ async fn protocol_round_trips(protocol: WireProtocol) {
     let client_addr = client_listener.local_addr().unwrap();
     let client_cancel = CancellationToken::new();
     let rules = Arc::new(SiteRules::open(state_dir.join("rules.json")).unwrap());
+    let usage = Arc::new(proxy_usage::History::open(&state_dir).unwrap());
     let client_task = tokio::spawn(run_client_with_listener_runtime_config(
         client_listener,
         client_cancel.clone(),
         None,
         Some(ClientRuntimeConfig {
             site_rules: Some(rules.clone()),
+            usage: Some(usage.clone()),
             client: ClientConfig {
                 enable_auto_proxy: false,
                 enable_udp: true,
@@ -155,7 +157,25 @@ async fn protocol_round_trips(protocol: WireProtocol) {
         true,
     )
     .await;
+    let plain_http = assert_http_round_trip(client_addr).await;
+    let bypass: Site = "127.0.0.1".parse().unwrap();
+    rules
+        .set(Rule {
+            site: bypass.clone(),
+            target: Target::Direct,
+        })
+        .unwrap();
     assert_http_round_trip(client_addr).await;
+    rules.remove(&bypass).unwrap();
+    let expected = plain_http
+        + b"udp-through-encrypted-proxy".len() as u64
+        + b"udp-after-malformed-unpinned-packet".len() as u64;
+    let snapshot = usage.snapshot();
+    assert_eq!(snapshot.days.len(), 1);
+    assert_eq!(snapshot.days[0].nodes.len(), 1);
+    let node = &snapshot.days[0].nodes[0];
+    assert_eq!((node.upload, node.download), (expected, expected));
+    assert_eq!(node.endpoint().unwrap().port, server_addr.port());
 
     // Run the same POST through a broken primary and a real encrypted
     // fallback. Legacy sees a refused port, v3 sees a stalled handshake.
@@ -181,7 +201,7 @@ async fn protocol_round_trips(protocol: WireProtocol) {
         connect_timeout_ms: 800,
     };
     rules.set_graph(graph.clone(), true).unwrap();
-    assert_http_round_trip(client_addr).await;
+    let first = assert_http_round_trip(client_addr).await;
     let status = rules.status();
     assert_eq!(status.nodes[0].state, Reachability::Unreachable);
     if protocol == WireProtocol::V3 {
@@ -192,7 +212,7 @@ async fn protocol_round_trips(protocol: WireProtocol) {
     assert_eq!(flows.len(), 1);
     assert_eq!(flows[0].hop, graph.chain[1]);
     assert_eq!(flows[0].routes_60s, 1);
-    assert_http_round_trip(client_addr).await;
+    let second = assert_http_round_trip(client_addr).await;
     assert_eq!(rules.activity()[0].flows[0].routes_60s, 2);
     assert_eq!(
         rules
@@ -216,6 +236,17 @@ async fn protocol_round_trips(protocol: WireProtocol) {
     connect.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"HTTP/1.1 502");
     assert!(rules.activity()[0].flows.is_empty());
+    let snapshot = usage.snapshot();
+    let rows = &snapshot.days[0].nodes;
+    assert_eq!(rows.len(), 2);
+    let selected = rows
+        .iter()
+        .find(|row| row.node_id().is_some_and(|id| id.as_str() == "secondary"))
+        .unwrap();
+    assert_eq!(
+        (selected.upload, selected.download),
+        (first + second, first + second)
+    );
     rules.set_default(None).unwrap();
 
     let chained_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -368,7 +399,7 @@ async fn socks5_udp_associate_returns_command_not_supported_when_disabled() {
     task.await.unwrap();
 }
 
-async fn assert_http_round_trip(client_addr: std::net::SocketAddr) {
+async fn assert_http_round_trip(client_addr: std::net::SocketAddr) -> u64 {
     let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = destination.local_addr().unwrap();
     let echo = tokio::spawn(async move {
@@ -400,6 +431,7 @@ async fn assert_http_round_trip(client_addr: std::net::SocketAddr) {
         .await
         .unwrap()
         .unwrap();
+    (request.len() + later.len()) as u64
 }
 
 async fn assert_udp_round_trip(

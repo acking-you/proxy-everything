@@ -53,9 +53,31 @@ pub async fn start_proxy<
     client_writer: ClientWriter,
     server_writer: ServerWriter,
 ) -> Result<()> {
+    start_proxy_observed(
+        host,
+        client_codec,
+        server_codec,
+        client_writer,
+        server_writer,
+        |_| {},
+        |_| {},
+    )
+    .await
+}
+
+/// Like `start_proxy`, reporting cumulative plaintext bytes after each successful write.
+pub async fn start_proxy_observed(
+    host: impl AsRef<str>,
+    client_codec: impl MyAsyncCodecReader + Send + Unpin,
+    server_codec: impl MyAsyncCodecReader + Send + Unpin,
+    client_writer: impl MyAsyncWriteExt + Send + Unpin,
+    server_writer: impl MyAsyncWriteExt + Send + Unpin,
+    uploaded: impl FnMut(u64) + Send,
+    downloaded: impl FnMut(u64) + Send,
+) -> Result<()> {
     let (bytes_up, bytes_down) = relay_bidirectional(
-        codec::copy(client_codec, server_writer),
-        codec::copy(server_codec, client_writer),
+        codec::copy_with_observer(client_codec, server_writer, uploaded),
+        codec::copy_with_observer(server_codec, client_writer, downloaded),
     )
     .await?;
     tracing::info!(

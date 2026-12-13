@@ -15,12 +15,18 @@ use super::{Forwarder, ProxySnafu, Result, TcpAsyncReader, TcpAsyncWriter, Trans
 /// One bounded, sequential ICMP Echo flow over the configured native proxy.
 pub struct EchoForwarder {
     local: TcpStream,
+    meter: Option<proxy_usage::Meter>,
     reader: FrameReader<TcpAsyncReader>,
     writer: FrameWriter<TcpAsyncWriter>,
 }
 
 impl EchoForwarder {
-    pub(super) async fn connect(mut local: TcpStream, host: &str, ipv6: bool) -> Result<Self> {
+    pub(super) async fn connect(
+        mut local: TcpStream,
+        host: &str,
+        ipv6: bool,
+        usage: super::usage::HistoryRef<'_>,
+    ) -> Result<Self> {
         let endpoint = runtime::server_endpoint();
         let (remote, key) = proxy_core::session::NativeSession::connect(
             host,
@@ -42,6 +48,7 @@ impl EchoForwarder {
             .context(ProxySnafu { uri: "ICMP Echo" })?;
         Ok(Self {
             local,
+            meter: super::usage::meter(usage, &endpoint.host, endpoint.port),
             reader: FrameReader::new(
                 AsyncReader::new(reader),
                 key.as_deref(),
@@ -68,6 +75,9 @@ impl Forwarder for EchoForwarder {
                     .map_err(io_error)?;
                 self.writer.prepare()?.extend_from_slice(&request);
                 self.writer.send().await?;
+                if let Some(meter) = &mut self.meter {
+                    meter.record(request.len() as u64, 0);
+                }
                 let reply = self
                     .reader
                     .read()
@@ -80,7 +90,11 @@ impl Forwarder for EchoForwarder {
                     })?;
                 tun2proxy::icmp::write_packet(&mut self.local, reply)
                     .await
-                    .map_err(io_error)
+                    .map_err(io_error)?;
+                if let Some(meter) = &mut self.meter {
+                    meter.record(0, reply.len() as u64);
+                }
+                Ok::<(), ProxyError>(())
             };
             match tokio::time::timeout(Duration::from_secs(20), exchange).await {
                 Ok(Err(error)) if error.is_expected_disconnect() => return Ok(()),

@@ -60,6 +60,7 @@ auth="Authorization: Bearer $CIPHERRELAY_CONTROLLER_TOKEN"
 curl --noproxy '*' -sS -H "$auth" "$base/v1/openapi.json"
 curl --noproxy '*' -sS -H "$auth" "$base/v1/nodes"
 curl --noproxy '*' -sS -H "$auth" "$base/v1/status"
+curl --noproxy '*' -sS -H "$auth" "$base/v1/usage"
 curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \
   -d '{"node_id":"west","transport":"quic","close_existing":true}' "$base/v1/switch"
 ```
@@ -68,6 +69,7 @@ curl --noproxy '*' -sS -H "$auth" -H 'Content-Type: application/json' \
 | --- | --- |
 | `GET /v1/nodes` | `{"nodes":[{"id":"west","endpoints":[{"host":"west.example","port":1081,"transport":"tcp"},{"host":"west.example","port":10811,"transport":"quic"}]}]}` |
 | `GET /v1/status` | `{"running":true,"local_port":1080,"active":{"node_id":"west","endpoint":{"host":"west.example","port":1081,"transport":"tcp"}}}` |
+| `GET /v1/usage` | [Daily traffic by node](traffic-usage.md), including the running listener and up to 29 previous local dates. |
 | `POST /v1/switch` | The committed status object, in the same shape as `GET /v1/status`. |
 
 `running` describes the local listener. When stopped, `local_port` and

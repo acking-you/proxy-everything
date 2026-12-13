@@ -10,6 +10,7 @@ name = "http_proxy"
 crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
+proxy-usage.workspace = true
 tempfile.workspace = true
 snafu.workspace = true
 futures.workspace = true

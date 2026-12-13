@@ -669,16 +669,30 @@ async fn main() -> Result<()> {
     // Website rules live beside the profile. An external upstream carries
     // every connection to a third party, so it has no native route to choose.
     let profile = cli.config.clone().or_else(find_config);
-    let site_rules = if upstream_mode || (cli.local_only && profile.is_none()) {
+    let controller_port = if cli.local_only {
         None
+    } else {
+        cli.controller_port.or(config.controller_port)
+    };
+    let (site_rules, usage) = if upstream_mode || (cli.local_only && profile.is_none()) {
+        (None, None)
     } else {
         let profile = match profile {
             Some(profile) => profile,
             None => get_default_config_path()?,
         };
-        Some(Arc::new(SiteRules::open(
-            profile.with_added_extension("sites.json"),
-        )?))
+        let usage = controller_port.and_then(|_| {
+            proxy_usage::History::open_directory(profile.with_added_extension("usage-v1"))
+                .map(Arc::new)
+                .inspect_err(|error| tracing::warn!(%error, "traffic history unavailable"))
+                .ok()
+        });
+        (
+            Some(Arc::new(SiteRules::open(
+                profile.with_added_extension("sites.json"),
+            )?)),
+            usage,
+        )
     };
     let client_config = ClientRuntimeConfig {
         client: ClientConfig {
@@ -692,6 +706,7 @@ async fn main() -> Result<()> {
         process_bypass: None,
         packet_routing: None,
         site_rules: site_rules.clone(),
+        usage,
         drain: None,
     };
     let env_listen_host = std::env::var("LISTEN_HOST").ok();
@@ -707,11 +722,6 @@ async fn main() -> Result<()> {
             } else {
                 "0.0.0.0"
             })
-    };
-    let controller_port = if cli.local_only {
-        None
-    } else {
-        cli.controller_port.or(config.controller_port)
     };
     let controller_rules = match (controller_port, site_rules) {
         (Some(_), None) => bail!("The local controller requires a native proxy upstream"),

@@ -100,10 +100,14 @@ graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
 
+Open **Usage** to compare daily uploads and downloads for the last 7 or 30
+days. Select a date for a breakdown by node or open one node's history.
+The app keeps 30 local calendar days of [traffic usage](docs/traffic-usage.md).
+
 **Agent access** on desktop and `http-proxy-cli --controller-port` expose the
-same opt-in loopback API for nodes, website rules, graphs and health checks.
+same opt-in loopback API for nodes, website rules, graphs, usage and health checks.
 See the [local REST controller](docs/local-controller.md) for curl and OpenAPI
-or [MCP](docs/mcp.md) for the 15 tools available to agents.
+or [MCP](docs/mcp.md) for the 16 tools available to agents.
 
 | Tool | Purpose |
 | --- | --- |

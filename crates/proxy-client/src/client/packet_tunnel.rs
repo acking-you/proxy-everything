@@ -206,6 +206,7 @@ pub struct PacketTunnelRuntime {
     failure: Arc<Mutex<Option<String>>>,
     pub local_port: u16,
     routing: Option<Arc<super::packet_routing::PacketRouter>>,
+    usage: Option<Arc<proxy_usage::History>>,
 }
 
 impl PacketTunnelRuntime {
@@ -254,7 +255,14 @@ impl PacketTunnelRuntime {
         let routing = Arc::new(super::packet_routing::PacketRouter::new(
             config.reverse_geo,
         )?);
+        let usage = proxy_usage::History::open(&cache_dir)
+            .map(Arc::new)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "packet tunnel traffic history unavailable");
+            })
+            .ok();
         let client_config = ClientRuntimeConfig {
+            usage: usage.clone(),
             client: ClientConfig {
                 enable_auto_proxy: config.auto_proxy,
                 enable_udp: config.udp_enabled,
@@ -364,7 +372,14 @@ impl PacketTunnelRuntime {
             failure,
             local_port,
             routing: Some(routing),
+            usage,
         })
+    }
+
+    pub fn traffic_usage(&self, known_today: Option<&str>) -> Option<proxy_usage::Snapshot> {
+        self.usage
+            .as_ref()
+            .map(|history| history.snapshot_since(known_today))
     }
 
     pub fn routing_counters(&self) -> serde_json::Value {
@@ -445,6 +460,9 @@ impl Drop for PacketTunnelRuntime {
             });
             if stopped.is_err() {
                 tracing::warn!("packet tunnel tasks exceeded shutdown deadline");
+            }
+            if let Some(history) = self.usage.take() {
+                runtime.block_on(super::usage::flush(history));
             }
             runtime.block_on(proxy_core::quic::shutdown_clients());
             // Dropping the runtime aborts any remaining tracked network work.

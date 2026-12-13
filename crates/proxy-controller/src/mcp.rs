@@ -368,6 +368,13 @@ impl<H: Host> Tools<H> {
             .map_err(failure)
     }
 
+    /// Read the last 30 local days of proxy payload bytes by successful upstream.
+    /// Empty days are omitted. A null endpoint groups excess nodes.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn get_traffic_usage(&self) -> Result<Json<proxy_usage::Snapshot>, String> {
+        self.shared.host.usage().await.map(Json).map_err(failure)
+    }
+
     /// Read probe policy, graph flows, health and remaining time to the next probe.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn get_probe_scheduler(&self) -> Result<Json<SchedulerStatus>, String> {

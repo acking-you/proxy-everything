@@ -24,6 +24,7 @@ pub struct ServerConnection {
     pub need_proxy: bool,
     /// Optional session encryption key.
     pub msg_key: Option<Cow<'static, str>>,
+    pub(super) meter: Option<proxy_usage::Meter>,
 }
 
 /// Resolves server connection based on proxy rules.
@@ -51,6 +52,26 @@ pub async fn resolve_server_connection(
     upstream_proxy: Option<&ExternalProxyTarget>,
     honor_forced_direct: bool,
 ) -> Result<ServerConnection> {
+    resolve_with_usage(
+        host,
+        port,
+        #[cfg(feature = "auto-proxy")]
+        sender,
+        upstream_proxy,
+        honor_forced_direct,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn resolve_with_usage(
+    host: &str,
+    port: u16,
+    #[cfg(feature = "auto-proxy")] sender: Option<&RouteSelector>,
+    upstream_proxy: Option<&ExternalProxyTarget>,
+    honor_forced_direct: bool,
+    usage: super::usage::HistoryRef<'_>,
+) -> Result<ServerConnection> {
     use proxy_core::config::runtime;
 
     // Captured DNS uses this same listener, including independently started TUN
@@ -70,6 +91,7 @@ pub async fn resolve_server_connection(
             stream: get_tcp_stream(host, port, "[NOPROXY-FORCED] compiled-in direct host").await?,
             need_proxy: false,
             msg_key: None,
+            meter: None,
         });
     }
 
@@ -94,6 +116,7 @@ pub async fn resolve_server_connection(
             stream: stream.into(),
             need_proxy: true,
             msg_key: None,
+            meter: super::usage::meter(usage, &upstream_proxy.host, upstream_proxy.port),
         });
     }
 
@@ -118,6 +141,7 @@ pub async fn resolve_server_connection(
                     stream: stream.into(),
                     need_proxy: false,
                     msg_key: None,
+                    meter: None,
                 });
             }
             ProxyStatus::NoProxy(detail) => {
@@ -125,15 +149,24 @@ pub async fn resolve_server_connection(
                     stream: get_tcp_stream(host, port, detail).await?,
                     need_proxy: false,
                     msg_key: None,
+                    meter: None,
                 });
             }
             ProxyStatus::NeedSpecialProxy(proxy_server) => {
-                return connect_native(host, port, &proxy_server, server_endpoint.port).await;
+                return connect_native(host, port, &proxy_server, server_endpoint.port, usage)
+                    .await;
             }
         }
     }
 
-    connect_native(host, port, &server_endpoint.host, server_endpoint.port).await
+    connect_native(
+        host,
+        port,
+        &server_endpoint.host,
+        server_endpoint.port,
+        usage,
+    )
+    .await
 }
 
 // ============================================================================
@@ -312,10 +345,13 @@ pub(super) async fn connect_native(
     port: u16,
     node: &str,
     node_port: u16,
+    usage: super::usage::HistoryRef<'_>,
 ) -> Result<ServerConnection> {
     NativeSession::connect(host, port, node, node_port, ProxyTransport::Tcp)
         .await
-        .map(ServerConnection::from)
+        .map(|session| {
+            ServerConnection::native(session, super::usage::meter(usage, node, node_port))
+        })
         .with_context(|_| TransportSnafu {
             uri: get_uri(host, port),
         })
@@ -324,11 +360,17 @@ pub(super) async fn connect_native(
 pub(super) async fn connect_pinned(
     host: &str,
     port: u16,
-    node: &proxy_core::upstream::UpstreamAddress,
+    hop: &proxy_routing::Hop,
+    usage: super::usage::HistoryRef<'_>,
 ) -> Result<ServerConnection> {
-    NativeSession::connect_pinned(host, port, node, ProxyTransport::Tcp)
+    NativeSession::connect_pinned(host, port, &hop.endpoint, ProxyTransport::Tcp)
         .await
-        .map(ServerConnection::from)
+        .map(|session| {
+            ServerConnection::native(
+                session,
+                usage.map(|history| history.meter(hop.endpoint.clone(), Some(hop.node_id.clone()))),
+            )
+        })
         .with_context(|_| TransportSnafu {
             uri: get_uri(host, port),
         })
@@ -336,11 +378,18 @@ pub(super) async fn connect_pinned(
 
 impl From<NativeSession> for ServerConnection {
     fn from(session: NativeSession) -> Self {
+        Self::native(session, None)
+    }
+}
+
+impl ServerConnection {
+    fn native(session: NativeSession, meter: Option<proxy_usage::Meter>) -> Self {
         let (stream, msg_key) = session.into_parts();
         Self {
             stream,
             need_proxy: true,
             msg_key,
+            meter,
         }
     }
 }

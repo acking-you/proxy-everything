@@ -11,6 +11,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 proxy-core.workspace = true
 proxy-routing = { workspace = true, features = ["schema"] }
+proxy-usage = { workspace = true, features = ["schema"] }
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true

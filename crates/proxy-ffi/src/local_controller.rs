@@ -98,6 +98,7 @@ struct Service {
 static SERVICE: Mutex<Option<Service>> = Mutex::const_new(None);
 
 struct DartHost {
+    directory: PathBuf,
     calls: mpsc::Sender<Pending>,
 }
 
@@ -121,6 +122,20 @@ impl Host for DartHost {
         self.ask::<Nodes>(Call::Nodes)
             .await
             .map(|nodes| nodes.nodes)
+    }
+
+    async fn usage(&self) -> Result<proxy_usage::Snapshot, ApiError> {
+        let directory = self.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::usage::open(&directory)
+                .map(|history| history.snapshot())
+                .map_err(|error| {
+                    tracing::warn!(%error, "cannot read local traffic history");
+                    ApiError::Unavailable
+                })
+        })
+        .await
+        .map_err(|_| ApiError::Unavailable)?
     }
 
     async fn status(&self) -> Result<Status, ApiError> {
@@ -163,7 +178,16 @@ async fn start(port: u16, token: String, directory: &std::path::Path) -> Result<
     let token = Token::try_from(token)?;
     let rules = crate::site_rules::open(directory)?;
     let (calls, queue) = mpsc::channel(PENDING_CALLS);
-    let controller = Controller::bind(port, token, DartHost { calls }, rules).await?;
+    let controller = Controller::bind(
+        port,
+        token,
+        DartHost {
+            calls,
+            directory: directory.to_owned(),
+        },
+        rules,
+    )
+    .await?;
     let port = controller.local_addr().context(AddressSnafu)?.port();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);

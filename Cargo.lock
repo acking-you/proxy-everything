@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "galaxy-geometry"
-version = "0.10.1"
+version = "0.11.0"
 
 [[package]]
 name = "generator"
@@ -2904,7 +2904,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-client"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -2929,6 +2929,7 @@ dependencies = [
  "proxy-core",
  "proxy-routing",
  "proxy-server",
+ "proxy-usage",
  "reqwest",
  "serde",
  "serde_json",
@@ -2950,13 +2951,14 @@ dependencies = [
 
 [[package]]
 name = "proxy-controller"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
  "proxy-core",
  "proxy-routing",
+ "proxy-usage",
  "rmcp",
  "schemars",
  "serde",
@@ -2970,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-core"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3019,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-crypto"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "futures",
  "ring",
@@ -3028,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ffi"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3039,6 +3041,7 @@ dependencies = [
  "proxy-core",
  "proxy-ui-services",
  "proxy-updater",
+ "proxy-usage",
  "reqwest",
  "serde",
  "serde_json",
@@ -3053,7 +3056,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-metrics"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "parking_lot",
  "serde",
@@ -3061,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-nodes"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "parking_lot",
  "proxy-state",
@@ -3072,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-relay"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "parking_lot",
  "rand 0.10.3",
@@ -3084,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-route-policy"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "percent-encoding",
  "schemars",
@@ -3095,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-routing"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "futures",
@@ -3116,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-server"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3144,7 +3147,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-state"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "dirs",
  "tempfile",
@@ -3152,11 +3155,11 @@ dependencies = [
 
 [[package]]
 name = "proxy-timing-wheel"
-version = "0.10.1"
+version = "0.11.0"
 
 [[package]]
 name = "proxy-tui"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3170,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ui-services"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3195,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-updater"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3209,6 +3212,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "proxy-usage"
+version = "0.11.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "proxy-core",
+ "proxy-route-policy",
+ "proxy-state",
+ "schemars",
+ "serde",
+ "serde_json",
+ "snafu",
+ "tempfile",
 ]
 
 [[package]]

@@ -14,7 +14,7 @@ use proxy_core::relay::ExternalProxyTarget;
 use proxy_core::secure_transport::ProxyStream;
 use proxy_core::socks5::{
     DatagramSink, DatagramSource, NativeDatagramReader, NativeDatagramWriter, UdpRelayError,
-    relay_udp_association,
+    relay_udp_association_observed,
 };
 use snafu::ResultExt;
 use tokio::net::{TcpStream, UdpSocket};
@@ -93,6 +93,7 @@ pub struct UdpAssociation {
     upstream_reader: UpstreamReader,
     upstream_writer: UpstreamWriter,
     _upstream_guard: Option<DatagramRelayGuard>,
+    meter: Option<proxy_usage::Meter>,
 }
 
 impl UdpAssociation {
@@ -100,6 +101,7 @@ impl UdpAssociation {
         control_stream: TcpStream,
         requested_client: DatagramAddress,
         upstream_proxy: Option<&ExternalProxyTarget>,
+        usage: super::usage::HistoryRef<'_>,
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         direct_interface: Option<&super::process_bypass::DirectRoute>,
     ) -> Result<(Self, SocketAddr)> {
@@ -221,6 +223,13 @@ impl UdpAssociation {
                 upstream_reader,
                 upstream_writer,
                 _upstream_guard: upstream_guard,
+                meter: if direct {
+                    None
+                } else if let Some(proxy) = upstream_proxy {
+                    super::usage::meter(usage, &proxy.host, proxy.port)
+                } else {
+                    super::usage::meter(usage, &server_endpoint.host, server_endpoint.port)
+                },
             },
             relay_addr,
         ))
@@ -241,13 +250,18 @@ impl UdpAssociation {
     }
 
     async fn run(mut self) -> Result<()> {
-        let report = relay_udp_association(
+        let report = relay_udp_association_observed(
             &mut self.control_stream,
             &self.relay_socket,
             &mut self.client_endpoint,
             &mut self.upstream_reader,
             &mut self.upstream_writer,
             udp_association_idle_timeout(),
+            |up, down| {
+                if let Some(meter) = &mut self.meter {
+                    meter.record(up, down);
+                }
+            },
         )
         .await
         .map_err(|error| match error {

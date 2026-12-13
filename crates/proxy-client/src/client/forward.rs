@@ -1,9 +1,10 @@
 //! Static codec dispatch after route selection; no plaintext native policy.
 use std::borrow::Cow;
 
-use proxy_core::codec::{AsyncReader, AsyncWriter};
+use proxy_core::codec::{AsyncNormalCodec, AsyncReader, AsyncWriter};
 use proxy_core::secure_transport::ProxyStream;
-use proxy_core::{client_proxy_with_cryptor_codec, proxy_with_normal_codec};
+use proxy_core::{get_decryptor_codec, get_encryptor_codec, start_proxy_observed};
+use proxy_usage::Meter;
 use snafu::ResultExt;
 use tokio::io::{ReadHalf, WriteHalf};
 
@@ -16,6 +17,7 @@ pub struct ForwardContext {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) need_proxy: bool,
+    pub(super) meter: Option<Meter>,
     pub(super) msg_key: Option<Cow<'static, str>>,
 }
 
@@ -63,6 +65,7 @@ impl Forwarder for TcpForwardImpl {
             host,
             port,
             msg_key,
+            meter,
         } = context;
 
         tracing::debug!(
@@ -73,31 +76,54 @@ impl Forwarder for TcpForwardImpl {
         );
 
         // A missing legacy codec means a direct/external or already-v3 stream.
-        let result = match msg_key {
-            Some(key) => {
-                client_proxy_with_cryptor_codec(
-                    &host,
-                    &key,
-                    client_reader,
-                    server_reader,
-                    client_writer,
-                    server_writer,
-                )
-                .await
+        let result: proxy_core::Result<()> = async {
+            let uploaded = progress::<true>(meter.clone());
+            let downloaded = progress::<false>(meter);
+            match msg_key {
+                Some(key) => {
+                    start_proxy_observed(
+                        &host,
+                        get_encryptor_codec(&key, client_reader)?,
+                        get_decryptor_codec(&key, server_reader)?,
+                        client_writer,
+                        server_writer,
+                        uploaded,
+                        downloaded,
+                    )
+                    .await
+                }
+                None => {
+                    start_proxy_observed(
+                        &host,
+                        AsyncNormalCodec::new(client_reader),
+                        AsyncNormalCodec::new(server_reader),
+                        client_writer,
+                        server_writer,
+                        uploaded,
+                        downloaded,
+                    )
+                    .await
+                }
             }
-            None => {
-                proxy_with_normal_codec(
-                    &host,
-                    client_reader,
-                    server_reader,
-                    client_writer,
-                    server_writer,
-                )
-                .await
-            }
-        };
+        }
+        .await;
         result.with_context(|_| ProxySnafu {
             uri: get_uri(&host, port),
         })
+    }
+}
+
+fn progress<const UPLOAD: bool>(mut meter: Option<Meter>) -> impl FnMut(u64) {
+    let mut previous = 0;
+    move |total| {
+        if let Some(meter) = &mut meter {
+            let delta = total - previous;
+            previous = total;
+            if UPLOAD {
+                meter.record(delta, 0);
+            } else {
+                meter.record(0, delta);
+            }
+        }
     }
 }
