@@ -17,6 +17,7 @@ Traffic does not pass through all three proxies.
 3. Add a website rule when a host needs a different graph, a fixed node or
    a direct connection. For example, `*.example.org:443` covers
    `api.example.org:443`. The apex `example.org` needs its own rule.
+   Use `*media*` for any hostname containing `media`.
 4. Use **Test URL** to see the matched rule, skipped endpoints and next
    candidate without sending traffic, activating the graph or resolving DNS.
    Use **Scheduler** to check every node in an active graph or run an
@@ -235,14 +236,18 @@ and [MCP tools](mcp.md) read and update the same profile as the app.
 
 ## Storage and ownership
 
-The profile supports 256 rules, 64 graphs and a 1 MiB file. Graph IDs contain
-1–64 ASCII letters, digits, underscores or hyphens. `default` is reserved.
+A profile supports 1024 website rules by default. Change the persisted limit
+from the rule count in **Website rules** or through `PUT /v1/rules/limit`.
+The profile can hold up to 64 graphs. Graph IDs contain 1–64 ASCII letters,
+digits, underscores or hyphens. `default` is reserved.
 Names occupy at most 256 UTF-8 bytes. Per-node timeout is 100–10000 ms and
 defaults to 3000 ms. A referenced graph cannot be deleted.
 
-`proxy-route-policy` owns parsing and limits. `proxy-routing` validates and
-atomically replaces a profile before publishing its compiled rule order and
-pinned endpoints. Readers keep one snapshot throughout setup.
+`proxy-route-policy` owns site parsing and glob matching. `proxy-routing`
+validates the profile, streams it to an atomic replacement file and publishes
+the compiled rule order and pinned endpoints. Matching looks up exact hosts
+and subdomain suffixes before consulting other globs. Readers keep one
+snapshot throughout setup.
 `proxy-timing-wheel` has no runtime dependency. `proxy-controller` adapts the
 same store to HTTP and MCP. Flutter uses the existing off-thread `site_rules`
 operation. No new wire field, C entry point or ownership convention is needed.

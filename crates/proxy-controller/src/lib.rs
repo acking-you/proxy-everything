@@ -147,6 +147,12 @@ struct RuleRemoval {
     site: Site,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RuleLimit {
+    rule_limit: std::num::NonZeroU32,
+}
+
 /// Stable error kinds. Callers branch on the kind; the message says what to
 /// do. Causes stay in the local log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Snafu)]
@@ -169,12 +175,18 @@ pub enum ApiError {
     #[snafu(display("Check probe intervals, concurrency, jitter and idle window."))]
     InvalidPolicy,
     #[snafu(display(
-        "Use a domain, *.domain, IP address or http(s) URL with an optional port, and a direct, \
-         node or graph target."
+        "Use a domain, hostname glob such as *example*, IP address or HTTP(S) URL with an \
+         optional port, and a direct, node or graph target."
     ))]
     InvalidRule,
+    #[snafu(display("Use a whole number from 1 to 4294967295 for the website rule limit."))]
+    InvalidRuleLimit,
+    #[snafu(display("Raise the website rule limit or remove a rule before adding another."))]
+    RuleLimitReached,
+    #[snafu(display("Choose a limit at least as large as the number of saved rules."))]
+    RuleLimitBelowCount,
     #[snafu(display(
-        "Cannot save these website rules. Check the rule limit and local file permissions."
+        "Cannot open or save website rules. Check the profile files and permissions."
     ))]
     RuleStorage,
     #[snafu(display("Use a node ID from the node list."))]
@@ -197,10 +209,14 @@ impl ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NotFound | Self::UnknownNode | Self::UnknownGraph => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
-            Self::InvalidRequest | Self::InvalidRule | Self::InvalidGraph | Self::InvalidPolicy => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::InvalidRequest
+            | Self::InvalidRule
+            | Self::InvalidRuleLimit
+            | Self::InvalidGraph
+            | Self::InvalidPolicy => StatusCode::BAD_REQUEST,
             Self::RuleStorage
+            | Self::RuleLimitReached
+            | Self::RuleLimitBelowCount
             | Self::RouteInUse
             | Self::NotRunning
             | Self::Busy
@@ -227,6 +243,12 @@ impl From<RulesError> for ApiError {
             RulesError::Invalid {
                 source: InvalidRuleSet::InvalidPolicy,
             } => Self::InvalidPolicy,
+            RulesError::Invalid {
+                source: InvalidRuleSet::TooMany { .. },
+            } => Self::RuleLimitReached,
+            RulesError::Invalid {
+                source: InvalidRuleSet::LimitBelowCount { .. },
+            } => Self::RuleLimitBelowCount,
             RulesError::Read { .. }
             | RulesError::TooLarge { .. }
             | RulesError::Decode { .. }
@@ -374,6 +396,8 @@ enum Route {
     Rules,
     SetRule,
     RemoveRule,
+    RuleLimit,
+    SetRuleLimit,
     Graphs,
     PauseGraphs,
     SetGraph,
@@ -426,6 +450,10 @@ impl Route {
                     (Method::DELETE, Self::DeleteGraph),
                 ]
             }
+            "/v1/rules/limit" => &[
+                (Method::GET, Self::RuleLimit),
+                (Method::PUT, Self::SetRuleLimit),
+            ],
             "/v1/rules" => &[
                 (Method::GET, Self::Rules),
                 (Method::PUT, Self::SetRule),
@@ -564,6 +592,15 @@ impl<H: Host> Shared<H> {
                 encode(&self.events(limit)?)
             }
             Route::Rules => encode(&*self.rules.snapshot()),
+            Route::RuleLimit => encode(&RuleLimit {
+                rule_limit: self.rules.snapshot().rule_limit(),
+            }),
+            Route::SetRuleLimit => {
+                let input: RuleLimit = read_json(request, ApiError::InvalidRuleLimit).await?;
+                self.edit_rules(move |rules| rules.set_rule_limit(input.rule_limit))
+                    .await?;
+                encode(&input)
+            }
             Route::SetRule => {
                 let RuleInput {
                     previous,

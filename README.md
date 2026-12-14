@@ -100,6 +100,10 @@ graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
 
+Website rules support hostname globs such as `*media*` and subdomain
+rules such as `*.example.org`. Each profile starts with a 1024-rule limit.
+Change it from the rule count in **Website rules** or via `PUT /v1/rules/limit`.
+
 Open **Usage** to compare daily uploads and downloads for the last 7 or 30
 days. Select a date for a breakdown by node or open one node's history.
 The app keeps 30 local calendar days of [traffic usage](docs/traffic-usage.md).

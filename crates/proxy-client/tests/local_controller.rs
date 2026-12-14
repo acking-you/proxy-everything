@@ -194,6 +194,24 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     next.read_exact(&mut greeting).await.unwrap();
     assert_eq!(greeting, [5, 0]);
 
+    let limit_url = format!("{base}/v1/rules/limit");
+    let read_limit = || http.get(&limit_url).bearer_auth(token).send();
+    let set_limit = |limit: u32| {
+        http.put(&limit_url)
+            .bearer_auth(token)
+            .json(&json!({"rule_limit": limit}))
+            .send()
+    };
+    let current = read_limit().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(current["rule_limit"], 1024);
+    let invalid_limit = set_limit(0).await.unwrap();
+    assert_eq!(invalid_limit.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_limit.json::<Value>().await.unwrap()["error"]["kind"],
+        "invalid_rule_limit"
+    );
+    set_limit(1).await.unwrap().error_for_status().unwrap();
+
     // Both upstreams are unreachable, so only a direct rule reaches this echo.
     let echo = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -210,7 +228,7 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
             .json(&body)
             .send()
     };
-    let site = format!("127.0.0.1:{echo_port}");
+    let site = format!("*calho*:{echo_port}");
     let unknown = rules(
         reqwest::Method::PUT,
         json!({"site": site, "target": {"action":"node","node_id":"missing","transport":"tcp"}}),
@@ -230,10 +248,50 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     .await
     .unwrap();
     assert_eq!(saved["rules"][0]["site"], site);
+    assert_eq!(saved["rule_limit"], 1);
+    let extra = json!({"site":"unmatched.example", "target":{"action":"direct"}});
+    let full = rules(reqwest::Method::PUT, extra.clone()).await.unwrap();
+    assert_eq!(full.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        full.json::<Value>().await.unwrap()["error"]["kind"],
+        "rule_limit_reached"
+    );
+    let raised = set_limit(2048)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(raised["rule_limit"], 2048);
+    rules(reqwest::Method::PUT, extra)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let too_low = set_limit(1).await.unwrap();
+    assert_eq!(too_low.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        too_low.json::<Value>().await.unwrap()["error"]["kind"],
+        "rule_limit_below_count"
+    );
+    let reloaded =
+        proxy_client::site_rules::SiteRules::open(config.path().with_added_extension("sites.json"))
+            .unwrap();
+    assert_eq!(reloaded.snapshot().rule_limit().get(), 2048);
+    assert_eq!(reloaded.snapshot().rules().len(), 2);
+    rules(
+        reqwest::Method::DELETE,
+        json!({"site": "unmatched.example"}),
+    )
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+
     let mut routed = TcpStream::connect(proxy).await.unwrap();
     routed.write_all(&[5, 1, 0]).await.unwrap();
     routed.read_exact(&mut greeting).await.unwrap();
-    let mut connect = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    let mut connect = b"\x05\x01\x00\x03\x09LocalHost".to_vec();
     connect.extend_from_slice(&echo_port.to_be_bytes());
     routed.write_all(&connect).await.unwrap();
     let mut reply = [0; 10];
@@ -365,6 +423,7 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
     );
     let state = answer(call(5, "get_proxy_state", json!({})).await.unwrap()).await;
     let state = &state["structuredContent"];
+    assert_eq!(state["website_rule_limit"], 2048);
     assert_eq!(state["active"]["node_id"], "second");
     assert!(state["nodes"].as_array().unwrap().len() >= 2);
     let reset = answer(

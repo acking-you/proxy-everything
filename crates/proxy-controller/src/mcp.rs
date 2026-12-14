@@ -31,9 +31,10 @@ const INSTRUCTIONS: &str =
      listener, the ordinary upstream, the default graph, available nodes and website rules. \
      switch_node changes the ordinary upstream. set_route_graphs_paused can route graph \
      destinations through it without deleting bindings. set_website_rule sends one website \
-     directly, through a node or through a saved route graph. list_route_graphs and resolve_route \
-     explain new connections. get_probe_scheduler shows health checks. Changes apply to new \
-     connections. Only switch_node can also close open ones.";
+     directly, through a node or through a saved route graph. Website host patterns use * as a \
+     glob, for example *media*. list_route_graphs and resolve_route explain new connections. \
+     get_probe_scheduler shows health checks. Changes apply to new connections. Only switch_node \
+     can also close open ones.";
 
 pub(super) type Service<H> = StreamableHttpService<Tools<H>, NeverSessionManager>;
 
@@ -119,7 +120,7 @@ pub(super) enum RuleRoute {
 
 #[derive(Serialize, JsonSchema)]
 pub(super) struct WebsiteRule {
-    /// Canonical form: `[*.]host[:port]`.
+    /// Canonical hostname, hostname glob, or IP address with an optional port.
     site: String,
     route: RuleRoute,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,7 +149,9 @@ pub(super) struct ProxyState {
     /// Selectable nodes, when requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     nodes: Option<Vec<NodeEntry>>,
-    /// Saved website rules, sorted by site.
+    /// Maximum number of website rules in this profile. Change it through REST at /v1/rules/limit.
+    website_rule_limit: u32,
+    /// Saved website rules, sorted by match class and site.
     website_rules: Vec<WebsiteRule>,
 }
 
@@ -177,6 +180,7 @@ impl ProxyState {
                     })
                     .collect()
             }),
+            website_rule_limit: rules.rule_limit().get(),
             website_rules: rules
                 .rules()
                 .iter()
@@ -245,9 +249,8 @@ pub(super) enum Route {
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct RuleRequest {
-    /// `example.com`, or `*.example.com` for every subdomain but not the
-    /// domain itself, either optionally with `:port`; an IP address; or an
-    /// http(s) URL, whose host and effective port are kept.
+    /// A host, `*.example.com` for subdomains, or a glob such as `*media*`.
+    /// Use `:port` to restrict the match. HTTP(S) URLs keep their host and effective port.
     site: String,
     route: Route,
     /// Previous site when atomically renaming a saved rule.
@@ -478,8 +481,9 @@ impl<H: Host> Tools<H> {
     }
 
     /// Route one website directly, through a node or graph, or back to the
-    /// default route. The most specific rule wins: an exact host beats
-    /// *.domain, and a rule with a port beats one without. Saved rules persist.
+    /// default route. Exact hosts win over subdomain rules, followed by other
+    /// globs. Within a class, more literal text wins, then a port qualifier.
+    /// Remaining glob ties use alphabetical order. Saved rules persist.
     #[tool(annotations(destructive_hint = false, open_world_hint = false))]
     async fn set_website_rule(
         &self,

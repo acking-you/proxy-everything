@@ -4,7 +4,8 @@
 //! outbound connection, so an edit affects later connections only.
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,15 +28,16 @@ use runtime::{Profile, Runtime};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
 
-/// Most rules one profile holds.
-pub const MAX_RULES: usize = 256;
-/// A rules file is refused before decoding when it is larger than this.
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Limit used by new profiles and files without an explicit setting.
+pub const DEFAULT_RULE_LIMIT: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
-const _: () = assert!(
-    MAX_FILE_BYTES as usize >= MAX_RULES * 1024,
-    "a full rule set, at under 1 KiB per rule, must fit in the file limit",
-);
+// Allow space for graphs and older file metadata, plus escaped JSON for every
+// configured slot. Large profiles can grow by raising their own limit.
+const PROFILE_OVERHEAD: u64 = 4 * 1024 * 1024;
+
+fn profile_budget(limit: NonZeroU32) -> u64 {
+    PROFILE_OVERHEAD + u64::from(limit.get()) * 4096
+}
 
 /// What a matching connection does instead of following the default route.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -95,10 +97,10 @@ pub const MAX_GRAPHS: usize = 64;
 pub const MAX_HOPS: usize = 8;
 
 /// Website matches and referenced graphs are published as one immutable version.
-/// Profiles containing only the original rules retain their JSON shape.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawRuleSet")]
 pub struct RuleSet {
+    rule_limit: NonZeroU32,
     rules: Vec<Rule>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     graphs: Vec<Graph>,
@@ -109,28 +111,54 @@ pub struct RuleSet {
     #[serde(skip_serializing_if = "ProbePolicy::is_default")]
     scheduler: ProbePolicy,
     #[serde(skip)]
-    priority: Vec<usize>,
+    globs: Vec<usize>,
     // Persist forward-compatible file metadata without exposing it through APIs.
     #[serde(skip)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+impl Default for RuleSet {
+    fn default() -> Self {
+        Self {
+            rule_limit: DEFAULT_RULE_LIMIT,
+            rules: Vec::new(),
+            graphs: Vec::new(),
+            default_graph: None,
+            graphs_paused: false,
+            scheduler: ProbePolicy::default(),
+            globs: Vec::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct RawRuleSet {
+    #[serde(default = "default_rule_limit")]
+    rule_limit: NonZeroU32,
+    #[serde(default)]
     rules: Vec<Rule>,
+    #[serde(default)]
     graphs: Vec<Graph>,
     default_graph: Option<GraphId>,
+    #[serde(default)]
     graphs_paused: bool,
+    #[serde(default)]
     scheduler: ProbePolicy,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+const fn default_rule_limit() -> NonZeroU32 {
+    DEFAULT_RULE_LIMIT
+}
+
 #[derive(Debug, Snafu)]
 pub enum InvalidRuleSet {
-    #[snafu(display("A profile holds at most {MAX_RULES} website rules"))]
-    TooMany,
+    #[snafu(display("This profile has reached its limit of {limit} website rules"))]
+    TooMany { limit: NonZeroU32 },
+    #[snafu(display("The requested rule limit of {limit} is below the {count} saved rules"))]
+    LimitBelowCount { limit: NonZeroU32, count: usize },
     #[snafu(display("{site} has more than one rule"))]
     Duplicate { site: Site },
     #[snafu(display("Invalid graph, duplicate endpoint, or route limit exceeded"))]
@@ -148,7 +176,8 @@ impl TryFrom<RawRuleSet> for RuleSet {
 
     fn try_from(
         RawRuleSet {
-            mut rules,
+            rule_limit,
+            rules,
             graphs,
             default_graph,
             graphs_paused,
@@ -156,26 +185,28 @@ impl TryFrom<RawRuleSet> for RuleSet {
             extra,
         }: RawRuleSet,
     ) -> Result<Self, InvalidRuleSet> {
-        if rules.len() > MAX_RULES {
-            return TooManySnafu.fail();
-        }
-        rules.sort_by(|a, b| a.site.cmp(&b.site));
-        if let Some(pair) = rules.windows(2).find(|pair| pair[0].site == pair[1].site) {
-            return DuplicateSnafu {
-                site: pair[0].site.clone(),
-            }
-            .fail();
-        }
         let mut profile = Self {
+            rule_limit,
             rules,
             graphs,
             default_graph,
             graphs_paused,
             scheduler,
             extra,
-            priority: vec![],
+            globs: Vec::new(),
         };
         profile.validate()?;
+        profile.rules.sort_unstable_by(|a, b| a.site.cmp(&b.site));
+        if let Some(pair) = profile
+            .rules
+            .windows(2)
+            .find(|pair| pair[0].site == pair[1].site)
+        {
+            return DuplicateSnafu {
+                site: pair[0].site.clone(),
+            }
+            .fail();
+        }
         profile.compile();
         Ok(profile)
     }
@@ -210,6 +241,13 @@ impl RuleSet {
     }
 
     fn validate(&self) -> Result<(), InvalidRuleSet> {
+        if self.rules.len() > self.rule_limit.get() as usize {
+            return LimitBelowCountSnafu {
+                limit: self.rule_limit,
+                count: self.rules.len(),
+            }
+            .fail();
+        }
         if !self.scheduler.is_valid() {
             return InvalidPolicySnafu.fail();
         }
@@ -260,9 +298,19 @@ impl RuleSet {
     }
 
     fn compile(&mut self) {
-        self.priority = (0..self.rules.len()).collect();
-        self.priority
-            .sort_unstable_by_key(|&i| std::cmp::Reverse(self.rules[i].site.specificity()));
+        let first_glob = self
+            .rules
+            .partition_point(|rule| rule.site.key().0 < SiteKind::Glob);
+        self.globs.clear();
+        self.globs.extend(first_glob..self.rules.len());
+        self.globs.sort_unstable_by_key(|&i| {
+            let site = &self.rules[i].site;
+            (std::cmp::Reverse(site.glob_specificity()), site.key().1, i)
+        });
+    }
+
+    pub fn rule_limit(&self) -> NonZeroU32 {
+        self.rule_limit
     }
 
     pub fn rules(&self) -> &[Rule] {
@@ -281,16 +329,50 @@ impl RuleSet {
             return None;
         }
         let host = normalize_host(host)?;
-        self.priority
-            .iter()
-            .map(|&i| &self.rules[i])
-            .find(|rule| rule.site.matches(&host, port))
+        self.find_host(SiteKind::Exact, &host, port)
+            .or_else(|| {
+                // Start with the longest suffix, after the first label.
+                host.match_indices('.').find_map(|(dot, _)| {
+                    let suffix = host.get(dot + 1..)?;
+                    self.find_host(SiteKind::Subdomains, suffix, port)
+                })
+            })
+            .or_else(|| {
+                if self.globs.is_empty() || !is_glob_host(&host) {
+                    return None;
+                }
+                let mut unicode = None;
+                self.globs.iter().map(|&i| &self.rules[i]).find(|rule| {
+                    let host = if rule.site.key().0 == SiteKind::UnicodeGlob {
+                        unicode.get_or_insert_with(|| unicode_glob_host(&host))
+                    } else {
+                        &host
+                    };
+                    rule.site.matches_glob(host, port)
+                })
+            })
+    }
+
+    fn find_host(&self, kind: SiteKind, host: &str, port: u16) -> Option<&Rule> {
+        [Some(port), None].into_iter().find_map(|p| {
+            let key = (kind, host, p);
+            let index = self
+                .rules
+                .binary_search_by(|rule| rule.site.key().cmp(&key))
+                .ok()?;
+            self.rules.get(index)
+        })
     }
 
     fn set(&mut self, rule: Rule) -> Result<(), InvalidRuleSet> {
         match self.rules.binary_search_by(|r| r.site.cmp(&rule.site)) {
             Ok(index) => self.rules[index] = rule,
-            Err(_) if self.rules.len() >= MAX_RULES => return TooManySnafu.fail(),
+            Err(_) if self.rules.len() >= self.rule_limit.get() as usize => {
+                return TooManySnafu {
+                    limit: self.rule_limit,
+                }
+                .fail();
+            }
             Err(index) => self.rules.insert(index, rule),
         }
         self.compile();
@@ -307,7 +389,7 @@ impl RuleSet {
 pub enum RulesError {
     #[snafu(display("Could not read website rules from {}", path.display()))]
     Read { path: PathBuf, source: io::Error },
-    #[snafu(display("{} exceeds the website rules size limit", path.display()))]
+    #[snafu(display("{} exceeds the file budget for its website rule limit", path.display()))]
     TooLarge { path: PathBuf },
     #[snafu(display("Website rules in {} are malformed", path.display()))]
     Decode {
@@ -379,6 +461,14 @@ impl SiteRules {
     pub fn remove(&self, site: &Site) -> Result<Arc<RuleSet>, RulesError> {
         self.edit(|rules| {
             rules.remove(site);
+            Ok(())
+        })
+    }
+
+    /// Persist the new capacity without changing any saved rules.
+    pub fn set_rule_limit(&self, limit: NonZeroU32) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit(|config| {
+            config.rule_limit = limit;
             Ok(())
         })
     }
@@ -497,17 +587,43 @@ impl SiteRules {
 
 fn read(path: &Path) -> Result<RuleSet, RulesError> {
     let file = match fs::File::open(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(RuleSet::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RuleSet::default());
+        }
         opened => opened.context(ReadSnafu { path })?,
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context(ReadSnafu { path })?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return TooLargeSnafu { path }.fail();
+    let length = file.metadata().context(ReadSnafu { path })?.len();
+    let mut reader = BufReader::new(file.take(length));
+    if length > PROFILE_OVERHEAD {
+        // Skip the arrays without allocating their contents. JSON field order
+        // is arbitrary, including in profiles edited outside the app.
+        #[derive(Deserialize)]
+        struct Capacity {
+            #[serde(default = "default_rule_limit")]
+            rule_limit: NonZeroU32,
+        }
+        let capacity: Capacity =
+            serde_json::from_reader(&mut reader).context(DecodeSnafu { path })?;
+        if length > profile_budget(capacity.rule_limit) {
+            return TooLargeSnafu { path }.fail();
+        }
+        let mut source = reader.into_inner().into_inner();
+        source.rewind().context(ReadSnafu { path })?;
+        reader = BufReader::new(source.take(length));
     }
-    serde_json::from_slice(&bytes).context(DecodeSnafu { path })
+    serde_json::from_reader(reader).map_err(|error| {
+        if error.is_io() {
+            RulesError::Read {
+                path: path.to_owned(),
+                source: io::Error::from(error),
+            }
+        } else {
+            RulesError::Decode {
+                path: path.to_owned(),
+                source: error,
+            }
+        }
+    })
 }
 
 fn write(path: &Path, rules: &RuleSet) -> Result<(), RulesError> {
@@ -518,17 +634,24 @@ fn write(path: &Path, rules: &RuleSet) -> Result<(), RulesError> {
         #[serde(flatten)]
         extra: &'a serde_json::Map<String, serde_json::Value>,
     }
-    let mut bytes = serde_json::to_vec_pretty(&Stored {
-        config: rules,
-        extra: &rules.extra,
+    proxy_state::replace_with(path, |file| {
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(
+            &mut writer,
+            &Stored {
+                config: rules,
+                extra: &rules.extra,
+            },
+        )
+        .map_err(io::Error::from)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        if writer.get_ref().metadata()?.len() > profile_budget(rules.rule_limit) {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(())
     })
-    .map_err(io::Error::from)
-    .context(WriteSnafu { path })?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return TooLargeSnafu { path }.fail();
-    }
-    proxy_state::replace(path, &bytes).context(WriteSnafu { path })
+    .context(WriteSnafu { path })
 }
 
 #[cfg(test)]
@@ -749,6 +872,81 @@ mod tests {
     }
 
     #[test]
+    fn globs_use_the_same_priority_for_connections_and_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SiteRules::open(dir.path().join("rules.json")).unwrap();
+        let cases = [
+            "*play*",
+            "*play*:443",
+            "*player*",
+            "*lyer*",
+            "*play*cdn*",
+            "https://*bücher*/library",
+            "*.example.org",
+            "player.cdn.example.org",
+        ];
+        for pattern in cases {
+            store
+                .set(Rule {
+                    site: site(pattern),
+                    target: Target::Direct,
+                })
+                .unwrap();
+        }
+        for (destination, expected) in [
+            ("player.cdn.example.org", "player.cdn.example.org"),
+            ("other-play.cdn.example.org", "*.example.org"),
+            ("https://Mobile.Play.CDN.net./file", "*play*cdn*"),
+            ("https://PLAYER.net", "*player*"),
+            ("https://replay.net", "*play*:443"),
+            ("http://replay.net", "*play*"),
+            ("play-lyer.net:8080", "*lyer*"),
+            ("https://bücher.example", "*bücher*:443"),
+            ("https://xn--bcher-kva.example", "*bücher*:443"),
+        ] {
+            let concrete = site(destination);
+            let (host, port) = concrete.destination().unwrap();
+            assert!(matches!(store.decide(host, port), Decision::Direct));
+            assert_eq!(
+                store
+                    .preview(&concrete)
+                    .unwrap()
+                    .matched_rule
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+        for destination in [
+            "http://cdn-play.net:53",
+            "example.org",
+            "https://unmatched.test",
+        ] {
+            assert!(
+                store
+                    .preview(&site(destination))
+                    .unwrap()
+                    .matched_rule
+                    .is_none()
+            );
+        }
+        assert!(store.preview(&site("*play*")).is_err());
+        assert_eq!(
+            SiteRules::open(store.path().to_owned()).unwrap().snapshot(),
+            store.snapshot()
+        );
+        store
+            .set(Rule {
+                site: site("*"),
+                target: Target::Direct,
+            })
+            .unwrap();
+        assert_eq!(store.resolve("plain.example", 443), Some(Target::Direct));
+        assert_eq!(store.resolve("127.0.0.1", 443), None);
+        assert_eq!(store.resolve("::1", 443), None);
+    }
+
+    #[test]
     fn edits_replace_the_file_and_survive_reopening() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("profile").join("rules.json");
@@ -780,25 +978,31 @@ mod tests {
     }
 
     #[test]
-    fn replacing_a_rule_renames_its_site_atomically_at_the_limit() {
+    fn a_full_profile_can_rename_and_raise_its_limit_across_restarts() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("rules.json");
-        let rules = (0..MAX_RULES)
+        let capacity = DEFAULT_RULE_LIMIT.get() as usize;
+        // Valid IDs that require JSON escaping exercise files over the old 1 MiB cap.
+        let target = node(&format!("node{}", "\u{1}".repeat(200)), "node.example:1081");
+        let rules = (0..capacity)
             .map(|index| Rule {
                 site: site(&format!("host-{index}.example.com")),
-                target: Target::Direct,
+                target: target.clone(),
             })
             .collect::<Vec<_>>();
         fs::write(&path, serde_json::json!({"rules": rules}).to_string()).unwrap();
-        let store = SiteRules::open(path).unwrap();
+        let store = SiteRules::open(path.clone()).unwrap();
+        assert_eq!(store.snapshot().rule_limit(), DEFAULT_RULE_LIMIT);
+        assert!(fs::metadata(&path).unwrap().len() > 1024 * 1024);
+        let overflow = Rule {
+            site: site("overflow.example.com"),
+            target: Target::Direct,
+        };
         assert!(matches!(
-            store.set(Rule {
-                site: site("overflow.example.com"),
-                target: Target::Direct,
-            }),
+            store.set(overflow.clone()),
             Err(RulesError::Invalid {
-                source: InvalidRuleSet::TooMany
-            })
+                source: InvalidRuleSet::TooMany { limit }
+            }) if limit == DEFAULT_RULE_LIMIT
         ));
         let previous = site("host-0.example.com");
         store
@@ -810,12 +1014,25 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(store.snapshot().rules().len(), MAX_RULES);
+        assert_eq!(store.snapshot().rules().len(), capacity);
         assert!(store.resolve("host-0.example.com", 443).is_none());
         assert_eq!(
             store.resolve("sub.host-0.example.com", 443),
             Some(Target::Direct)
         );
+        let raised = NonZeroU32::new(2048).unwrap();
+        store.set_rule_limit(raised).unwrap();
+        store.set(overflow).unwrap();
+        assert!(matches!(
+            store.set_rule_limit(DEFAULT_RULE_LIMIT),
+            Err(RulesError::Invalid {
+                source: InvalidRuleSet::LimitBelowCount { count, .. },
+            }) if count == capacity + 1
+        ));
+        let reloaded = SiteRules::open(path).unwrap().snapshot();
+        assert_eq!(reloaded.rule_limit(), raised);
+        assert_eq!(reloaded.rules().len(), capacity + 1);
+        assert_eq!(reloaded, store.snapshot());
     }
 
     #[test]
@@ -846,6 +1063,25 @@ mod tests {
             SiteRules::open(path.clone()),
             Err(RulesError::Decode { .. })
         ));
+        let padding = " ".repeat(profile_budget(NonZeroU32::MIN) as usize);
+        fs::write(&path, format!(r#"{{"rules":[],"rule_limit":1}}{padding}"#)).unwrap();
+        assert!(matches!(
+            SiteRules::open(path.clone()),
+            Err(RulesError::TooLarge { .. })
+        ));
+        fs::write(
+            &path,
+            format!(r#"{{"rules":[],"rule_limit":4096}}{padding}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            SiteRules::open(path.clone())
+                .unwrap()
+                .snapshot()
+                .rule_limit()
+                .get(),
+            4096
+        );
         let rule = r#"{"site":"example.com","target":{"action":"direct"}}"#;
         for invalid in [
             format!(r#"{{"rules":[{rule},{rule}]}}"#),

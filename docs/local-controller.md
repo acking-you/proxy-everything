@@ -94,10 +94,10 @@ with a fresh status read before issuing another mutation.
 
 | HTTP | Kinds |
 | --- | --- |
-| 400 | `invalid_request`, `invalid_rule`, `invalid_graph`, `invalid_policy` |
+| 400 | `invalid_request`, `invalid_rule`, `invalid_rule_limit`, `invalid_graph`, `invalid_policy` |
 | 401 | `unauthorized` |
 | 404 / 405 | `unknown_node`, `unknown_graph`, `not_found` / `method_not_allowed` |
-| 409 | `not_running`, `busy`, `switch_failed`, `route_in_use`, `rule_storage` |
+| 409 | `not_running`, `busy`, `switch_failed`, `route_in_use`, `rule_limit_reached`, `rule_limit_below_count`, `rule_storage` |
 | 422 / 503 | `unsupported_transport` / `unavailable` |
 
 ## Website rules
@@ -114,11 +114,18 @@ the global selection and established tunnels alone. A connection to a selected
 node that fails reports a forwarding failure.
 
 - `example.com` matches the exact domain on any port.
-- `*.example.com` matches children at any depth. Add a separate entry for the apex.
+- `*.example.com` matches subdomains at any depth. Add a separate entry for the apex.
+- `*media*` matches hostnames containing `media`. Use `media*`, `*media.example`
+  or `cdn*media*.example` for prefixes, suffixes or multiple pieces. Each `*`
+  in a glob matches zero or more characters, including dots. Matching ignores
+  host case and trailing dots. A Unicode pattern such as `*bücher*` also
+  matches the equivalent Punycode hostname. IP addresses use exact rules.
 - `api.example.com:443` limits a rule to that port. Pasting an HTTP(S) URL
   keeps the domain and effective port. Paths and queries are discarded.
-- Exact hosts take precedence over wildcard suffixes. Among suffixes the
-  longest wins. A port-qualified rule wins over an otherwise identical one.
+- Exact hosts win first, then `*.example.com`-style subdomain rules, then
+  other globs. The longest subdomain suffix wins. Among other globs, the
+  pattern with more literal characters wins. At equal specificity, prefer a
+  port qualifier, then the alphabetically first canonical pattern.
 - Rules apply when opening an HTTP, HTTPS CONNECT or SOCKS5 CONNECT stream.
   Matching uses the host the client supplied. A numeric destination can match
   an IP rule; encrypted paths and the domain behind an IP are unavailable.
@@ -127,25 +134,34 @@ node that fails reports a forwarding failure.
 
 The CLI stores rules next to its TOML profile as `<filename>.sites.json`. The app
 uses `website-rules.json` in its support directory. Both files hold the same
-policy fields that `GET /v1/rules` returns. These include `rules` and optional
-`graphs`, `default_graph`, `graphs_paused` and `scheduler`. Extra file metadata is preserved
-privately. A running process owns its file. Each edit starts from the
-published rules, atomically replaces the file and then publishes the new
-snapshot. Make changes through the app or the API. A file that cannot be read stops the proxy from
-starting instead of silently dropping its routes. Up to 256 website rules fit
-in one profile.
+policy fields that `GET /v1/rules` returns, including `rules`, `rule_limit`
+and optional graph and scheduler settings. Extra file metadata stays in the
+file. A running process owns the file and publishes each edit after writing it
+atomically. A malformed file prevents startup and preserves the saved data.
+
+Each profile starts with a limit of 1024 rules, including profiles created
+before `rule_limit` was added. Choose the rule count in **Website rules** to
+change it, or use `GET` and `PUT /v1/rules/limit`. That endpoint returns only
+the effective limit. The limit is a positive integer through 4,294,967,295.
+A limit below the saved count returns `rule_limit_below_count` and preserves
+all rules. A full profile accepts replacements and deletions. Adding a new
+rule while full returns `rule_limit_reached`. To configure the CLI while it is
+stopped, set the top-level `rule_limit` in its `.sites.json` file.
+The file budget is 4 MiB plus 4 KiB per configured slot, including unused slots.
 
 ```sh
 curl --noproxy '*' -H "$auth" "$base/v1/rules"
 curl --noproxy '*' -X PUT -H "$auth" -H 'Content-Type: application/json' \
+  -d '{"rule_limit":2048}' "$base/v1/rules/limit"
+curl --noproxy '*' -X PUT -H "$auth" -H 'Content-Type: application/json' \
   -d '{"site":"*.example.com:443","target":{"action":"node","node_id":"west","transport":"quic"}}' "$base/v1/rules"
 curl --noproxy '*' -X PUT -H "$auth" -H 'Content-Type: application/json' \
-  -d '{"site":"intranet.example.com","target":{"action":"direct"}}' "$base/v1/rules"
+  -d '{"site":"*intranet*","target":{"action":"direct"}}' "$base/v1/rules"
 curl --noproxy '*' -X DELETE -H "$auth" -H 'Content-Type: application/json' \
   -d '{"site":"*.example.com:443"}' "$base/v1/rules"
 ```
 
-All three operations return the saved configuration. Include the original site
+The operations on `/v1/rules` return the saved configuration. Include the original site
 in `previous` on a PUT to rename a rule in the same transaction. Set
 `"target":{"action":"graph","graph_id":"work"}` to use a saved graph.
 Deleting a rule returns the site to the matching wildcard, default graph or

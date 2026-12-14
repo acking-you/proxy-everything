@@ -36,6 +36,7 @@ health, traffic usage, probe receipt or event list. A typical state response loo
   "local_port": 1080,
   "active": {"node_id": "west", "endpoint": {"host": "west.example", "port": 10811, "transport": "quic"}},
   "nodes": [{"id": "west", "endpoints": [{"host": "west.example", "port": 1081, "transport": "tcp"}, {"host": "west.example", "port": 10811, "transport": "quic"}]}],
+  "website_rule_limit": 1024,
   "website_rules": [
     {"site": "*.example.com:443", "route": "node", "node_id": "west", "endpoint": {"host": "west.example", "port": 10811, "transport": "quic"}},
     {"site": "intranet.example.com", "route": "direct"}
@@ -48,6 +49,10 @@ it out. A refused call is a tool error (`isError: true`) whose text starts with
 the same stable kind the REST API uses, for example
 `unknown_node: Use a node ID from the node list.` Matching rules for `site` are
 the ones described under [website rules](local-controller.md#website-rules).
+For example, `*media*` matches hostnames containing `media`, and
+`*.example.com` matches subdomains. Pass a concrete destination to
+`resolve_route`. To change `website_rule_limit`, use the app setting or
+`PUT /v1/rules/limit` with a `rule_limit` field.
 
 ## 1. Turn on the API
 
