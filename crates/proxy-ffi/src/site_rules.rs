@@ -3,6 +3,7 @@
 //! edit from any of them reaches new connections at once. The page can edit
 //! rules while no proxy handle exists.
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
@@ -45,6 +46,9 @@ pub(crate) enum Change {
     },
     Remove {
         site: String,
+    },
+    SetRuleLimit {
+        rule_limit: NonZeroU32,
     },
     SetGraph {
         graph: Graph,
@@ -118,6 +122,9 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
         Change::Remove { site: input } => {
             rules.remove(&site(input)?).map_err(storage)?;
         }
+        Change::SetRuleLimit { rule_limit } => {
+            rules.set_rule_limit(rule_limit).map_err(storage)?;
+        }
         Change::SetGraph {
             graph,
             make_default,
@@ -164,7 +171,7 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
     }
     let (config, status) = rules.inspect();
     Ok(json!({
-        "rules": config.rules(), "graphs": config.graphs(),
+        "rules": config.rules(), "rule_limit": config.rule_limit(), "graphs": config.graphs(),
         "default_graph": config.default_graph(), "scheduler": config.scheduler(),
         "graphs_paused": config.graphs_paused(),
         "status": status, "events": rules.events(20),

@@ -13,28 +13,35 @@ const MAX_NODE_ID_BYTES: usize = 256;
 
 #[derive(Debug, Snafu)]
 #[snafu(display(
-    "Use a domain, *.domain, IP address or HTTP(S) URL, with an optional nonzero port"
+    "Use a domain, hostname glob, IP address or HTTP(S) URL, with an optional nonzero port"
 ))]
 pub struct InvalidSite;
 
-/// Where a rule applies: one host, or every subdomain of one, optionally on a
-/// single port.
+/// Host match class, ordered by lookup precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SiteKind {
+    Exact,
+    Subdomains,
+    Glob,
+    UnicodeGlob,
+}
+
+/// An exact host or a hostname pattern, optionally restricted to one port.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Site {
-    /// Lowercase ASCII domain or canonical IP address, without brackets.
+    kind: SiteKind,
+    /// Canonical host or pattern. For subdomains, stores the suffix after `*.`.
     host: String,
-    /// `*.host`: children at any depth, not the host itself.
-    subdomains: bool,
     port: Option<NonZeroU16>,
 }
 
 impl FromStr for Site {
     type Err = InvalidSite;
 
-    /// Accepts `example.com`, `*.example.com`, either with `:port`, an IP
-    /// address, or an HTTP(S) URL whose host and effective port are kept.
+    /// Accepts a host, a hostname glob with `*`, or an HTTP(S) URL whose host
+    /// and effective port are kept. Bare hosts may specify `:port`.
     fn from_str(input: &str) -> Result<Self, InvalidSite> {
         let input = input.trim();
         let (is_url, authority) = match input.split_once("://") {
@@ -68,33 +75,61 @@ impl FromStr for Site {
         if !shape_ok {
             return Err(InvalidSite);
         }
-        let raw = parsed.host_str().ok_or(InvalidSite)?.trim_end_matches('.');
+        let raw = parsed.host_str().ok_or(InvalidSite)?;
+        // An unfinished subdomain marker must never become a catch-all.
+        if raw.ends_with('.') && raw.trim_end_matches('.').bytes().all(|b| b == b'*') {
+            return Err(InvalidSite);
+        }
+        let raw = raw.trim_end_matches('.');
         let decoded = percent_encoding::percent_decode_str(raw)
             .decode_utf8()
             .map_err(|_| InvalidSite)?;
-        let (subdomains, raw) = match decoded.strip_prefix("*.") {
-            Some(suffix) => (true, suffix),
-            None => (false, decoded.as_ref()),
-        };
-        let host = match url::Host::parse(raw).map_err(|_| InvalidSite)? {
-            url::Host::Domain(domain) if is_dns_name(&domain) => domain,
-            url::Host::Ipv4(ip) if !subdomains => ip.to_string(),
-            url::Host::Ipv6(ip) if !subdomains => ip.to_string(),
-            _ => return Err(InvalidSite),
+        let (kind, host) = if decoded.contains('*') {
+            let mut pattern = decoded.into_owned();
+            // Consecutive stars mean the same thing as one star.
+            let mut star = false;
+            pattern.retain(|c| {
+                let previous = std::mem::replace(&mut star, c == '*');
+                !(star && previous)
+            });
+            match pattern.strip_prefix("*.") {
+                Some(suffix) if !suffix.contains('*') => (
+                    SiteKind::Subdomains,
+                    parse_host(suffix, SiteKind::Subdomains)?,
+                ),
+                _ => {
+                    let ascii = parse_host(&pattern, SiteKind::Glob)?;
+                    // IDNA encodes whole labels. Match the decoded label when
+                    // the pattern contains Unicode, even inside a starred label.
+                    match unicode_glob_host(&ascii) {
+                        Cow::Owned(unicode) if !unicode.is_ascii() => {
+                            (SiteKind::UnicodeGlob, unicode)
+                        }
+                        _ => (SiteKind::Glob, ascii),
+                    }
+                }
+            }
+        } else {
+            (SiteKind::Exact, parse_host(&decoded, SiteKind::Exact)?)
         };
         let port = parsed
             .port_or_known_default()
             .map(|port| NonZeroU16::new(port).ok_or(InvalidSite))
             .transpose()?;
-        Ok(Self {
-            host,
-            subdomains,
-            port,
-        })
+        Ok(Self { host, kind, port })
     }
 }
 
-fn is_dns_name(domain: &str) -> bool {
+fn parse_host(raw: &str, kind: SiteKind) -> Result<String, InvalidSite> {
+    match url::Host::parse(raw).map_err(|_| InvalidSite)? {
+        url::Host::Domain(domain) if is_dns_name(&domain, kind == SiteKind::Glob) => Ok(domain),
+        url::Host::Ipv4(ip) if kind == SiteKind::Exact => Ok(ip.to_string()),
+        url::Host::Ipv6(ip) if kind == SiteKind::Exact => Ok(ip.to_string()),
+        _ => Err(InvalidSite),
+    }
+}
+
+fn is_dns_name(domain: &str, glob: bool) -> bool {
     domain.len() <= 253
         && domain.split('.').all(|label| {
             !label.is_empty()
@@ -103,8 +138,49 @@ fn is_dns_name(domain: &str) -> bool {
                 && !label.ends_with('-')
                 && label
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || (glob && b == b'*'))
         })
+}
+
+/// Globs match DNS names only. Exact IP rules are looked up separately.
+pub fn is_glob_host(host: &str) -> bool {
+    is_dns_name(host, false) && host.parse::<std::net::Ipv4Addr>().is_err()
+}
+
+/// Decode IDNA labels once when evaluating Unicode hostname patterns.
+pub fn unicode_glob_host(host: &str) -> Cow<'_, str> {
+    if host.contains("xn--") {
+        let (unicode, result) = idna::domain_to_unicode(host);
+        if result.is_ok() {
+            return Cow::Owned(unicode);
+        }
+    }
+    Cow::Borrowed(host)
+}
+
+/// An anchored glob. Consume literal pieces in order, after reserving the
+/// suffix so that earlier pieces cannot overlap it.
+fn matches_glob(pattern: &str, host: &str) -> bool {
+    let mut pieces = pattern.split('*');
+    let Some(prefix) = pieces.next() else {
+        return false;
+    };
+    let Some(suffix) = pieces.next_back() else {
+        return false;
+    };
+    let Some(mut remaining) = host
+        .strip_prefix(prefix)
+        .and_then(|h| h.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for piece in pieces {
+        let Some((_, rest)) = remaining.split_once(piece) else {
+            return false;
+        };
+        remaining = rest;
+    }
+    true
 }
 
 impl TryFrom<String> for Site {
@@ -123,7 +199,7 @@ impl From<Site> for String {
 
 impl fmt::Display for Site {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.subdomains {
+        if self.kind == SiteKind::Subdomains {
             f.write_str("*.")?;
         }
         if self.host.contains(':') {
@@ -141,32 +217,31 @@ impl fmt::Display for Site {
 impl Site {
     /// Concrete destination for a read-only route lookup. A bare host defaults to HTTPS.
     pub fn destination(&self) -> Result<(&str, u16), InvalidSite> {
-        if self.subdomains {
+        if self.kind != SiteKind::Exact {
             return Err(InvalidSite);
         }
         Ok((&self.host, self.port.map_or(443, NonZeroU16::get)))
     }
 
-    /// `host` must already be normalized as [`normalize_host`] does.
-    pub fn matches(&self, host: &str, port: u16) -> bool {
-        if self.port.is_some_and(|p| p.get() != port) {
-            return false;
-        }
-        if !self.subdomains {
-            return self.host.eq_ignore_ascii_case(host);
-        }
-        host.len()
-            .checked_sub(self.host.len())
-            .and_then(|start| host.split_at_checked(start))
-            .is_some_and(|(prefix, suffix)| {
-                prefix.ends_with('.') && suffix.eq_ignore_ascii_case(&self.host)
-            })
+    /// Sorting key shared by saved rules and concrete host lookups.
+    pub fn key(&self) -> (SiteKind, &str, Option<u16>) {
+        (self.kind, &self.host, self.port.map(NonZeroU16::get))
     }
 
-    /// Larger is more specific: an exact host beats a suffix, a longer suffix
-    /// beats a shorter one, and a port-qualified rule beats one without.
-    pub fn specificity(&self) -> (bool, usize, bool) {
-        (!self.subdomains, self.host.len(), self.port.is_some())
+    /// The caller checks [`is_glob_host`] once before scanning its compiled
+    /// order and decodes IDNA labels for patterns of kind [`SiteKind::UnicodeGlob`].
+    pub fn matches_glob(&self, host: &str, port: u16) -> bool {
+        self.kind >= SiteKind::Glob
+            && self.port.is_none_or(|p| p.get() == port)
+            && matches_glob(&self.host, host)
+    }
+
+    /// Prefer more literal characters, then a port-qualified pattern.
+    pub fn glob_specificity(&self) -> (usize, bool) {
+        (
+            self.host.chars().filter(|&c| c != '*').count(),
+            self.port.is_some(),
+        )
     }
 }
 
@@ -181,7 +256,11 @@ pub fn normalize_host(host: &str) -> Option<Cow<'_, str>> {
         return Some(Cow::Owned(ip.to_string()));
     }
     if host.is_ascii() {
-        return Some(Cow::Borrowed(host));
+        return Some(if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        });
     }
     url::Host::parse(host)
         .ok()
@@ -328,6 +407,38 @@ mod tests {
     use super::Site;
 
     #[test]
+    fn glob_fragments_are_anchored_and_cannot_overlap() {
+        for (pattern, host, expected) in [
+            ("example.*", "example.net", true),
+            ("ex*ple.org", "example.org", true),
+            ("ex*ple.org", "myexample.org", false),
+            ("*media.example", "live.media.example", true),
+            ("*media.example", "live.media.example.net", false),
+            ("a*b*c", "abc", true),
+            ("a*b*c", "abb.dcc", true),
+            ("ab*bc", "abc", false),
+            ("a*a*a", "aa", false),
+            ("*foo*", "a.foo.com", true),
+        ] {
+            let pattern = pattern.parse::<Site>().unwrap();
+            assert_eq!(
+                pattern.matches_glob(host, 443),
+                expected,
+                "{pattern} on {host}"
+            );
+        }
+        assert_eq!(
+            "https://**MeDia**.example/path"
+                .parse::<Site>()
+                .unwrap()
+                .to_string(),
+            "*media*.example:443"
+        );
+        assert!("*[::1]".parse::<Site>().is_err());
+        assert!(".*a".parse::<Site>().is_err());
+    }
+
+    #[test]
     fn sites_normalize_urls_wildcards_and_ports() {
         let site = |input: &str| input.parse::<Site>().unwrap();
         assert_eq!(site(" *.Example.COM. ").to_string(), "*.example.com");
@@ -353,6 +464,9 @@ mod tests {
             "example%2ecom",
             "https://example%20bad.com/",
             "*.10.0.0.1",
+            "*.",
+            "*.:443",
+            "https://*./path",
             "example.com:0",
             "-bad-.example.com",
         ] {

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+idna.workspace = true
 schemars = { workspace = true, optional = true }
 percent-encoding.workspace = true
 serde.workspace = true

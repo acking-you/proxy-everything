@@ -71,6 +71,18 @@
         "responses": {"200": {"$ref": "#/components/responses/Rules"}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
+    "/v1/rules/limit": {
+      "get": {
+        "operationId": "getWebsiteRuleLimit", "summary": "Read the per-profile website rule limit",
+        "responses": {"200": {"$ref": "#/components/responses/RuleLimit"}, "default": {"$ref": "#/components/responses/Error"}}
+      },
+      "put": {
+        "operationId": "setWebsiteRuleLimit", "summary": "Persist the website rule limit",
+        "description": "A limit below the saved rule count is rejected with rule_limit_below_count.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RuleLimit"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/RuleLimit"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
     "/v1/switch": {"post": {
       "operationId": "switchNode",
       "summary": "Select the upstream used by subsequent proxy connections",
@@ -160,9 +172,11 @@
       "NodeTarget": {"type": "object", "required": ["action", "node_id", "transport"], "properties": {
         "action": {"const": "node"}, "node_id": {"type": "string"}, "transport": {"$ref": "#/components/schemas/Transport"}
       }},
+      "RuleLimitValue": {"type": "integer", "minimum": 1, "maximum": 4294967295, "default": 1024},
+      "RuleLimit": {"type": "object", "required": ["rule_limit"], "additionalProperties": false, "properties": {"rule_limit": {"$ref": "#/components/schemas/RuleLimitValue"}}},
       "RuleInput": {"type": "object", "required": ["site", "target"], "additionalProperties": false, "properties": {
         "previous": {"type": "string", "description": "Previous site when renaming a rule atomically."},
-        "site": {"type": "string", "description": "Exact host or *.suffix with optional port. HTTP(S) URLs select the effective host and port."},
+        "site": {"type": "string", "description": "Exact host, *.suffix for subdomains, or another hostname glob such as *media*. An optional :port restricts matching. HTTP(S) URLs select the effective host and port. Exact hosts win over subdomains, then other globs. Prefer more literal text, then a port qualifier, then alphabetical order."},
         "target": {"oneOf": [{"$ref": "#/components/schemas/GraphTarget"}, {"$ref": "#/components/schemas/Direct"}, {"$ref": "#/components/schemas/NodeTarget", "unevaluatedProperties": false}]}
       }},
       "SavedRule": {"type": "object", "required": ["site", "target"], "properties": {
@@ -179,7 +193,8 @@
     },
     "responses": {
       "Status": {"description": "Current listener and upstream", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Status"}}}},
-      "Rules": {"description": "Saved rules with canonical sites and resolved destinations", "content": {"application/json": {"schema": {"type": "object", "required": ["rules"], "properties": {"graphs": {"type": "array", "items": {"$ref": "#/components/schemas/Graph"}}, "graphs_paused": {"type": "boolean"}, "default_graph": {"$ref": "#/components/schemas/GraphId"}, "scheduler": {"$ref": "#/components/schemas/ProbePolicy"}, "rules": {"type": "array", "items": {"$ref": "#/components/schemas/SavedRule"}}}}}}},
+      "RuleLimit": {"description": "Effective website rule limit", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RuleLimit"}}}},
+      "Rules": {"description": "Saved rules with canonical sites and resolved destinations", "content": {"application/json": {"schema": {"type": "object", "required": ["rules", "rule_limit"], "properties": {"rule_limit": {"$ref": "#/components/schemas/RuleLimitValue"}, "graphs": {"type": "array", "items": {"$ref": "#/components/schemas/Graph"}}, "graphs_paused": {"type": "boolean"}, "default_graph": {"$ref": "#/components/schemas/GraphId"}, "scheduler": {"$ref": "#/components/schemas/ProbePolicy"}, "rules": {"type": "array", "items": {"$ref": "#/components/schemas/SavedRule"}}}}}}},
       "Error": {"description": "Stable error kind and actionable message", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}}}}
     }
   }

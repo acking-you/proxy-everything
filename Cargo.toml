@@ -13,7 +13,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/acking-you/proxy-everything"
@@ -99,6 +99,7 @@ tokio-socks = "0.5.3"
 ipnet = { version = "2.12", features = ["serde"] }
 percent-encoding = "2"
 url = "2"
+idna = "1"
 uni-stream = { path = "deps/uni-stream" }
 quinn = { path = "deps/quinn/quinn", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
