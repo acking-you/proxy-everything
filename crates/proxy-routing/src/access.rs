@@ -9,7 +9,7 @@ pub use proxy_access::{
 use proxy_access::{GraphRoute, Job, OpenError, Routes};
 pub(crate) use proxy_access::{Passive, Store};
 use proxy_core::control::ControlClient;
-use proxy_core::secure_transport::{ProxyStream, WireProtocol};
+use proxy_core::secure_transport::{ConfiguredWire, ProxyStream, WireProtocol};
 use proxy_core::upstream::UpstreamAddress;
 
 use super::runtime::{Endpoint, LiveGraph, Profile};

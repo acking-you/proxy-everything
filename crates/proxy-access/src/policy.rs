@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use proxy_core::secure_transport::WireProtocol;
+use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::upstream::UpstreamAddress;
 use proxy_route_policy::{valid_baseline, valid_tiers};
 use serde::{Deserialize, Serialize};

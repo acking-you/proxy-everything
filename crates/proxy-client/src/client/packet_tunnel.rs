@@ -424,7 +424,8 @@ impl PacketTunnelRuntime {
         if self.cancel.is_cancelled() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, port)?;
+        let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, port)
+            .map_err(proxy_core::upstream::address_error)?;
         if endpoint.port == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }

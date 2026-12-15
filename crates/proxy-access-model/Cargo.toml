@@ -6,11 +6,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-proxy-core.workspace = true
 proxy-path-quality.workspace = true
 proxy-route-policy.workspace = true
+proxy-wire.workspace = true
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 
 [features]
-schema = ["dep:schemars", "proxy-core/schema", "proxy-path-quality/schema", "proxy-route-policy/schema"]
+schema = ["dep:schemars", "proxy-wire/schema", "proxy-path-quality/schema", "proxy-route-policy/schema"]

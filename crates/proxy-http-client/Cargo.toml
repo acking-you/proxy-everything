@@ -1,0 +1,17 @@
+[package]
+name = "proxy-http-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+rustls.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-roots.workspace = true
+
+[dev-dependencies]
+webpki-roots.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }

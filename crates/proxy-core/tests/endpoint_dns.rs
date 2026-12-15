@@ -14,7 +14,7 @@ use proxy_core::relay::ExternalProxyTarget;
 use proxy_core::transport::{
     get_tcp_external_proxy_stream, resolve_endpoint_addresses, set_endpoint_dns,
 };
-use proxy_core::upstream::UpstreamAddress;
+use proxy_core::upstream::{UpstreamAddress, UpstreamIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

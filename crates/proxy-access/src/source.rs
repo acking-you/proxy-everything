@@ -8,6 +8,7 @@ use hex::FromHex;
 use proxy_core::codec::{AsyncReader, AsyncWriter};
 use proxy_core::secure_transport::WireProtocol;
 use proxy_core::session::NativeSession;
+use proxy_core::upstream::UpstreamIo;
 use ring::digest;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

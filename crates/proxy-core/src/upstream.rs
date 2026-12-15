@@ -5,146 +5,37 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use proxy_wire::bare_host;
+pub use proxy_wire::{AddressError, Carrier, UpstreamAddress};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum Carrier {
-    #[default]
-    Tcp,
-    Quic,
+/// Preserve the historical error kind at the transport boundary.
+pub fn address_error(source: AddressError) -> io::Error {
+    let kind = match source {
+        AddressError::Url { .. } => io::ErrorKind::Other,
+        AddressError::MissingPort
+        | AddressError::ZeroPort
+        | AddressError::Port { .. }
+        | AddressError::MissingHost
+        | AddressError::InvalidHost
+        | AddressError::Scheme
+        | AddressError::Components => io::ErrorKind::InvalidInput,
+    };
+    io::Error::new(kind, source)
 }
 
-/// Immutable, per-dial choice. Bare addresses keep their historical TCP meaning.
-///
-/// Serialized as `{"host", "port", "transport"}`, the spelling the local
-/// controller API and saved website rules share. Decoding validates the host
-/// and port as [`Self::parse`] does.
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "EndpointFields", into = "EndpointFields")]
-pub struct UpstreamAddress {
-    pub host: String,
-    pub port: u16,
-    pub carrier: Carrier,
+/// Native transport operations for a parsed endpoint. The carrier is fixed
+/// before entering either future. Neither operation retries another carrier.
+pub trait UpstreamIo {
+    fn connect(&self) -> impl Future<Output = io::Result<CarrierStream>> + Send;
+
+    /// Confirm the carrier reaches its peer without opening a proxy session.
+    fn probe(&self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(serde::Serialize, serde::Deserialize)]
-struct EndpointFields {
-    host: String,
-    port: u16,
-    #[serde(default)]
-    transport: Carrier,
-}
-
-impl TryFrom<EndpointFields> for UpstreamAddress {
-    type Error = io::Error;
-
-    fn try_from(fields: EndpointFields) -> io::Result<Self> {
-        if fields.port == 0 {
-            return Err(invalid("upstream requires a nonzero port"));
-        }
-        Ok(Self {
-            host: bare_host(&fields.host)?.to_owned(),
-            port: fields.port,
-            carrier: fields.transport,
-        })
-    }
-}
-
-impl From<UpstreamAddress> for EndpointFields {
-    fn from(address: UpstreamAddress) -> Self {
-        Self {
-            host: address.host,
-            port: address.port,
-            transport: address.carrier,
-        }
-    }
-}
-
-impl UpstreamAddress {
-    pub fn from_host(host: &str, port: u16) -> io::Result<Self> {
-        let host = host.trim();
-        if !host.contains("://") {
-            return Ok(Self {
-                host: bare_host(host)?.to_owned(),
-                port,
-                carrier: Carrier::Tcp,
-            });
-        }
-        let url = url::Url::parse(host).map_err(io::Error::other)?;
-        let carrier = match url.scheme() {
-            "tcp" => Carrier::Tcp,
-            "quic" => Carrier::Quic,
-            _ => return Err(invalid("native upstream scheme must be tcp or quic")),
-        };
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || !matches!(url.path(), "" | "/")
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid(
-                "native upstream accepts only scheme, host and port",
-            ));
-        }
-        let host = url
-            .host_str()
-            .ok_or_else(|| invalid("missing upstream host"))?;
-        // tcp:// and quic:// are not special schemes, so their host stays opaque:
-        // percent-encoded, case-preserved and not IDNA-mapped. Parse it the way an
-        // http host is parsed, so DNS and the TLS name see the same name as TCP.
-        let host = percent_encoding::percent_decode_str(host)
-            .decode_utf8()
-            .map_err(|_| invalid("invalid upstream host"))?;
-        let host = match url::Host::parse(&host).map_err(|_| invalid("invalid upstream host"))? {
-            url::Host::Domain(domain) => domain,
-            url::Host::Ipv4(address) => address.to_string(),
-            url::Host::Ipv6(address) => address.to_string(),
-        };
-        Ok(Self {
-            host,
-            port: url.port().unwrap_or(port),
-            carrier,
-        })
-    }
-
-    pub fn parse(addr: &str) -> io::Result<Self> {
-        if addr.contains("://") {
-            let endpoint = Self::from_host(addr, 0)?;
-            return if endpoint.port == 0 {
-                Err(invalid("upstream requires a nonzero port"))
-            } else {
-                Ok(endpoint)
-            };
-        }
-        let (host, port) = addr
-            .rsplit_once(':')
-            .ok_or_else(|| invalid("upstream requires host:port"))?;
-        let port = port
-            .parse::<u16>()
-            .map_err(|_| invalid("invalid upstream port"))?;
-        if port == 0 {
-            return Err(invalid("upstream requires a nonzero port"));
-        }
-        Self::from_host(host, port)
-    }
-
-    /// Preserve the carrier through older host/port APIs without changing their ABI.
-    pub fn qualified_host(&self) -> String {
-        match self.carrier {
-            Carrier::Tcp => self.host.clone(),
-            Carrier::Quic if self.host.contains(':') => format!("quic://[{}]", self.host),
-            Carrier::Quic => format!("quic://{}", self.host),
-        }
-    }
-
-    pub async fn connect(&self) -> io::Result<CarrierStream> {
+impl UpstreamIo for UpstreamAddress {
+    async fn connect(&self) -> io::Result<CarrierStream> {
         match self.carrier {
             Carrier::Tcp => crate::transport::connect_tcp_carrier(&self.host, self.port).await,
             Carrier::Quic => crate::quic::connect(&self.host, self.port)
@@ -153,8 +44,7 @@ impl UpstreamAddress {
         }
     }
 
-    /// Confirm the carrier reaches its peer without opening a proxy session.
-    pub async fn probe(&self) -> io::Result<()> {
+    async fn probe(&self) -> io::Result<()> {
         match self.carrier {
             Carrier::Tcp => crate::transport::connect_tcp_carrier(&self.host, self.port)
                 .await
@@ -169,24 +59,12 @@ impl UpstreamAddress {
 pub async fn connect_host(host: &str, port: u16) -> io::Result<CarrierStream> {
     let host = host.trim();
     if host.contains("://") {
-        return UpstreamAddress::from_host(host, port)?.connect().await;
+        return UpstreamAddress::from_host(host, port)
+            .map_err(address_error)?
+            .connect()
+            .await;
     }
-    crate::transport::connect_tcp_carrier(bare_host(host)?, port).await
-}
-
-/// Validate a host without a scheme and strip IPv6 brackets.
-fn bare_host(host: &str) -> io::Result<&str> {
-    if host.is_empty()
-        || host.contains(['/', '?', '#', '@'])
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(invalid("invalid upstream host"));
-    }
-    Ok(host.trim_start_matches('[').trim_end_matches(']'))
-}
-
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+    crate::transport::connect_tcp_carrier(bare_host(host).map_err(address_error)?, port).await
 }
 
 /// An ordered byte stream. FIN closes only the write half on both carriers.
@@ -294,39 +172,5 @@ impl AsyncWrite for CarrierStream {
             Self::RoutedTcp(s, _) => Pin::new(s).poll_shutdown(cx),
             Self::Quic(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn carrier_is_explicit_and_legacy_addresses_remain_tcp() {
-        let tcp = UpstreamAddress::parse("[::1]:1081").unwrap();
-        assert_eq!(tcp.carrier, Carrier::Tcp);
-        assert_eq!(tcp.host, "::1");
-        let quic = UpstreamAddress::parse("quic://[::1]:10811").unwrap();
-        assert_eq!(quic.carrier, Carrier::Quic);
-        assert_eq!(UpstreamAddress::parse("QUIC://[::1]:10811").unwrap(), quic);
-        assert_eq!(
-            UpstreamAddress::from_host(&quic.qualified_host(), quic.port).unwrap(),
-            quic
-        );
-        assert!(UpstreamAddress::parse("quic://host").is_err());
-        assert!(UpstreamAddress::parse("quic://user:password@host:10811").is_err());
-        assert!(UpstreamAddress::parse("https://host:10811").is_err());
-    }
-
-    #[test]
-    fn scheme_hosts_are_normalized_like_bare_hosts() {
-        let idn = UpstreamAddress::parse("quic://B\u{fc}cher.Example:10811").unwrap();
-        assert_eq!(idn.host, "xn--bcher-kva.example");
-        assert_eq!(
-            UpstreamAddress::parse("tcp://127.0.0.1:1081").unwrap(),
-            UpstreamAddress::parse("127.0.0.1:1081").unwrap()
-        );
-        assert!(UpstreamAddress::parse("quic://bad%20host:10811").is_err());
-        assert_eq!(bare_host("[2001:db8::1]").unwrap(), "2001:db8::1");
-        assert!(bare_host("host/path").is_err());
     }
 }

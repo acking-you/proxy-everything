@@ -12,7 +12,7 @@ use proxy_core::quic::{EndpointOwner, configure_trust, server_config};
 use proxy_core::secure_transport::{WireProtocol, set_wire_protocol};
 use proxy_core::session::NativeSession;
 use proxy_core::transport::get_tcp_proxy_stream_with_protocol;
-use proxy_core::upstream::{Carrier, UpstreamAddress};
+use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
 use proxy_core::{ProxyTransport, quic};
 use proxy_server::{RelayManager, ServerConfig, run_server_with_listener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

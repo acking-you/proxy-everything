@@ -10,7 +10,7 @@ use proxy_core::config::runtime;
 use proxy_core::metrics::MetricsStore;
 use proxy_core::nodes::NodeStore;
 use proxy_core::quic::{EndpointOwner, configure_trust, server_config};
-use proxy_core::secure_transport::{WireProtocol, set_wire_protocol};
+use proxy_core::secure_transport::{ConfiguredWire, WireProtocol, set_wire_protocol};
 use proxy_core::upstream::UpstreamAddress;
 use proxy_routing::access::{Apply, Class, PolicyError};
 use proxy_routing::{Graph, SiteRules};

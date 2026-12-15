@@ -81,7 +81,7 @@ impl AccessReader {
     }
 
     fn with_token(port: u16, token: Token) -> Result<Self, ReadError> {
-        let client = proxy_core::util::http_client_builder()
+        let client = proxy_http_client::http_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))

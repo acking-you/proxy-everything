@@ -12,6 +12,7 @@ use proxy_core::relay::{
     RelayStatus, ResolvedTarget, UpstreamTarget,
 };
 use proxy_core::secure_transport::WireProtocol;
+use proxy_core::upstream::UpstreamIo;
 use tokio_util::sync::CancellationToken;
 
 const HEALTHY_PING_INTERVAL: Duration = Duration::from_secs(60 * 3);

@@ -11,6 +11,7 @@ use proxy_core::metrics::{
 };
 use proxy_core::nodes::{NodeGroup, NodeInfo};
 use proxy_core::relay::{LoadBalanceAlgo, RelayConfig, RelayStatus, UpstreamTarget};
+use proxy_core::secure_transport::ConfiguredWire;
 use proxy_core::socks5::Socks5Update;
 
 #[derive(Parser, Debug)]

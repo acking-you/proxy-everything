@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 proxy-access-model.workspace = true
-proxy-core.workspace = true
+proxy-http-client.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 snafu.workspace = true

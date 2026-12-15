@@ -172,7 +172,10 @@ On Windows (MSVC toolchain, VS 2022 Build Tools with C++, CMake, FVM):
 Workspace packages live in `crates/*`. Node storage, metrics, state files and
 relay policy build independently as `proxy-nodes`, `proxy-metrics`, `proxy-state`
 and `proxy-relay`. Their previous public paths remain available via
-`proxy-core`. For a focused iteration, run `make test CRATES="proxy-nodes proxy-relay"`.
+`proxy-core`. The standalone `proxy-wire` and `proxy-access-model` crates expose
+endpoint, protocol and access types without the transport runtime.
+See [Rust API migration](docs/adaptive-access.md#rust-调用方升级) for the
+extension traits and typed parse errors. For a focused iteration, run `make test CRATES="proxy-nodes proxy-relay"`.
 
 The Flutter app lives in the `ui/flutter` submodule and runs only through FVM.
 `proxy-core` owns the single mimalloc build (`deps/better_mimalloc_rs`) used by

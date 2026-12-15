@@ -39,8 +39,12 @@
   其中两组低丢包对照在初始观测结束时仍有 4 个和 6 个小请求在途，后续均完成。
   同时发起的三个大下载不跨连接迁移。零丢包对照的 6 个下载全部完成，其余 30 个下载在实验截止时超时。
   该实验只证明这些条件下新流的选择和不重放语义，无法给出公网切换时限或保证既有连接成功。
+- 拆出共享协议类型和 HTTP 客户端构造器后，在相同条件下用新构建重复全部 12 组。
+  8 组高丢包首次看到新流选择 TCP 的时间为 5.01–6.02 秒，4 组对照持续使用 QUIC，所有入口始终可达。
+  360 个小请求均按时完成，无重复交付。6 个零丢包大下载按时完成，30 个带丢包大下载超出时限。
 - macOS 开发机通过 `make clippy`、`make fmt`、`cargo test --workspace --locked` 和 `cargo build --workspace --locked`。
-  本次工作区共 483 项通过、0 项失败、6 项按原有标记忽略。另通过关闭默认功能的客户端检查和 iOS 原生接口检查。
+  本次工作区共 483 项通过、0 项失败、6 项按原有标记忽略。另有 47 项 Release 测试全部通过。
+  关闭客户端默认功能的构建检查和 iOS 原生接口检查均通过。
   以最新原生库运行 Flutter 分析、245 项测试和 macOS 调试版构建，包含旧操作 ABI、异步回调、图状态和编辑冲突。
 
 ### 分配与依赖范围
@@ -58,7 +62,11 @@
 
 在同一台 macOS 开发机上，`proxy-tui` 改用[回环读取器](../crates/proxy-controller-client/src/lib.rs)后，
 `cargo tree -p proxy-tui --edges normal --prefix none --format '{p}' --locked` 去除重复标记并对包去重，
-从 275 个降至 242 个。TUI 无需引入图运行时、控制器服务端和 MCP 处理器。
+从 275 个降至 244 个。TUI 无需引入图运行时、控制器服务端和 MCP 处理器。
+使用相同方法统计，`proxy-access-model` 在共享类型移到 `proxy-wire` 后从 188 个降至 43 个。
+控制器读取器复用独立 HTTP 客户端构造器后，`proxy-controller-client` 从 190 个降至 100 个。
+Linux CI 单独编译启用全部特性的接入模型，并在所有目标平台的普通依赖树中检查模型是否引入运行时、HTTP 客户端或传输依赖。
+另外检查读取器是否引入代理运行时、路由、控制器服务端或 QUIC。
 
 ### 复现
 
@@ -66,6 +74,8 @@
 
 ```sh
 cargo test --locked -p proxy-client --test adaptive_access --test local_controller
+cargo test --locked -p proxy-wire -p proxy-access-model --all-features
+cargo test --locked -p proxy-controller-client -p proxy-http-client
 cargo test --locked -p proxy-core control::access
 cargo test --locked -p proxy-routing -p proxy-path-quality -p proxy-access -p proxy-controller-client -p proxy-relay-access
 cargo test --locked -p proxy-server --test quic_transport --test relay_integration --test protocol_compatibility

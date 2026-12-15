@@ -51,6 +51,21 @@ jobs:
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Check standalone protocol and controller client dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo check --locked -p proxy-access-model --all-features
+          packages="$(cargo tree --locked -p proxy-wire -p proxy-access-model --all-features --target all --edges normal --prefix none --format '{p}')"
+          if grep -E '^(proxy-core|tokio|reqwest|hyper|quinn|mio|socket2) ' <<< "$packages"; then
+            echo "::error::Keep wire and access models independent of transport and runtime dependencies."
+            exit 1
+          fi
+          reader="$(cargo tree --locked -p proxy-controller-client --all-features --target all --edges normal --prefix none --format '{p}')"
+          if grep -E '^(proxy-core|proxy-routing|proxy-controller|quinn) ' <<< "$reader"; then
+            echo "::error::Keep the loopback reader independent of the proxy runtime and controller server."
+            exit 1
+          fi
       - name: Check workspace formatting
         if: runner.os == 'Linux'
         run: cargo fmt -- --check

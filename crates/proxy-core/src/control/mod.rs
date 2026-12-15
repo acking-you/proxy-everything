@@ -211,7 +211,8 @@ impl QuicEndpoint {
     /// The QUIC address of the node reached at `host`, which may itself carry
     /// a `tcp://` or `quic://` scheme.
     pub fn upstream(&self, host: &str) -> std::io::Result<UpstreamAddress> {
-        let mut address = UpstreamAddress::from_host(host, self.port)?;
+        let mut address =
+            UpstreamAddress::from_host(host, self.port).map_err(crate::upstream::address_error)?;
         address.port = self.port;
         address.carrier = Carrier::Quic;
         Ok(address)

@@ -4,6 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proxy_core::control::{ControlClient, ControlError, ControlResult};
+use proxy_core::upstream::UpstreamIo;
 use snafu::{ResultExt, Snafu};
 
 use super::runtime::{Endpoint, Runtime};

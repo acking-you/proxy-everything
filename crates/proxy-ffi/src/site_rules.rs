@@ -188,8 +188,12 @@ pub(crate) async fn control_client(
     if let (Some(rules), Some(key)) = (rules, key.as_deref())
         && rules.has_access_upstream()
     {
-        let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, port)
-            .map_err(|source| AccessError::Carrier { source })?;
+        let endpoint =
+            proxy_core::upstream::UpstreamAddress::from_host(host, port).map_err(|source| {
+                AccessError::Carrier {
+                    source: proxy_core::upstream::address_error(source),
+                }
+            })?;
         if let Some(result) = rules.management_client(&endpoint, key).await {
             return result;
         }

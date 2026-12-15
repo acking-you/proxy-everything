@@ -1,11 +1,8 @@
 //! Shared, serializable access policy, exact route pins and listener status.
 //! Reading the contract needs neither a routing runtime nor an HTTP server.
-use proxy_core::ProxyTransport;
-use proxy_core::control::access::Service;
-use proxy_core::secure_transport::WireProtocol;
-use proxy_core::upstream::UpstreamAddress;
 use proxy_path_quality::Snapshot;
 use proxy_route_policy::{GraphId, NodeId, WireChoice};
+use proxy_wire::{ProxyTransport, Service, UpstreamAddress, WireProtocol};
 use serde::{Deserialize, Serialize};
 
 /// Pinned during editing. A later catalogue refresh cannot reroute traffic.

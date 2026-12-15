@@ -362,7 +362,7 @@ pub(super) async fn adaptive(
     let ep =
         proxy_core::upstream::UpstreamAddress::from_host(node, node_port).map_err(|source| {
             super::ClientError::Io {
-                source,
+                source: proxy_core::upstream::address_error(source),
                 uri: None,
                 detail: "parse ordinary upstream",
             }

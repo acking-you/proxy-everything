@@ -646,6 +646,7 @@ UDP 必须保留原生就绪确认，ICMP 使用已有专用验证，不能从 T
 
 | 位置 | 职责 |
 | --- | --- |
+| [proxy-wire](../crates/proxy-wire/src/lib.rs) | 端点解析、承载、传输、服务和协议版本类型。与接入模型一样，可独立于网络 I/O 和异步运行时编译 |
 | [proxy-core](../crates/proxy-core/src/session.rs) | 私有控制信封、显式每会话版本、QUIC 采样与同连接控制流。复用 `from_stream_with_protocol` 和 `get_tcp_proxy_stream_with_protocol`，禁止切换全局版本来探测 |
 | [proxy-access-model](../crates/proxy-access-model/src/lib.rs) | 共享精确端点、图、策略、选择原因和状态快照类型 |
 | [proxy-access](../crates/proxy-access/src/lib.rs) | 编译接入策略、验证候选、维护版本下限和转发状态。按 `Routes` 和 `GraphRoute` 的静态约束从已发布的图索引借用端点并提交一次性结果。成员变化时更新共享候选快照，拨号复用原快照并在栈内排序 |
@@ -654,8 +655,24 @@ UDP 必须保留原生就绪确认，ICMP 使用已有专用验证，不能从 T
 | [proxy-client](../crates/proxy-client/src/client/forward.rs) | 使用现有成功写入观察点，补充首次可交付读取与有向错误，取消时释放计时器。确保数据计费语义不变 |
 | [proxy-relay-access](../crates/proxy-relay-access/src/lib.rs) | 维护监听器公告、下游能力交集和版本筛选，处理过期与撤销 |
 | [proxy-server](../crates/proxy-server/src/server/connection.rs) 和 [proxy-relay](../crates/proxy-relay/src/balancer.rs) | 入口按连接附带受限统计，出口验证服务，中继在合格目标中按原有策略分配 |
+| [proxy-http-client](../crates/proxy-http-client/src/lib.rs) | 共享 Reqwest 客户端构造和平台 TLS 初始化，保留已有进程提供者与 Android 证书配置 |
 | [proxy-controller-client](../crates/proxy-controller-client/src/lib.rs) | CLI 和 TUI 使用同一带鉴权、限长的回环状态读取器，TUI 无需链接路由器或 MCP 服务端 |
 | proxy-controller、proxy-ffi、Flutter | 展示同一不可变快照，支持操作代次、旧库检测与回滚。不得在 UI 重写选择器 |
+
+### Rust 调用方升级
+
+`proxy-core` 保留原有类型导出路径。直接使用 Rust API 的项目按需引入以下扩展 trait。
+`UpstreamAddress::connect` 和 `probe` 的 future 由具体实现直接返回，无需装箱。
+
+```rust
+use proxy_core::secure_transport::ConfiguredWire; // WireProtocol::configured()
+use proxy_core::upstream::UpstreamIo; // endpoint.connect() / endpoint.probe()
+```
+
+`UpstreamAddress::parse` 和 `from_host` 返回 `AddressError`。需要保持 `io::Result` 的调用方可使用
+`.map_err(proxy_core::upstream::address_error)?`。`WireProtocol::from_version` 返回 `InvalidWireVersion`。
+端点 JSON 仍写入 `transport`，缺省时读为 TCP。代理请求头仍在传输为 TCP 时省略该字段。
+C ABI、FFI 的数字枚举和既有数据帧保持不变。
 
 ## 8. 升级与退出条件
 

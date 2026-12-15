@@ -10,7 +10,7 @@ use proxy_core::metrics::{ConnectionRecord, MetricsStore, current_time_ms};
 use proxy_core::relay::RelayRoute;
 use proxy_core::secure_transport::{MAGIC, ProxyStream, accept_v3};
 use proxy_core::transport::get_tcp_external_proxy_stream;
-use proxy_core::upstream::{CarrierStream, UpstreamAddress};
+use proxy_core::upstream::{CarrierStream, UpstreamAddress, UpstreamIo};
 use proxy_core::util::{display_report, error_report};
 use proxy_core::{
     MyAsyncCodecReader, MyAsyncReadExt, MyAsyncWriteExt, ProxyHeader, ProxyTransport,
@@ -230,7 +230,10 @@ async fn handle_connect_inner(
             && let RelayRoute::ProxyServer { addr } = &target.route
         {
             let mut upstream = tokio::time::timeout_at(deadline, async {
-                UpstreamAddress::parse(addr)?.connect().await
+                UpstreamAddress::parse(addr)
+                    .map_err(proxy_core::upstream::address_error)?
+                    .connect()
+                    .await
             })
             .await
             .map_err(|_| ServerError::Io {
@@ -508,7 +511,10 @@ async fn handle_connect_inner(
         match &relay_target.route {
             RelayRoute::ProxyServer { addr } => {
                 let relay_stream = tokio::time::timeout(Duration::from_secs(8), async {
-                    UpstreamAddress::parse(addr)?.connect().await
+                    UpstreamAddress::parse(addr)
+                        .map_err(proxy_core::upstream::address_error)?
+                        .connect()
+                        .await
                 })
                 .await
                 .map_err(|_| ServerError::Io {

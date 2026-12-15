@@ -28,7 +28,7 @@ use policy::{Journal, Saved};
 pub use policy::{OpenError, PolicyError};
 pub use proxy_access_model::*;
 use proxy_core::quic::ConnectionRef;
-use proxy_core::secure_transport::WireProtocol;
+use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::upstream::UpstreamAddress;
 use proxy_path_quality::Gate;
 use proxy_route_policy::{GraphId, NodeId, ProbeMode, ProbePolicy, WireChoice};

@@ -5,8 +5,8 @@ use std::time::Duration;
 use proxy_core::config::{DEFAULT_SECRET_KEY, runtime};
 use proxy_core::control::access::{Feature, Query, Reply, Role, Service, Stamp};
 use proxy_core::control::{ControlClient, ControlError, ControlResult};
-use proxy_core::secure_transport::WireProtocol;
-use proxy_core::upstream::{Carrier, UpstreamAddress};
+use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
+use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{AccessError, Candidate, Class, Group, Plan, ProbeMode, Store, WireChoice};

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU16;
 
 pub use proxy_path_quality::Downlink;
+pub use proxy_wire::Service;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use snafu::ResultExt;
@@ -14,7 +15,7 @@ use super::{
     TransportSnafu,
 };
 use crate::secure_transport::WireProtocol;
-use crate::upstream::{Carrier, UpstreamAddress};
+use crate::upstream::{Carrier, UpstreamAddress, UpstreamIo};
 use crate::{MyAsyncReadExt, MyAsyncWriteExt};
 
 const DISCOVERY_FRAME: usize = 8192;
@@ -63,15 +64,6 @@ pub enum Role {
     External,
     #[serde(other)]
     Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Service {
-    Control,
-    Tcp,
-    UdpAssociate,
-    IcmpEcho,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

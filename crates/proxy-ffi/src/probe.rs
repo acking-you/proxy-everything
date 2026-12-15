@@ -15,7 +15,7 @@ use proxy_core::codec::{
 };
 use proxy_core::diagnostics::{self, ConnectionTrace};
 use proxy_core::protocol::FrameWriter;
-use proxy_core::secure_transport::{ProxyStream, WireProtocol};
+use proxy_core::secure_transport::{ConfiguredWire, ProxyStream, WireProtocol};
 use proxy_core::session::NativeSession;
 use proxy_core::util::error_report;
 use proxy_core::{Aes256GcmDecryptor, MyAsyncCodecReader, MyAsyncWriteExt};

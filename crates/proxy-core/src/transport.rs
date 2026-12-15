@@ -249,7 +249,7 @@ pub fn endpoint_dns() -> std::result::Result<EndpointDnsPolicy, ParsePolicyError
 use crate::config::runtime;
 use crate::dns::{self, EndpointDnsPolicy, EndpointDnsSpec, ParsePolicyError};
 use crate::relay::{ExternalProxyKind, ExternalProxyTarget};
-use crate::secure_transport::{ProxyStream, WireProtocol, connect_v3};
+use crate::secure_transport::{ConfiguredWire, ProxyStream, WireProtocol, connect_v3};
 use crate::{Aes256GcmCryption, ProxyHeader, ProxyTransport};
 
 #[derive(Debug, Snafu)]

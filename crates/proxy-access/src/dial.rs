@@ -9,7 +9,7 @@ use proxy_core::control::ControlError;
 use proxy_core::secure_transport::WireProtocol;
 use proxy_core::session::NativeSession;
 use proxy_core::transport::TransportError;
-use proxy_core::upstream::UpstreamAddress;
+use proxy_core::upstream::{UpstreamAddress, UpstreamIo};
 use proxy_path_quality::Quality;
 use smallvec::SmallVec;
 use snafu::Snafu;

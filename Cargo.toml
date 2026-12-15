@@ -27,6 +27,7 @@ proxy-controller = { path = "crates/proxy-controller" }
 proxy-controller-client = { path = "crates/proxy-controller-client" }
 proxy-core = { path = "crates/proxy-core" }
 proxy-crypto = { path = "crates/proxy-crypto" }
+proxy-http-client = { path = "crates/proxy-http-client" }
 proxy-metrics = { path = "crates/proxy-metrics" }
 proxy-path-quality = { path = "crates/proxy-path-quality" }
 proxy-nodes = { path = "crates/proxy-nodes" }
@@ -40,6 +41,7 @@ proxy-timing-wheel = { path = "crates/proxy-timing-wheel" }
 proxy-ui-services = { path = "crates/proxy-ui-services" }
 proxy-updater = { path = "crates/proxy-updater" }
 proxy-usage = { path = "crates/proxy-usage" }
+proxy-wire = { path = "crates/proxy-wire" }
 
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
