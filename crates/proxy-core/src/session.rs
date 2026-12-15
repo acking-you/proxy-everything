@@ -11,9 +11,10 @@ use crate::ProxyError;
 use crate::codec::{AsyncReader, AsyncWriter};
 use crate::datagram::{DatagramTunnelReader, DatagramTunnelWriter, UDP_ASSOCIATION_READY};
 use crate::protocol::{ProxyHeader, ProxyTransport};
-use crate::secure_transport::{ProxyStream, WireProtocol};
+use crate::secure_transport::{ConfiguredWire, ProxyStream, WireProtocol};
 use crate::socks5::{NativeDatagramReader, NativeDatagramWriter};
 use crate::transport::{Result, TransportError, get_upstream_stream, setup_proxy_stream};
+use crate::upstream::UpstreamIo;
 
 const UDP_READY_TIMEOUT: Duration = Duration::from_secs(10);
 

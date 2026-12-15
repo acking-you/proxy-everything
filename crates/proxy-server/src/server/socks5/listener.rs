@@ -18,7 +18,7 @@ use proxy_core::datagram::{
 };
 use proxy_core::metrics::current_time_ms;
 use proxy_core::relay::{ExternalProxyKind, RelayRoute, TargetLease};
-use proxy_core::secure_transport::ProxyStream;
+use proxy_core::secure_transport::{ConfiguredWire, ProxyStream, WireProtocol};
 use proxy_core::session::NativeSession;
 use proxy_core::socks5::{
     self, AUTH_VERSION, DatagramSink, DatagramSource, METHOD_NONE_ACCEPTABLE,
@@ -297,7 +297,27 @@ async fn handle(
                 return;
             }
         };
-    let egress = ctx.relay.acquire();
+    let service = match request.command {
+        socks5::CONNECT => Some(ProxyTransport::Tcp),
+        socks5::UDP_ASSOCIATE => Some(ProxyTransport::UdpAssociate),
+        _ => None,
+    };
+    let egress = if let Some(service) = service
+        && ctx.relay.is_enabled()
+    {
+        match WireProtocol::configured()
+            .and_then(|wire| ctx.relay.acquire_data(wire, Some(service)))
+        {
+            Ok(Some(target)) => Some(target),
+            Ok(None) | Err(_) => {
+                let _ = socks5::write_failure(&mut stream, reply::GENERAL_FAILURE).await;
+                tracing::debug!(%peer, "SOCKS5 relay target unavailable");
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let (destination, result) = match request.command {
         socks5::CONNECT => {
             let (host, port) = match &request.address {
@@ -385,7 +405,8 @@ async fn negotiate(stream: &mut TcpStream, auth: &Authenticator) -> io::Result<s
 }
 
 fn split_node(addr: &str) -> io::Result<(String, u16)> {
-    let endpoint = proxy_core::upstream::UpstreamAddress::parse(addr)?;
+    let endpoint = proxy_core::upstream::UpstreamAddress::parse(addr)
+        .map_err(proxy_core::upstream::address_error)?;
     Ok((endpoint.qualified_host(), endpoint.port))
 }
 

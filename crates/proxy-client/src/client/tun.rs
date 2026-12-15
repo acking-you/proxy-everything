@@ -16,6 +16,8 @@ use std::net::Ipv4Addr;
 #[cfg(unix)]
 use std::os::fd::{IntoRawFd, OwnedFd};
 
+#[cfg(windows)]
+use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tun2proxy::{ArgDns, ArgUdpStrategy, Args, ProxyParameters};
@@ -303,7 +305,8 @@ impl TunBypassController {
             phase = "resolve",
             "preparing live TUN upstream switch"
         );
-        let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, port)?;
+        let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, port)
+            .map_err(proxy_core::upstream::address_error)?;
         let addresses = proxy_core::transport::resolve_endpoint_addresses(&endpoint.host).await?;
         tracing::info!(
             host,
@@ -353,7 +356,7 @@ impl TunBypassController {
                     0,
                     proxy_core::ProxyTransport::UdpAssociate,
                     stream,
-                    proxy_core::secure_transport::WireProtocol::configured()?,
+                    WireProtocol::configured()?,
                 )
                 .await
                 .map_err(io::Error::other)?;
@@ -1224,7 +1227,8 @@ async fn resolve_remote_addresses(endpoint: Option<&(String, u16)>) -> io::Resul
     let Some((host, port)) = endpoint else {
         return Ok(Vec::new());
     };
-    let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, *port)?;
+    let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, *port)
+        .map_err(proxy_core::upstream::address_error)?;
     // The bypass routes must cover the addresses the carriers dial, which
     // come from the same endpoint cache.
     let addresses = proxy_core::transport::resolve_endpoint_addresses(&endpoint.host)

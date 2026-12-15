@@ -16,7 +16,7 @@ use proxy_core::quic::{self, EndpointOwner, StandbyRule, configure_trust, server
 use proxy_core::secure_transport::WireProtocol;
 use proxy_core::session::NativeSession;
 use proxy_core::transport::get_tcp_proxy_stream_with_protocol;
-use proxy_core::upstream::UpstreamAddress;
+use proxy_core::upstream::{UpstreamAddress, UpstreamIo};
 use proxy_server::{RelayManager, ServerConfig, run_server_with_listener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};

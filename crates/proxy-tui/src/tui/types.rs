@@ -27,6 +27,9 @@ pub struct Cli {
     /// Proxy server port
     #[arg(short, long, default_value_t = *SERVER_PORT)]
     pub server_port: u16,
+    /// Show decisions from the local listener. Uses CIPHERRELAY_CONTROLLER_TOKEN.
+    #[arg(long, value_name = "PORT")]
+    pub access_controller_port: Option<u16>,
     /// Admin token
     #[arg(short, long)]
     pub token: Option<String>,
@@ -58,6 +61,11 @@ pub struct FetchedData {
 /// UI state.
 pub struct AppState {
     pub tab_index: usize,
+    pub access: Option<
+        std::sync::Arc<
+            Result<proxy_controller_client::AccessStatus, proxy_controller_client::ReadError>,
+        >,
+    >,
     pub selected_node: usize,
     pub selected_group: usize,
     pub selected_relay_target: usize,
@@ -91,6 +99,7 @@ impl AppState {
             loading: true,
             current_server: format!("{}:{}", server_host, server_port),
             tab_index: 0,
+            access: None,
             selected_node: 0,
             selected_group: 0,
             selected_relay_target: 0,

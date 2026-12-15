@@ -11,6 +11,8 @@ use proxy_core::relay::{
     Balancer, ExternalProxyTarget, LoadBalanceAlgo, LoadBalancer, RelayConfig, RelayRoute,
     RelayStatus, ResolvedTarget, UpstreamTarget,
 };
+use proxy_core::secure_transport::WireProtocol;
+use proxy_core::upstream::UpstreamIo;
 use tokio_util::sync::CancellationToken;
 
 const HEALTHY_PING_INTERVAL: Duration = Duration::from_secs(60 * 3);
@@ -24,10 +26,18 @@ fn default_config_dir() -> PathBuf {
 
 /// Relay manager for dynamic upstream selection.
 pub struct RelayManager {
+    access: RwLock<super::access::Catalog>,
+    requested: tokio::sync::Notify,
     config: RwLock<RelayConfig>,
     balancer: RwLock<Balancer>,
     nodes: Arc<NodeStore>,
     config_path: PathBuf,
+}
+
+enum Refresh {
+    Membership,
+    Config,
+    Algorithm,
 }
 
 impl RelayManager {
@@ -38,12 +48,14 @@ impl RelayManager {
         let balancer = Balancer::with_algorithm(config.algo);
 
         let manager = Self {
+            access: RwLock::default(),
+            requested: tokio::sync::Notify::new(),
             config: RwLock::new(config),
             balancer: RwLock::new(balancer),
             nodes,
             config_path,
         };
-        manager.refresh_targets();
+        manager.refresh_targets(Refresh::Membership);
         manager
     }
 
@@ -66,7 +78,7 @@ impl RelayManager {
 
     /// Check if relay is enabled.
     pub fn is_enabled(&self) -> bool {
-        self.config.read().enabled
+        self.access.read().enabled()
     }
 
     /// Select an upstream target.
@@ -77,11 +89,62 @@ impl RelayManager {
         self.balancer.read().select()
     }
 
-    pub(super) fn acquire(&self) -> Option<proxy_core::relay::TargetLease> {
-        if !self.is_enabled() {
-            return None;
+    pub(super) fn access_snapshot(&self, request: bool) -> super::access::Snapshot {
+        let mut catalog = self.access.write();
+        let now = tokio::time::Instant::now();
+        let snapshot = catalog.snapshot(now, request);
+        if request && catalog.refresh_due(now) {
+            self.requested.notify_one();
         }
-        self.balancer.read().acquire()
+        snapshot
+    }
+
+    /// An empty or incompatible enabled relay must not silently exit locally.
+    pub(super) fn acquire_data(
+        &self,
+        wire: WireProtocol,
+        service: Option<proxy_core::ProxyTransport>,
+    ) -> std::io::Result<Option<proxy_core::relay::TargetLease>> {
+        let catalog = self.access.read();
+        if !catalog.enabled() {
+            return Ok(None);
+        }
+        let now = tokio::time::Instant::now();
+        self.balancer
+            .read()
+            .acquire_if(|target| catalog.accepts(target, wire, service, now))
+            .map(Some)
+            .ok_or_else(|| std::io::ErrorKind::NotConnected.into())
+    }
+
+    async fn refresh_access(&self) {
+        let Some((generation, targets)) = self.access.write().refresh(tokio::time::Instant::now())
+        else {
+            return;
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for addr in targets {
+            if !self.access.read().current(generation) {
+                return;
+            }
+            tasks.spawn(async move {
+                let sample = tokio::time::timeout(PING_TIMEOUT, super::access::verify(&addr))
+                    .await
+                    .ok()
+                    .flatten();
+                (addr, sample)
+            });
+            if tasks.len() >= 4
+                && let Some(Ok((addr, sample))) = tasks.join_next().await
+            {
+                self.access.write().record(generation, &addr, sample);
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            if let Ok((addr, sample)) = result {
+                self.access.write().record(generation, &addr, sample);
+            }
+        }
     }
 
     /// Get current config.
@@ -91,23 +154,22 @@ impl RelayManager {
 
     /// Set entire config.
     pub fn set_config(&self, config: RelayConfig) {
-        let algo = config.algo;
         *self.config.write() = config;
-        self.update_balancer(algo);
-        self.refresh_targets();
+        self.refresh_targets(Refresh::Algorithm);
         let _ = self.save_config();
     }
 
     /// Set relay enabled state.
     pub fn set_enabled(&self, enabled: bool) {
         self.config.write().enabled = enabled;
+        self.refresh_targets(Refresh::Config);
         let _ = self.save_config();
     }
 
     /// Add a target.
     pub fn add_target(&self, target: UpstreamTarget) {
         self.config.write().targets.push(target);
-        self.refresh_targets();
+        self.refresh_targets(Refresh::Config);
         let _ = self.save_config();
     }
 
@@ -119,7 +181,7 @@ impl RelayManager {
         }
         config.targets.remove(index);
         drop(config);
-        self.refresh_targets();
+        self.refresh_targets(Refresh::Config);
         let _ = self.save_config();
         true
     }
@@ -127,8 +189,7 @@ impl RelayManager {
     /// Set load balance algorithm.
     pub fn set_algo(&self, algo: LoadBalanceAlgo) {
         self.config.write().algo = algo;
-        self.update_balancer(algo);
-        self.refresh_targets();
+        self.refresh_targets(Refresh::Algorithm);
         let _ = self.save_config();
     }
 
@@ -138,7 +199,7 @@ impl RelayManager {
     /// the status reflects current node/group membership while preserving
     /// connection counts for existing targets.
     pub fn get_status(&self) -> RelayStatus {
-        self.refresh_targets();
+        self.refresh_targets(Refresh::Membership);
         let config = self.config.read();
         let targets = self.balancer.read().get_statuses();
         RelayStatus {
@@ -153,14 +214,34 @@ impl RelayManager {
     /// Healthy targets are checked every few minutes. Unhealthy targets are
     /// checked every 30 seconds to speed up recovery.
     pub async fn run_health_checks(self: Arc<Self>, cancel_token: CancellationToken) {
+        // Discovery can wait on several downstream handshakes. It must never
+        // delay ordinary liveness checks or shutdown. Both loops are owned by
+        // the listener, and dropping the JoinSet cancels in-flight requests.
+        let discovery = async {
+            let mut interval = tokio::time::interval(HEALTH_CHECK_TICK);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = self.requested.notified() => {},
+                }
+                self.refresh_access().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {},
+            _ = discovery => {},
+            _ = self.check_targets() => {},
+        }
+    }
+
+    async fn check_targets(&self) {
         let mut last_check: HashMap<String, Instant> = HashMap::new();
         let mut ticker = tokio::time::interval(HEALTH_CHECK_TICK);
-
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = cancel_token.cancelled() => break,
-                _ = ticker.tick() => {}
-            }
+            ticker.tick().await;
 
             if !self.is_enabled() {
                 continue;
@@ -218,14 +299,22 @@ impl RelayManager {
         self.balancer.read().on_disconnect(addr);
     }
 
-    fn update_balancer(&self, algo: LoadBalanceAlgo) {
-        *self.balancer.write() = Balancer::with_algorithm(algo);
-    }
-
-    fn refresh_targets(&self) {
+    fn refresh_targets(&self, refresh: Refresh) {
         let config = self.config.read();
         let resolved = self.resolve_targets_inner(&config);
-        self.balancer.read().refresh(resolved);
+        let mut catalog = self.access.write();
+        catalog.replace(
+            config.enabled,
+            &resolved,
+            !matches!(refresh, Refresh::Membership),
+        );
+        if matches!(refresh, Refresh::Algorithm) {
+            let next = Balancer::with_algorithm(config.algo);
+            next.refresh(resolved);
+            *self.balancer.write() = next;
+        } else {
+            self.balancer.read().refresh(resolved);
+        }
     }
 
     fn resolve_targets_inner(&self, config: &RelayConfig) -> Vec<ResolvedTarget> {

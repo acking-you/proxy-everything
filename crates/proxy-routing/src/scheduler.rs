@@ -9,6 +9,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use proxy_timing_wheel::TimingWheel;
 use tokio::time::{sleep, timeout};
 
+use super::access::AccessError;
 use super::runtime::{Endpoint, Measurement, Profile, Runtime, Source};
 use super::{Outcome, ProbePolicy, SiteRules};
 
@@ -173,7 +174,7 @@ impl Driver<'_> {
         })
     }
 
-    fn complete(&mut self, rules: &SiteRules, work: Work, outcome: Outcome) {
+    fn complete(&mut self, rules: &SiteRules, work: Work, outcome: Option<Outcome>) {
         let node = &work.node;
         let periodic = matches!(work.measurement.source, Source::Scheduled);
         let profile = rules.current.load();
@@ -191,15 +192,37 @@ impl Driver<'_> {
         {
             return;
         }
-        self.runtime
-            .report(node, None, work.measurement, outcome, self.policy);
+        if let Some(outcome) = outcome {
+            self.runtime
+                .report(node, None, work.measurement, outcome, self.policy);
+        }
         if periodic && self.wheel.deadline(&node.id).is_none() {
             self.schedule(node.id, self.runtime.now(), false);
         }
     }
 }
 
-async fn probe(work: Work, runtime: &Runtime, policy: ProbePolicy) -> (Work, Outcome) {
+async fn probe(work: Work, rules: &SiteRules, policy: ProbePolicy) -> (Work, Option<Outcome>) {
+    if let Some(result) = rules
+        .access
+        .probe_access(|| rules.current.load_full(), &work.node.hop, policy)
+        .await
+    {
+        let outcome = match result {
+            Ok(()) => Some(Outcome::Reachable),
+            Err(AccessError::Deadline) => Some(Outcome::Timeout),
+            // Local limits and policy edits cannot change shared reachability.
+            Err(
+                AccessError::Unavailable
+                | AccessError::Stale
+                | AccessError::Minimum
+                | AccessError::Policy { .. },
+            ) => None,
+            Err(_) => Some(Outcome::ConnectionFailed),
+        };
+        return (work, outcome);
+    }
+    let runtime = &rules.runtime;
     let result = timeout(
         Duration::from_secs(3),
         work.node.verify(runtime, policy, true),
@@ -211,7 +234,7 @@ async fn probe(work: Work, runtime: &Runtime, policy: ProbePolicy) -> (Work, Out
         Ok(Err(_)) => Outcome::ConnectionFailed,
         Err(_) => Outcome::Timeout,
     };
-    (work, outcome)
+    (work, Some(outcome))
 }
 
 impl SiteRules {
@@ -229,7 +252,9 @@ impl SiteRules {
             expiry_ms: None,
             manual_turn: true,
         };
+        let _access = self.access.start();
         let mut workers = FuturesUnordered::new();
+        let mut adaptive = FuturesUnordered::new();
         {
             // A restarted listener may use a different session key. Do not
             // inherit positive verifications or negative cached deadlines.
@@ -242,23 +267,60 @@ impl SiteRules {
             control.running = true;
         }
         let mut reconcile = true;
+        let mut environment = super::environment::Environment::default();
+        let mut ticking = false;
         loop {
             let now = runtime.now();
+            if environment.changed(ticking) {
+                workers.clear();
+                adaptive.clear();
+                driver.jobs.clear();
+                driver.ready.clear();
+                driver.wheel = TimingWheel::new(now / 1000);
+                self.access
+                    .reset_checks(self.snapshot().scheduler().max_concurrency);
+                let control = runtime.control.lock();
+                let sequence = runtime.begin(Source::Scheduled).sequence;
+                for node in self.current.load().endpoints.values().chain(&control.extra) {
+                    node.reset(sequence);
+                }
+                for node in &control.manual {
+                    node.status.lock().pending = true;
+                }
+                reconcile = true;
+                tracing::info!(
+                    "discarded routing observations after a local network change or suspension"
+                );
+            }
             if reconcile || driver.expiry_ms.is_some_and(|t| t <= now) {
                 driver.reconcile(&self.current.load(), now);
                 reconcile = false;
             }
             driver.tick(now);
-            while workers.len() < driver.policy.max_concurrency {
+            while workers.len() + adaptive.len() < driver.policy.max_concurrency {
                 let Some(work) = driver.dispatch(self) else {
                     break;
                 };
-                workers.push(probe(work, runtime, driver.policy));
+                workers.push(probe(work, self, driver.policy));
             }
+            let mut access_tick = false;
+            while workers.len() + adaptive.len() < driver.policy.max_concurrency {
+                let (work, tick) = self
+                    .access
+                    .access_job(self.current.load().as_ref(), driver.policy);
+                access_tick = tick;
+                let Some(work) = work else {
+                    break;
+                };
+                adaptive.push(self.run_access_job(work, driver.policy));
+            }
+            ticking = access_tick || !driver.jobs.is_empty() || !adaptive.is_empty();
             tokio::select! {
                 _ = runtime.changed.notified() => reconcile = true,
+                _ = self.access.notified() => {},
+                Some(()) = adaptive.next(), if !adaptive.is_empty() => {},
                 Some((work, outcome)) = workers.next(), if !workers.is_empty() => driver.complete(self, work, outcome),
-                _ = sleep(Duration::from_millis(1000 - now % 1000)), if !driver.jobs.is_empty() => {}
+                _ = sleep(Duration::from_millis(1000 - now % 1000)), if ticking => {}
             }
         }
     }

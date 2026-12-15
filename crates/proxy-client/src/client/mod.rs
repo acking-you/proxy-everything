@@ -5,8 +5,9 @@
 pub mod auto_proxy;
 mod connection;
 pub use connection::*;
-use connection::{connect_native, connect_pinned, resolve_with_usage};
+use connection::{connect_pinned, resolve_with_usage};
 mod forward;
+mod progress;
 pub use forward::*;
 pub mod http;
 mod icmp;
@@ -205,6 +206,7 @@ impl ProxyContext<'_> {
                 None,
                 self.upstream_proxy,
                 self.honor_forced_direct,
+                self.site_rules,
                 self.usage,
             )
             .await
@@ -215,11 +217,18 @@ impl ProxyContext<'_> {
                 stream: get_tcp_stream(host, port, "website rule: direct").await?,
                 need_proxy: false,
                 msg_key: None,
+                observation: None,
                 meter: None,
             })),
             Decision::Node(hop) => connect_pinned(host, port, &hop, self.usage).await.map(Some),
             Decision::Graph(session) => {
                 let graph = self.graph.get_or_init(|| session);
+                if let Some(selected) = rules.access_graph(graph, host, port).await {
+                    return Ok(Some(ServerConnection::selected(
+                        selected.context(AccessSnafu)?,
+                        self.usage,
+                    )));
+                }
                 let mut last_error = None;
                 // Native setup negotiates only the session and destination.
                 // Frontends send the caller's first byte after returning here.
@@ -236,7 +245,9 @@ impl ProxyContext<'_> {
                     })
                     .await;
                     let outcome = match result {
-                        Ok(Ok(connection)) => {
+                        Ok(Ok(mut connection)) => {
+                            connection.observation =
+                                rules.observe_fixed(&attempt, host, port, &connection.stream);
                             attempt.finish(Outcome::Reachable);
                             return Ok(Some(connection));
                         }
@@ -286,6 +297,7 @@ impl ProxyContext<'_> {
                 stream: stream.into(),
                 need_proxy: false,
                 msg_key: None,
+                observation: None,
                 meter: None,
             });
         }
@@ -299,6 +311,7 @@ impl ProxyContext<'_> {
             self.sender,
             self.upstream_proxy,
             self.honor_forced_direct,
+            self.site_rules,
             self.usage,
         )
         .await
@@ -437,8 +450,9 @@ pub async fn handle_client(mut context: ClientProxyContext) -> Result<()> {
     };
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     if let Some(policy) = policy {
+        tokio::pin!(relay);
         return tokio::select! {
-            result = relay => result,
+            result = &mut relay => result,
             _ = policy.wait_for_routing_change() => {
                 tracing::info!("local proxy connection closed after process policy changed");
                 Ok(())
@@ -664,6 +678,7 @@ pub async fn run_client_with_listener_runtime_config(
                     process_matcher: process_matcher.clone(),
                 });
                 let wrapped_task = async move {
+                    tokio::pin!(task);
                     let drained = async {
                         match generation {
                             Some(generation) => generation.cancelled_owned().await,
@@ -673,7 +688,7 @@ pub async fn run_client_with_listener_runtime_config(
                     tokio::select! {
                         _ = token.cancelled() => {}
                         _ = drained => {}
-                        _ = task => {}
+                        _ = &mut task => {}
                     }
                 };
                 if let Some(ref t) = tracker {

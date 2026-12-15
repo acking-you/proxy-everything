@@ -7,7 +7,7 @@ use proxy_core::dns::{EndpointDnsPolicy, EndpointDnsSpec, ParsePolicyError};
 use proxy_core::transport::{
     apply_endpoint_dns, endpoint_dns, resolve_endpoint_addresses, set_endpoint_dns,
 };
-use proxy_core::upstream::UpstreamAddress;
+use proxy_core::upstream::{UpstreamAddress, UpstreamIo};
 use tokio::net::TcpListener;
 
 // One test, because its steps share the process-wide policy.

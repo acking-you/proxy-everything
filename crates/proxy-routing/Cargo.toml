@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+proxy-access.workspace = true
+proxy-access-model.workspace = true
+proxy-path-quality.workspace = true
 schemars = { workspace = true, optional = true }
 arc-swap.workspace = true
 futures.workspace = true
@@ -18,12 +21,15 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
+tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net", "io-util"] }
 tracing.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+sysinfo.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-schema = ["dep:schemars", "proxy-core/schema", "proxy-route-policy/schema"]
+schema = ["dep:schemars", "proxy-access-model/schema"]

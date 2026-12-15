@@ -15,6 +15,7 @@ use super::{Forwarder, ProxySnafu, Result, TcpAsyncReader, TcpAsyncWriter, Trans
 /// One bounded, sequential ICMP Echo flow over the configured native proxy.
 pub struct EchoForwarder {
     local: TcpStream,
+    observation: Option<proxy_routing::access::ObservationGuard>,
     meter: Option<proxy_usage::Meter>,
     reader: FrameReader<TcpAsyncReader>,
     writer: FrameWriter<TcpAsyncWriter>,
@@ -26,20 +27,38 @@ impl EchoForwarder {
         host: &str,
         ipv6: bool,
         usage: super::usage::HistoryRef<'_>,
+        rules: Option<&proxy_routing::SiteRules>,
     ) -> Result<Self> {
         let endpoint = runtime::server_endpoint();
-        let (remote, key) = proxy_core::session::NativeSession::connect(
-            host,
-            if ipv6 { 6 } else { 4 },
+        let mut observation = None;
+        let mut chosen = None;
+        let (remote, key) = if let Some(selected) = super::connection::adaptive(
+            rules,
             &endpoint.host,
             endpoint.port,
-            proxy_core::ProxyTransport::IcmpEcho,
+            host,
+            if ipv6 { 6 } else { 4 },
+            proxy_routing::access::Class::Icmp,
         )
-        .await
-        .with_context(|_| TransportSnafu {
-            uri: format!("ICMP Echo ({host})"),
-        })?
-        .into_parts();
+        .await?
+        {
+            observation = selected.observation;
+            chosen = Some(selected.hop);
+            (selected.stream, selected.legacy_key)
+        } else {
+            proxy_core::session::NativeSession::connect(
+                host,
+                if ipv6 { 6 } else { 4 },
+                &endpoint.host,
+                endpoint.port,
+                proxy_core::ProxyTransport::IcmpEcho,
+            )
+            .await
+            .with_context(|_| TransportSnafu {
+                uri: format!("ICMP Echo ({host})"),
+            })?
+            .into_parts()
+        };
         let (reader, writer) = remote.into_split();
         local
             .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -48,7 +67,12 @@ impl EchoForwarder {
             .context(ProxySnafu { uri: "ICMP Echo" })?;
         Ok(Self {
             local,
-            meter: super::usage::meter(usage, &endpoint.host, endpoint.port),
+            observation,
+            meter: if let Some(hop) = chosen {
+                usage.map(|h| h.meter(hop.endpoint, Some(hop.node_id)))
+            } else {
+                super::usage::meter(usage, &endpoint.host, endpoint.port)
+            },
             reader: FrameReader::new(
                 AsyncReader::new(reader),
                 key.as_deref(),
@@ -68,26 +92,64 @@ impl EchoForwarder {
 impl Forwarder for EchoForwarder {
     async fn forward(mut self) -> Result<()> {
         let mut request = Vec::new();
+        let observe_until = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let exchange = async {
-                tun2proxy::icmp::read_packet(&mut self.local, &mut request)
-                    .await
-                    .map_err(io_error)?;
+                {
+                    let incoming = tun2proxy::icmp::read_packet(&mut self.local, &mut request);
+                    tokio::pin!(incoming);
+                    if self.observation.is_some() {
+                        match tokio::time::timeout_at(observe_until, &mut incoming).await {
+                            Ok(result) => result.map_err(io_error)?,
+                            Err(_) => {
+                                self.observation.take();
+                                incoming.await.map_err(io_error)?
+                            }
+                        }
+                    } else {
+                        incoming.await.map_err(io_error)?
+                    }
+                };
                 self.writer.prepare()?.extend_from_slice(&request);
                 self.writer.send().await?;
+                let sent = tokio::time::Instant::now();
                 if let Some(meter) = &mut self.meter {
                     meter.record(request.len() as u64, 0);
                 }
-                let reply = self
-                    .reader
-                    .read()
-                    .await?
-                    .filter(|reply| reply.len() >= 8)
-                    .ok_or_else(|| ProxyError::Protocol {
-                        detail: "ICMP Echo unavailable: upgrade the final server and check its \
-                                 ICMP socket permissions"
-                            .into(),
-                    })?;
+                // Poll the same frame read through the observation deadline.
+                // Only the existing 20 s flow timeout can cancel the exchange.
+                let read = self.reader.read();
+                tokio::pin!(read);
+                let reply = if let Some(guard) = self.observation.take() {
+                    let deadline = observe_until.min(sent + Duration::from_secs(5));
+                    match tokio::time::timeout_at(deadline, &mut read).await {
+                        Ok(result) => {
+                            let reply = result?;
+                            if reply.is_some_and(|packet| packet.len() >= 8) {
+                                guard.success(sent.elapsed().as_millis() as u64);
+                            }
+                            reply
+                        }
+                        Err(_) => {
+                            if (Duration::from_secs(5)..=Duration::from_secs(6))
+                                .contains(&sent.elapsed())
+                            {
+                                guard.timeout(false);
+                            }
+                            read.await?
+                        }
+                    }
+                } else {
+                    read.await?
+                };
+                let reply =
+                    reply
+                        .filter(|reply| reply.len() >= 8)
+                        .ok_or_else(|| ProxyError::Protocol {
+                            detail: "ICMP Echo unavailable: upgrade the final server and check \
+                                     its ICMP socket permissions"
+                                .into(),
+                        })?;
                 tun2proxy::icmp::write_packet(&mut self.local, reply)
                     .await
                     .map_err(io_error)?;

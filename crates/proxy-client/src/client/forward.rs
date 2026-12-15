@@ -3,7 +3,9 @@ use std::borrow::Cow;
 
 use proxy_core::codec::{AsyncNormalCodec, AsyncReader, AsyncWriter};
 use proxy_core::secure_transport::ProxyStream;
-use proxy_core::{get_decryptor_codec, get_encryptor_codec, start_proxy_observed};
+use proxy_core::{
+    MyAsyncReadExt, MyAsyncWriteExt, get_decryptor_codec, get_encryptor_codec, start_proxy_observed,
+};
 use proxy_usage::Meter;
 use snafu::ResultExt;
 use tokio::io::{ReadHalf, WriteHalf};
@@ -17,6 +19,8 @@ pub struct ForwardContext {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) need_proxy: bool,
+    pub(super) observation: Option<proxy_routing::access::ObservationGuard>,
+    pub(super) http_request: bool,
     pub(super) meter: Option<Meter>,
     pub(super) msg_key: Option<Cow<'static, str>>,
 }
@@ -65,6 +69,8 @@ impl Forwarder for TcpForwardImpl {
             host,
             port,
             msg_key,
+            observation,
+            http_request,
             meter,
         } = context;
 
@@ -76,40 +82,81 @@ impl Forwarder for TcpForwardImpl {
         );
 
         // A missing legacy codec means a direct/external or already-v3 stream.
-        let result: proxy_core::Result<()> = async {
-            let uploaded = progress::<true>(meter.clone());
-            let downloaded = progress::<false>(meter);
-            match msg_key {
-                Some(key) => {
-                    start_proxy_observed(
-                        &host,
-                        get_encryptor_codec(&key, client_reader)?,
-                        get_decryptor_codec(&key, server_reader)?,
-                        client_writer,
-                        server_writer,
-                        uploaded,
-                        downloaded,
-                    )
-                    .await
-                }
-                None => {
-                    start_proxy_observed(
-                        &host,
-                        AsyncNormalCodec::new(client_reader),
-                        AsyncNormalCodec::new(server_reader),
-                        client_writer,
-                        server_writer,
-                        uploaded,
-                        downloaded,
-                    )
-                    .await
-                }
+        let transfer = Transfer {
+            host: &host,
+            msg_key,
+            server_reader,
+            server_writer,
+            meter,
+        };
+        let result = if let Some(guard) = observation {
+            let watch = super::progress::Watch::new(guard.class(), http_request);
+            if http_request && transfer.msg_key.is_none() {
+                watch.uploaded();
             }
-        }
-        .await;
+            let copy = transfer.run(
+                watch.reader(client_reader),
+                watch.writer(client_writer),
+                || watch.uploaded(),
+            );
+            tokio::pin!(copy);
+            watch.forward(guard, copy).await
+        } else {
+            transfer.run(client_reader, client_writer, || {}).await
+        };
         result.with_context(|_| ProxySnafu {
             uri: get_uri(&host, port),
         })
+    }
+}
+
+struct Transfer<'a> {
+    host: &'a str,
+    msg_key: Option<Cow<'static, str>>,
+    server_reader: TcpAsyncReader,
+    server_writer: TcpAsyncWriter,
+    meter: Option<Meter>,
+}
+
+impl Transfer<'_> {
+    async fn run(
+        self,
+        client_reader: impl MyAsyncReadExt + Send + Unpin,
+        client_writer: impl MyAsyncWriteExt + Send + Unpin,
+        mut observe: impl FnMut() + Send,
+    ) -> proxy_core::Result<()> {
+        let mut account = progress::<true>(self.meter.clone());
+        let uploaded = |bytes| {
+            observe();
+            account(bytes);
+        };
+        let downloaded = progress::<false>(self.meter);
+        match self.msg_key {
+            Some(key) => {
+                start_proxy_observed(
+                    self.host,
+                    get_encryptor_codec(&key, client_reader)?,
+                    get_decryptor_codec(&key, self.server_reader)?,
+                    client_writer,
+                    self.server_writer,
+                    uploaded,
+                    downloaded,
+                )
+                .await
+            }
+            None => {
+                start_proxy_observed(
+                    self.host,
+                    AsyncNormalCodec::new(client_reader),
+                    AsyncNormalCodec::new(self.server_reader),
+                    client_writer,
+                    self.server_writer,
+                    uploaded,
+                    downloaded,
+                )
+                .await
+            }
+        }
     }
 }
 

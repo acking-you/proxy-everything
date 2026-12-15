@@ -102,6 +102,7 @@ impl UdpAssociation {
         requested_client: DatagramAddress,
         upstream_proxy: Option<&ExternalProxyTarget>,
         usage: super::usage::HistoryRef<'_>,
+        rules: Option<&proxy_routing::SiteRules>,
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         direct_interface: Option<&super::process_bypass::DirectRoute>,
     ) -> Result<(Self, SocketAddr)> {
@@ -147,6 +148,7 @@ impl UdpAssociation {
         // A UDP association remains pinned to the endpoint generation active
         // when its TCP control connection was accepted.
         let server_endpoint = runtime::server_endpoint();
+        let mut chosen = None;
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let direct = match direct_interface {
             Some(iface) => Some(
@@ -183,8 +185,21 @@ impl UdpAssociation {
                     Some(guard),
                 )
             } else {
-                let (stream, msg_key) =
-                    connect_native_udp(&server_endpoint.host, server_endpoint.port).await?;
+                let (stream, msg_key) = if let Some(selected) = super::connection::adaptive(
+                    rules,
+                    &server_endpoint.host,
+                    server_endpoint.port,
+                    "",
+                    0,
+                    proxy_routing::access::Class::Udp,
+                )
+                .await?
+                {
+                    chosen = Some(selected.hop);
+                    (selected.stream, selected.legacy_key)
+                } else {
+                    connect_native_udp(&server_endpoint.host, server_endpoint.port).await?
+                };
                 let msg_key = msg_key.as_deref();
                 let (read_half, write_half) = stream.into_split();
                 (
@@ -210,6 +225,7 @@ impl UdpAssociation {
             local_udp_relay = %relay_addr,
             upstream = %if direct { "physical-interface".to_string() } else { upstream_proxy
                 .map(ExternalProxyTarget::display_url)
+                .or_else(|| chosen.as_ref().map(|hop| format!("{}:{}", hop.endpoint.qualified_host(), hop.endpoint.port)))
                 .unwrap_or_else(|| format!("proxy-server://{}:{}", server_endpoint.host, server_endpoint.port)) },
             native_encrypted = !direct && upstream_proxy.is_none(),
             "SOCKS5 UDP association initialized"
@@ -227,6 +243,8 @@ impl UdpAssociation {
                     None
                 } else if let Some(proxy) = upstream_proxy {
                     super::usage::meter(usage, &proxy.host, proxy.port)
+                } else if let Some(hop) = chosen {
+                    usage.map(|h| h.meter(hop.endpoint, Some(hop.node_id)))
                 } else {
                     super::usage::meter(usage, &server_endpoint.host, server_endpoint.port)
                 },

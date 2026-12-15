@@ -5,15 +5,16 @@
 //! What depends on the live proxy — its node catalogue, listener state and
 //! upstream switching — belongs to a [`Host`] that the embedding process
 //! implements.
+pub use proxy_controller_client::{AccessReader, AccessStatus, InvalidToken, ReadError, Token};
 mod mcp;
 mod routes;
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{fmt, io};
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
@@ -29,7 +30,6 @@ use proxy_routing::{NodeId, Rule, RuleSet, RulesError, Site, SiteRules, Target};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -42,40 +42,6 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds slow clients and a host that never answers. A switch the host has
 /// already started still finishes there.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Snafu)]
-#[snafu(display("A controller token is 32 to 256 printable ASCII characters without spaces"))]
-pub struct InvalidToken;
-
-/// The bearer secret, separate from every proxy and control-plane credential.
-#[derive(Clone)]
-pub struct Token(Arc<str>);
-
-impl TryFrom<String> for Token {
-    type Error = InvalidToken;
-
-    fn try_from(token: String) -> Result<Self, InvalidToken> {
-        if !(32..=256).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(InvalidToken);
-        }
-        Ok(Self(token.into()))
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(..)")
-    }
-}
-
-impl Token {
-    fn authorizes(&self, header: Option<&HeaderValue>) -> bool {
-        let supplied = header
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .unwrap_or_default();
-        supplied.ct_eq(self.0.as_bytes()).into()
-    }
-}
 
 /// A selectable node and the endpoints it can be reached on, at most one per
 /// carrier.
@@ -174,6 +140,12 @@ pub enum ApiError {
     RouteInUse,
     #[snafu(display("Check probe intervals, concurrency, jitter and idle window."))]
     InvalidPolicy,
+    #[snafu(display("Check the access endpoints, graph bindings and version policy."))]
+    InvalidAccess,
+    #[snafu(display("Reload the access policy and graph bindings before saving."))]
+    AccessConflict,
+    #[snafu(display("This node requires a newer wire version."))]
+    WireMinimum,
     #[snafu(display(
         "Use a domain, hostname glob such as *example*, IP address or HTTP(S) URL with an \
          optional port, and a direct, node or graph target."
@@ -213,15 +185,17 @@ impl ApiError {
             | Self::InvalidRule
             | Self::InvalidRuleLimit
             | Self::InvalidGraph
+            | Self::InvalidAccess
             | Self::InvalidPolicy => StatusCode::BAD_REQUEST,
             Self::RuleStorage
+            | Self::AccessConflict
             | Self::RuleLimitReached
             | Self::RuleLimitBelowCount
             | Self::RouteInUse
             | Self::NotRunning
             | Self::Busy
             | Self::SwitchFailed => StatusCode::CONFLICT,
-            Self::UnsupportedTransport => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::WireMinimum | Self::UnsupportedTransport => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
@@ -389,6 +363,9 @@ async fn serve_connection<H: Host>(
 #[derive(Clone, Copy)]
 enum Route {
     OpenApi,
+    Access,
+    SetAccess,
+    RefreshAccess,
     Nodes,
     Status,
     Usage,
@@ -417,6 +394,8 @@ impl Route {
     fn find(method: &Method, path: &str) -> Result<Self, ApiError> {
         let allowed: &[(Method, Self)] = match path {
             "/v1/openapi.json" => &[(Method::GET, Self::OpenApi)],
+            "/v1/access" => &[(Method::GET, Self::Access), (Method::PUT, Self::SetAccess)],
+            "/v1/access/refresh" => &[(Method::POST, Self::RefreshAccess)],
             "/v1/nodes" => &[(Method::GET, Self::Nodes)],
             "/v1/status" => &[(Method::GET, Self::Status)],
             "/v1/usage" => &[(Method::GET, Self::Usage)],
@@ -523,6 +502,15 @@ impl<H: Host> Shared<H> {
             Route::Switch => {
                 let selection = read_json(request, ApiError::InvalidRequest).await?;
                 encode(&self.host.switch(selection).await?)
+            }
+            Route::Access => encode(&self.rules.access_status()),
+            Route::SetAccess => {
+                let input = read_json(request, ApiError::InvalidAccess).await?;
+                encode(&self.set_access(input).await?)
+            }
+            Route::RefreshAccess => {
+                let input = read_json(request, ApiError::InvalidAccess).await?;
+                encode(&self.refresh_access(input)?)
             }
             Route::Graphs => encode(&self.routes()),
             Route::PauseGraphs => {
@@ -684,9 +672,14 @@ async fn read_json<T: DeserializeOwned>(
     request: Request<Incoming>,
     invalid: ApiError,
 ) -> Result<T, ApiError> {
+    let limit = if request.uri().path() == "/v1/access" {
+        64 * 1024
+    } else {
+        MAX_BODY_BYTES
+    };
     let body = tokio::time::timeout(
         BODY_TIMEOUT,
-        Limited::new(request.into_body(), MAX_BODY_BYTES).collect(),
+        Limited::new(request.into_body(), limit).collect(),
     )
     .await
     .map_err(|_| invalid)?

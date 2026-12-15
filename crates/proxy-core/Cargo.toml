@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+proxy-http-client.workspace = true
+proxy-path-quality.workspace = true
+proxy-wire.workspace = true
 schemars = { workspace = true, optional = true }
 proxy-state.workspace = true
 proxy-nodes.workspace = true
@@ -21,7 +24,7 @@ tokio-util = { workspace = true, optional = true }
 
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 
 # Error handling
 snafu = { workspace = true }
@@ -100,7 +103,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
-schema = ["dep:schemars"]
+schema = ["dep:schemars", "proxy-wire/schema"]
 # Store builds never disclose lookup targets or download a GeoIP database.
 no-external-geo = []
 default = ["tokio", "auto-proxy"]

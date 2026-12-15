@@ -5,6 +5,28 @@ Hong Kong stops responding, a new connection can use Singapore, with Tokyo
 as the last choice. The first reachable candidate carries the whole session.
 Traffic does not pass through all three proxies.
 
+## Forwarding quality and automatic access
+
+A healthy Ping measures the entry path. It can still succeed during severe
+download loss. **Website rules → Access** shows forwarding quality separately.
+Existing ordered graphs only observe traffic. Enable **Skip isolated paths**
+on a graph to exclude an isolated pin on new streams. Group adjacent pins at
+the same priority if a degraded path should yield to a healthier peer in
+that group. A single endpoint outside the graph cannot join it automatically.
+
+Two attributable timeouts in 15 seconds degrade a path. Three across at least
+two destinations and two one-second intervals can isolate it for 30 seconds.
+An independent congestion report can corroborate a simultaneous burst.
+A single slow site, idle tunnels and Ping alone cannot trigger isolation.
+Recovery needs two forwarding successes at least two seconds apart.
+New requests may use a different authorized pin. Existing streams keep their
+session and no application bytes are replayed.
+
+Graph policies retain the complete chain they were approved for. After an
+edit, review the new order and save it in **Access**. Until then a stale
+binding fails closed. See the [protocol and policy examples](adaptive-access.md)
+and the [controller operations](local-controller.md#adaptive-access).
+
 ## Set up a graph in CipherRelay
 
 1. Load the **Nodes** catalogue. In **Website rules → Route graphs**, choose

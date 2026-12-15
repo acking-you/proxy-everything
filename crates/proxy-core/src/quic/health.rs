@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use proxy_path_quality::Downlink;
 use quinn::{Connection, ConnectionError, ConnectionStats, FrameStats, Side};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const HISTORY_LEN: usize = 6;
 const ACK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -56,7 +58,114 @@ pub(super) struct Health {
     progress: Mutex<Progress>,
 }
 
+type Reading = (Instant, quinn::PathStats);
+
+#[derive(Default)]
+struct Window {
+    path: Option<SocketAddr>,
+    history: std::collections::VecDeque<Reading>,
+    reply: Option<(Instant, Downlink)>,
+    sequence: u64,
+    congested: bool,
+}
+
+impl Window {
+    fn check_baseline(&mut self, now: Instant, path: SocketAddr, stats: &quinn::PathStats) {
+        if self.path != Some(path)
+            || self.history.back().is_some_and(|(at, prev)| {
+                now.duration_since(*at) > Duration::from_secs(2)
+                    || stats.sent_packets < prev.sent_packets
+                    || stats.lost_packets < prev.lost_packets
+                    || stats.congestion_events < prev.congestion_events
+            })
+        {
+            self.history.clear();
+            self.reply = None;
+            self.path = Some(path);
+            self.congested = false;
+        }
+    }
+
+    fn push(&mut self, now: Instant, path: SocketAddr, stats: quinn::PathStats) {
+        self.check_baseline(now, path, &stats);
+        self.reply = None;
+        if self.history.len() == HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back((now, stats));
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    fn sample(&self, now: Instant, path: SocketAddr) -> Option<Downlink> {
+        if self.path != Some(path) || self.history.len() < HISTORY_LEN {
+            return None;
+        }
+        Self::delta(
+            self.sequence,
+            now,
+            self.history.front()?,
+            self.history.back()?,
+        )
+    }
+
+    /// End the report at the first query in this tick. Using the previous tick
+    /// can miss a burst until the next client poll, five seconds later. Repeated
+    /// queries see the same sequence and counters with an updated age.
+    fn report(
+        &mut self,
+        now: Instant,
+        path: SocketAddr,
+        stats: quinn::PathStats,
+    ) -> Option<Downlink> {
+        // Concurrent reads can reach this lock out of order. A late query
+        // must not discard the newer baseline or reuse a future report.
+        if self.history.back().is_some_and(|(at, _)| *at > now)
+            || self.reply.as_ref().is_some_and(|(end, _)| *end > now)
+        {
+            return None;
+        }
+        self.check_baseline(now, path, &stats);
+        if self.history.len() < HISTORY_LEN {
+            return None;
+        }
+        if let Some((end, mut reply)) = self.reply {
+            reply.age_ms = now.duration_since(end).as_millis().try_into().ok()?;
+            return Some(reply);
+        }
+        // Use a full window without carrying an extra second of old traffic.
+        let start = self
+            .history
+            .iter()
+            .rev()
+            .find(|(at, _)| now.duration_since(*at) >= Duration::from_secs(4))?;
+        let reply = Self::delta(self.sequence.wrapping_add(1), now, start, &(now, stats))?;
+        self.sequence = reply.seq;
+        self.reply = Some((now, reply));
+        Some(reply)
+    }
+
+    fn delta(seq: u64, now: Instant, (start, a): &Reading, (end, b): &Reading) -> Option<Downlink> {
+        let window_ms = end.duration_since(*start).as_millis().try_into().ok()?;
+        if !(4000..=6000).contains(&window_ms) {
+            return None;
+        }
+        let value = Downlink {
+            seq,
+            window_ms,
+            age_ms: now.duration_since(*end).as_millis().try_into().ok()?,
+            sent: b.sent_packets.checked_sub(a.sent_packets)?,
+            lost: b.lost_packets.checked_sub(a.lost_packets)?,
+            congestion_events: b.congestion_events.checked_sub(a.congestion_events)?,
+            cwnd_bytes: b.cwnd.try_into().ok()?,
+            mtu_bytes: b.current_mtu,
+            rtt_ms: b.rtt.as_millis().try_into().ok()?,
+        };
+        value.valid().then_some(value)
+    }
+}
+
 struct Progress {
+    window: Window,
     previous: ConnectionStats,
     last_rx: Instant,
     last_ack: Instant,
@@ -66,6 +175,7 @@ struct Progress {
 impl Progress {
     fn new(now: Instant, stats: ConnectionStats) -> Self {
         Self {
+            window: Window::default(),
             previous: stats,
             last_rx: now,
             last_ack: now,
@@ -119,6 +229,18 @@ impl Health {
         health
     }
 
+    pub fn downlink(&self, connection: &Connection) -> Option<Downlink> {
+        let path = connection.remote_address();
+        let stats = connection.stats().path;
+        let now = Instant::now();
+        // Quinn exposes the address and counters separately. Discard a sample
+        // spanning a path change and never hold its locks with the monitor lock.
+        if connection.remote_address() != path {
+            return None;
+        }
+        self.progress.lock().window.report(now, path, stats)
+    }
+
     async fn monitor(self: Arc<Self>, connection: Connection) {
         let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -143,6 +265,19 @@ impl Health {
                         // Observe ACKs before deciding: a late but valid reply
                         // wins over the sampling timer at the deadline.
                         progress.observe(now, stats);
+                        if self.side == Side::Server {
+                            let path = connection.remote_address();
+                            let window = &mut progress.window;
+                            window.push(now, path, stats.path);
+                            if let Some(sample) = window.sample(now, path) {
+                                let congested = sample.congested(0);
+                                if congested != window.congested {
+                                    window.congested = congested;
+                                    tracing::info!(carrier = "quic", direction = "downlink",
+                                        connection_id = self.id, congested, ?sample, "QUIC send quality changed");
+                                }
+                            }
+                        }
                         progress.stalled(now, &stats)
                     };
                     if self.side == Side::Client && stalled && !self.isolated.is_cancelled() {
@@ -239,6 +374,87 @@ fn close_details(reason: &ConnectionError) -> (&'static str, Option<u64>, bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_samples_are_connection_local_fresh_and_reset_on_migration() {
+        let start = Instant::now();
+        let path = "127.0.0.1:1234".parse().unwrap();
+        let mut window = Window::default();
+        let mut stats = quinn::PathStats::default();
+        stats.cwnd = 4300;
+        stats.current_mtu = 1452;
+        for i in 0..6 {
+            stats.sent_packets += 10;
+            stats.lost_packets += 2;
+            stats.congestion_events += 1;
+            window.push(start + Duration::from_secs(i), path, stats);
+        }
+        let now = start + Duration::from_secs(6);
+        let sample = window.sample(now, path).unwrap();
+        assert_eq!((sample.sent, sample.lost, sample.age_ms), (50, 10, 1000));
+        assert!(sample.congested(2000));
+        assert!(!sample.congested(2001));
+        let new_path = "127.0.0.1:2234".parse().unwrap();
+        assert!(window.sample(now, new_path).is_none());
+        // A migration between monitor ticks must invalidate the old window
+        // even if the address changes back before the next tick.
+        assert!(window.report(now, new_path, stats).is_none());
+        assert!(window.report(now, path, stats).is_none());
+        for i in 0..6 {
+            window.push(now + Duration::from_secs(i), new_path, stats);
+        }
+        let end = now + Duration::from_secs(5);
+        assert!(window.report(end, new_path, stats).is_some());
+        let late = end + Duration::from_secs(3);
+        assert!(window.report(late, new_path, stats).is_none());
+        window.push(late, new_path, stats);
+        assert!(window.sample(late, new_path).is_none());
+    }
+
+    #[test]
+    fn report_includes_losses_after_the_tick_and_reuses_its_sequence_until_the_next_tick() {
+        let start = Instant::now();
+        let path = "127.0.0.1:1234".parse().unwrap();
+        let mut window = Window::default();
+        let mut stats = quinn::PathStats::default();
+        stats.cwnd = 4300;
+        stats.current_mtu = 1452;
+        for i in 0..6 {
+            stats.sent_packets += 20;
+            window.push(start + Duration::from_secs(i), path, stats);
+        }
+        let now = start + Duration::from_millis(5500);
+        let previous = window.sample(now, path).unwrap();
+        assert!(!previous.congested(0));
+        stats.sent_packets += 10;
+        stats.lost_packets += 9;
+        stats.congestion_events += 3;
+        let report = window.report(now, path, stats).unwrap();
+        assert!(report.seq > previous.seq && report.congested(3000));
+        assert_eq!((report.window_ms, report.sent, report.lost), (4500, 90, 9));
+        stats.sent_packets += 40;
+        let duplicate = window
+            .report(now + Duration::from_millis(250), path, stats)
+            .unwrap();
+        assert_eq!(
+            duplicate,
+            Downlink {
+                age_ms: 250,
+                ..report
+            }
+        );
+        let next = start + Duration::from_secs(6);
+        window.push(next, path, stats);
+        let fresh = window.report(next, path, stats).unwrap();
+        assert!(fresh.seq > report.seq);
+        assert_eq!(fresh.sent, 110);
+        let mut regressed = stats;
+        regressed.sent_packets = 0;
+        assert!(window.report(now, path, regressed).is_none());
+        assert_eq!(window.report(next, path, stats), Some(fresh));
+        assert!(window.report(next, path, regressed).is_none());
+        assert!(window.report(next, path, stats).is_none());
+    }
 
     #[test]
     fn missing_acks_isolate_transmissions_without_treating_udp_or_retries_as_progress() {

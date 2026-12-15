@@ -2,7 +2,7 @@
 
 The [local controller](local-controller.md) also speaks the Model Context
 Protocol. It serves Streamable HTTP at `http://127.0.0.1:<port>/mcp` on the
-same port and with the same bearer token as the REST API. The 16 tools share
+same port and with the same bearer token as the REST API. The 19 tools share
 the listener's live configuration. See [route graphs and node health](routing.md)
 for matching order and [the REST table](local-controller.md#route-graphs-and-health)
 for response details.
@@ -20,6 +20,9 @@ for response details.
 | `delete_route_graph` | Remove an unreferenced graph | `id` |
 | `resolve_route` | Preview a destination without network activity | `url` or `host` with optional `port` |
 | `get_traffic_usage` | Read [daily upload and download bytes per node](traffic-usage.md) for the last 30 local days | `{}` |
+| `get_access_status` | Read [adaptive access](local-controller.md#adaptive-access) policy, forwarding quality and verified choices without scheduling probes | `{}` |
+| `set_access_policy` | Replace the policy atomically | `expected_generation`, `policy`, optional `expected_chains` (required when rebinding) and `reset_minimum` |
+| `refresh_access` | Queue a capability recheck for a configured node while the listener is running | `node_id` |
 | `get_probe_scheduler` | Read policy, graph activity, deadlines and health | `{}` |
 | `set_probe_scheduler` | Update the supplied settings | Any subset of the [policy fields](routing.md#probe-schedule) |
 | `get_node_health` | Read cached node status | `{}` |
@@ -28,7 +31,8 @@ for response details.
 
 `get_proxy_state`, `switch_node` and `set_website_rule` return the same typed
 state. The other tools return the relevant route list, preview, scheduler,
-health, traffic usage, probe receipt or event list. A typical state response looks like this.
+health, traffic usage, access status, refresh receipt, probe receipt or event list.
+A typical state response looks like this.
 
 ```json
 {

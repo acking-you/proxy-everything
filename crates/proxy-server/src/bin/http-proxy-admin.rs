@@ -11,6 +11,7 @@ use proxy_core::metrics::{
 };
 use proxy_core::nodes::{NodeGroup, NodeInfo};
 use proxy_core::relay::{LoadBalanceAlgo, RelayConfig, RelayStatus, UpstreamTarget};
+use proxy_core::secure_transport::ConfiguredWire;
 use proxy_core::socks5::Socks5Update;
 
 #[derive(Parser, Debug)]
@@ -40,6 +41,8 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     Ping,
+    /// Read encrypted capability offers from this exact listener without a token.
+    Access,
     /// Manage the server's authenticated SOCKS5 listener (JSON includes credentials).
     Socks5 {
         #[command(subcommand)]
@@ -336,6 +339,7 @@ fn error_response(error: impl ToString) -> ControlResponse {
 /// What a command prints: a control response, or a link assembled locally.
 enum Output {
     Response(ControlResponse),
+    Access(Option<proxy_core::control::access::Reply>),
     Link { url: String, udp: bool },
 }
 
@@ -343,6 +347,11 @@ impl Output {
     /// Print as JSON and report success.
     fn print(&self) -> bool {
         let (json, ok) = match self {
+            Self::Access(access) => (
+                serde_json::json!({"ok":true,"result":{"type":"pong"},"access": access})
+                    .to_string(),
+                true,
+            ),
             Self::Response(response) => (
                 serde_json::to_string(response).expect("serialize control response"),
                 response.ok,
@@ -423,6 +432,19 @@ fn validate_server_host(host: &str) -> Result<()> {
 async fn run(cli: Cli) -> Result<Output> {
     validate_server_host(&cli.server_host)?;
     let session_key = resolve_session_key(&cli);
+    if matches!(cli.command, Command::Access) {
+        use proxy_core::control::access::Query;
+        let endpoint =
+            proxy_core::upstream::UpstreamAddress::from_host(&cli.server_host, cli.server_port)?;
+        let wire = proxy_core::secure_transport::WireProtocol::configured()?;
+        return Ok(Output::Access(
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                let mut client = ControlClient::discover_at(&endpoint, wire, session_key).await?;
+                client.access(Query::discover()).await
+            })
+            .await??,
+        ));
+    }
     let mut client =
         ControlClient::connect(&cli.server_host, cli.server_port, Some(session_key)).await?;
     let token = cli.token.clone();
@@ -499,6 +521,7 @@ async fn run(cli: Cli) -> Result<Output> {
                 .await
                 .map_err(Into::into)
         }
+        Command::Access => unreachable!("access uses its own bounded connection"),
         Command::Ping => client.ping(token).await.map_err(Into::into),
         Command::Nodes { command } => match command {
             NodesCommand::List => {

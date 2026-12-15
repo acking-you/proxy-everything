@@ -9,6 +9,7 @@ repository.workspace = true
 proxy-state.workspace = true
 quinn = { workspace = true }
 proxy-core.workspace = true
+proxy-relay-access.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

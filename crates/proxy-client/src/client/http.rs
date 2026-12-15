@@ -8,8 +8,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{
     ForwardContext, ForwarderProvider, HeaderContext, HttpProxySnafu, ProxyContext,
-    ServerConnection, TcpForwardImpl, connect_native, get_endpoint_stream, get_tcp_stream,
-    split_and_wrap,
+    ServerConnection, TcpForwardImpl, get_endpoint_stream, get_tcp_stream, split_and_wrap,
 };
 
 #[derive(Debug, Snafu)]
@@ -215,6 +214,7 @@ impl ForwarderProvider for HttpProxierProvider {
             need_proxy,
             msg_key,
             mut meter,
+            observation,
         } = self.get_server_stream(&mut context).await?;
         // Legacy headers are prepended below and pass through the copy observer.
         // CONNECT itself is local proxy negotiation, not a payload.
@@ -240,7 +240,9 @@ impl ForwarderProvider for HttpProxierProvider {
                 need_proxy,
                 host: self.host,
                 port: self.port,
+                http_request: !self.has_ssl,
                 msg_key,
+                observation,
                 meter,
             },
             client_reader,
@@ -299,6 +301,7 @@ impl HttpProxierProvider {
                     stream: server_stream,
                     need_proxy: false,
                     msg_key: None,
+                    observation: None,
                     meter: None,
                 });
             }
@@ -367,6 +370,7 @@ impl HttpProxierProvider {
                     stream: server_stream,
                     need_proxy: true,
                     msg_key: None,
+                    observation: None,
                     meter: super::usage::meter(
                         context.usage,
                         &upstream_proxy.host,
@@ -379,7 +383,8 @@ impl HttpProxierProvider {
             // concurrent node switch cannot mix address generations.
             let server_endpoint = runtime::server_endpoint();
             let mut connection = if context.force_proxy {
-                connect_native(
+                super::connection::connect_ordinary(
+                    context.site_rules,
                     &self.host,
                     self.port,
                     &server_endpoint.host,
@@ -398,7 +403,10 @@ impl HttpProxierProvider {
                             .proxy_server
                             .as_ref()
                             .unwrap_or(&server_endpoint.host);
-                        connect_native(
+                        super::connection::connect_ordinary(
+                            context
+                                .site_rules
+                                .filter(|_| proxy_status.proxy_server.is_none()),
                             &self.host,
                             self.port,
                             server_ip,
@@ -416,6 +424,7 @@ impl HttpProxierProvider {
                         .await?,
                         need_proxy: false,
                         msg_key: None,
+                        observation: None,
                         meter: None,
                     },
                 }

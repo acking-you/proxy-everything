@@ -312,3 +312,80 @@ impl<H: Host> Shared<H> {
         self.rules.request_probe(request).map_err(Into::into)
     }
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RefreshAccess {
+    node_id: NodeId,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(super) struct AccessReceipt {
+    queued: usize,
+}
+
+impl From<proxy_routing::access::PolicyError> for ApiError {
+    fn from(error: proxy_routing::access::PolicyError) -> Self {
+        use proxy_routing::access::PolicyError;
+        match error {
+            PolicyError::Invalid { .. } => Self::InvalidAccess,
+            PolicyError::Conflict => Self::AccessConflict,
+            PolicyError::Minimum => Self::WireMinimum,
+            PolicyError::UnknownNode => Self::UnknownNode,
+            PolicyError::Offline => Self::Unavailable,
+            PolicyError::Storage { .. } | PolicyError::Worker { .. } => {
+                tracing::warn!(error=%proxy_core::util::error_report(&error), "access policy operation failed");
+                Self::Unavailable
+            }
+        }
+    }
+}
+
+impl<H: Host> Shared<H> {
+    pub(super) async fn set_access(
+        &self,
+        input: proxy_routing::access::Apply,
+    ) -> Result<proxy_routing::access::Status, ApiError> {
+        let _ordered = self.edits.lock().await;
+        let (generation, previous) = self.rules.access_policy();
+        if generation != input.expected_generation {
+            return Err(ApiError::AccessConflict);
+        }
+        // The controller cannot grant itself the right to contact an arbitrary
+        // test server or expand a catalogue with a server-chosen port.
+        if input.policy.test_source.is_some() && input.policy.test_source != previous.test_source {
+            return Err(ApiError::InvalidAccess);
+        }
+        if let Some(up) = &input.policy.upstream {
+            let authorized = previous.upstream.as_ref().is_some_and(|old| {
+                old.node_id == up.node_id
+                    && old.endpoints == up.endpoints
+                    && (old.dedicated_key || !up.dedicated_key)
+                    && (old.allow_advertised_ports || !up.allow_advertised_ports)
+            });
+            if !authorized {
+                if up.allow_advertised_ports || up.dedicated_key {
+                    return Err(ApiError::InvalidAccess);
+                }
+                let nodes = self.host.nodes().await?;
+                let node = nodes
+                    .iter()
+                    .find(|n| n.id == up.node_id)
+                    .ok_or(ApiError::UnknownNode)?;
+                if !up.endpoints.iter().all(|e| node.endpoints.contains(e)) {
+                    return Err(ApiError::UnsupportedTransport);
+                }
+            }
+        }
+        let rules = self.rules.clone();
+        tokio::task::spawn_blocking(move || rules.apply_access(input))
+            .await
+            .map_err(|_| ApiError::Unavailable)??;
+        Ok(self.rules.access_status())
+    }
+
+    pub(super) fn refresh_access(&self, request: RefreshAccess) -> Result<AccessReceipt, ApiError> {
+        let queued = self.rules.refresh_access(&request.node_id)?;
+        Ok(AccessReceipt { queued })
+    }
+}

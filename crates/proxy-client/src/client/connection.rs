@@ -24,6 +24,7 @@ pub struct ServerConnection {
     pub need_proxy: bool,
     /// Optional session encryption key.
     pub msg_key: Option<Cow<'static, str>>,
+    pub(super) observation: Option<proxy_routing::access::ObservationGuard>,
     pub(super) meter: Option<proxy_usage::Meter>,
 }
 
@@ -60,6 +61,7 @@ pub async fn resolve_server_connection(
         upstream_proxy,
         honor_forced_direct,
         None,
+        None,
     )
     .await
 }
@@ -70,6 +72,7 @@ pub(super) async fn resolve_with_usage(
     #[cfg(feature = "auto-proxy")] sender: Option<&RouteSelector>,
     upstream_proxy: Option<&ExternalProxyTarget>,
     honor_forced_direct: bool,
+    rules: Option<&proxy_routing::SiteRules>,
     usage: super::usage::HistoryRef<'_>,
 ) -> Result<ServerConnection> {
     use proxy_core::config::runtime;
@@ -91,6 +94,7 @@ pub(super) async fn resolve_with_usage(
             stream: get_tcp_stream(host, port, "[NOPROXY-FORCED] compiled-in direct host").await?,
             need_proxy: false,
             msg_key: None,
+            observation: None,
             meter: None,
         });
     }
@@ -116,6 +120,7 @@ pub(super) async fn resolve_with_usage(
             stream: stream.into(),
             need_proxy: true,
             msg_key: None,
+            observation: None,
             meter: super::usage::meter(usage, &upstream_proxy.host, upstream_proxy.port),
         });
     }
@@ -141,6 +146,7 @@ pub(super) async fn resolve_with_usage(
                     stream: stream.into(),
                     need_proxy: false,
                     msg_key: None,
+                    observation: None,
                     meter: None,
                 });
             }
@@ -149,6 +155,7 @@ pub(super) async fn resolve_with_usage(
                     stream: get_tcp_stream(host, port, detail).await?,
                     need_proxy: false,
                     msg_key: None,
+                    observation: None,
                     meter: None,
                 });
             }
@@ -159,7 +166,8 @@ pub(super) async fn resolve_with_usage(
         }
     }
 
-    connect_native(
+    connect_ordinary(
+        rules,
         host,
         port,
         &server_endpoint.host,
@@ -340,6 +348,48 @@ pub async fn get_endpoint_stream(
         })
 }
 
+pub(super) async fn adaptive(
+    rules: Option<&proxy_routing::SiteRules>,
+    node: &str,
+    node_port: u16,
+    host: &str,
+    port: u16,
+    class: proxy_routing::access::Class,
+) -> Result<Option<proxy_routing::access::Selected>> {
+    let Some(rules) = rules.filter(|r| r.has_access_upstream()) else {
+        return Ok(None);
+    };
+    let ep =
+        proxy_core::upstream::UpstreamAddress::from_host(node, node_port).map_err(|source| {
+            super::ClientError::Io {
+                source: proxy_core::upstream::address_error(source),
+                uri: None,
+                detail: "parse ordinary upstream",
+            }
+        })?;
+    rules
+        .access_upstream(&ep, host, port, class)
+        .await
+        .transpose()
+        .context(super::AccessSnafu)
+}
+
+pub(super) async fn connect_ordinary(
+    rules: Option<&proxy_routing::SiteRules>,
+    host: &str,
+    port: u16,
+    node: &str,
+    node_port: u16,
+    usage: super::usage::HistoryRef<'_>,
+) -> Result<ServerConnection> {
+    use proxy_routing::access::Class;
+    let class = if port == 53 { Class::Dns } else { Class::Tcp };
+    if let Some(selected) = adaptive(rules, node, node_port, host, port, class).await? {
+        return Ok(ServerConnection::selected(selected, usage));
+    }
+    connect_native(host, port, node, node_port, usage).await
+}
+
 pub(super) async fn connect_native(
     host: &str,
     port: u16,
@@ -383,12 +433,27 @@ impl From<NativeSession> for ServerConnection {
 }
 
 impl ServerConnection {
+    pub(super) fn selected(
+        chosen: proxy_routing::access::Selected,
+        usage: super::usage::HistoryRef<'_>,
+    ) -> Self {
+        let hop = chosen.hop;
+        Self {
+            stream: chosen.stream,
+            msg_key: chosen.legacy_key,
+            need_proxy: true,
+            observation: chosen.observation,
+            meter: usage.map(|h| h.meter(hop.endpoint, Some(hop.node_id))),
+        }
+    }
+
     fn native(session: NativeSession, meter: Option<proxy_usage::Meter>) -> Self {
         let (stream, msg_key) = session.into_parts();
         Self {
             stream,
             need_proxy: true,
             msg_key,
+            observation: None,
             meter,
         }
     }

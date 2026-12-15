@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 pub use proxy_crypto::v3::{MAGIC, SecureStream, accept_v3, connect_v3};
+pub use proxy_wire::{InvalidWireVersion, WireProtocol};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -12,14 +13,6 @@ use crate::upstream::CarrierStream;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-/// An explicitly selected connection protocol. Legacy is the compatibility
-/// default; authentication failures never trigger fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireProtocol {
-    Legacy,
-    V3,
 }
 
 static WIRE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -34,19 +27,16 @@ pub fn set_wire_protocol(protocol: WireProtocol) {
         },
         std::sync::atomic::Ordering::Release,
     );
+    crate::config::runtime::invalidate_access();
 }
 
-impl WireProtocol {
-    /// Parse a stable FFI wire version without changing process configuration.
-    pub fn from_version(version: i32) -> io::Result<Self> {
-        match version {
-            0 => Ok(Self::Legacy),
-            3 => Ok(Self::V3),
-            _ => Err(invalid("unsupported wire protocol")),
-        }
-    }
+/// Read the current process setting separately from the wire representation.
+pub trait ConfiguredWire: Sized {
+    fn configured() -> io::Result<Self>;
+}
 
-    pub fn configured() -> io::Result<Self> {
+impl ConfiguredWire for WireProtocol {
+    fn configured() -> io::Result<Self> {
         match WIRE_OVERRIDE.load(std::sync::atomic::Ordering::Acquire) {
             1 => return Ok(Self::Legacy),
             3 => return Ok(Self::V3),
@@ -85,6 +75,13 @@ impl From<CarrierStream> for ProxyStream {
     }
 }
 impl ProxyStream {
+    pub fn quic_connection(&self) -> Option<crate::quic::ConnectionRef> {
+        match self {
+            Self::Plain { stream, .. } => stream.quic_connection(),
+            Self::Secure(stream) => stream.get_ref().quic_connection(),
+        }
+    }
+
     /// The local endpoint selected by the operating system for the TCP socket.
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {
@@ -174,19 +171,6 @@ impl AsyncWrite for ProxyStream {
         match &mut *self {
             Self::Plain { stream, .. } => Pin::new(stream).poll_shutdown(cx),
             Self::Secure(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn protocol_versions_are_explicit() {
-        assert_eq!(WireProtocol::from_version(0).unwrap(), WireProtocol::Legacy);
-        assert_eq!(WireProtocol::from_version(3).unwrap(), WireProtocol::V3);
-        for version in [-1, 1, 2, 4] {
-            assert!(WireProtocol::from_version(version).is_err());
         }
     }
 }

@@ -33,8 +33,8 @@ const INSTRUCTIONS: &str =
      destinations through it without deleting bindings. set_website_rule sends one website \
      directly, through a node or through a saved route graph. Website host patterns use * as a \
      glob, for example *media*. list_route_graphs and resolve_route explain new connections. \
-     get_probe_scheduler shows health checks. Changes apply to new connections. Only switch_node \
-     can also close open ones.";
+     get_probe_scheduler shows health checks. get_access_status separates Ping from forwarding \
+     quality. Changes apply to new connections. Only switch_node can also close open ones.";
 
 pub(super) type Service<H> = StreamableHttpService<Tools<H>, NeverSessionManager>;
 
@@ -284,6 +284,38 @@ impl<H: Host> Tools<H> {
             shared,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Read the access policy, verified wire versions and actual forwarding quality.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn get_access_status(&self) -> Result<Json<proxy_routing::access::Status>, String> {
+        Ok(Json(self.shared.rules.access_status()))
+    }
+
+    /// Replace the policy for existing catalogue endpoints and graphs at the expected generation.
+    /// Only the local app can authorize a new test source or advertised ports.
+    #[tool(annotations(destructive_hint = true, open_world_hint = false))]
+    async fn set_access_policy(
+        &self,
+        params: Parameters<proxy_routing::access::Apply>,
+    ) -> Result<Json<proxy_routing::access::Status>, String> {
+        self.shared
+            .set_access(params.0)
+            .await
+            .map(Json)
+            .map_err(failure)
+    }
+
+    /// Queue a coalesced capability refresh on a node already bound to this listener.
+    #[tool(annotations(destructive_hint = false, open_world_hint = true))]
+    async fn refresh_access(
+        &self,
+        params: Parameters<super::routes::RefreshAccess>,
+    ) -> Result<Json<super::routes::AccessReceipt>, String> {
+        self.shared
+            .refresh_access(params.0)
+            .map(Json)
+            .map_err(failure)
     }
 
     /// Read ordered fallback graphs, the default ID and per-pin open streams and successful routes

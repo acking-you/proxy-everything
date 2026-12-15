@@ -100,6 +100,13 @@ graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
 
+On clients with native website routing, **Website rules → Access** separates
+entry Ping from forwarding quality. Existing graphs initially observe only.
+Enable **Skip isolated paths** on a graph to avoid stalled paths on new
+streams. Group adjacent pins at the same priority to compare their quality.
+[Adaptive access](docs/adaptive-access.md) also supports verified alternatives
+for a single node. Existing streams stay pinned.
+
 Website rules support hostname globs such as `*media*` and subdomain
 rules such as `*.example.org`. Each profile starts with a 1024-rule limit.
 Change it from the rule count in **Website rules** or via `PUT /v1/rules/limit`.
@@ -111,7 +118,7 @@ The app keeps 30 local calendar days of [traffic usage](docs/traffic-usage.md).
 **Agent access** on desktop and `http-proxy-cli --controller-port` expose the
 same opt-in loopback API for nodes, website rules, graphs, usage and health checks.
 See the [local REST controller](docs/local-controller.md) for curl and OpenAPI
-or [MCP](docs/mcp.md) for the 16 tools available to agents.
+or [MCP](docs/mcp.md) for the 19 tools available to agents.
 
 | Tool | Purpose |
 | --- | --- |
@@ -137,6 +144,7 @@ and [managed SOCKS5](docs/managed-socks5.md).
   [Android VPN](docs/android-vpn.md) · [iOS](docs/ios-development.md) ·
   [Mac App Store edition](docs/mac-app-store.md)
 - **Protocols and design**: [v3 wire protocol](docs/secure-transport-v3.md) ·
+  [adaptive access and forwarding quality](docs/adaptive-access.md) ·
   [network resilience](docs/network-resilience.md) · [endpoint DNS](docs/endpoint-dns.md) ·
   [TUN ICMP echo](docs/tun-icmp-echo.md) ·
   [node probe batching](docs/node-probe-batch.md) · [Rust UI runtime](docs/rust-ui-runtime.md) ·
@@ -164,7 +172,10 @@ On Windows (MSVC toolchain, VS 2022 Build Tools with C++, CMake, FVM):
 Workspace packages live in `crates/*`. Node storage, metrics, state files and
 relay policy build independently as `proxy-nodes`, `proxy-metrics`, `proxy-state`
 and `proxy-relay`. Their previous public paths remain available via
-`proxy-core`. For a focused iteration, run `make test CRATES="proxy-nodes proxy-relay"`.
+`proxy-core`. The standalone `proxy-wire` and `proxy-access-model` crates expose
+endpoint, protocol and access types without the transport runtime.
+See [Rust API migration](docs/adaptive-access.md#rust-调用方升级) for the
+extension traits and typed parse errors. For a focused iteration, run `make test CRATES="proxy-nodes proxy-relay"`.
 
 The Flutter app lives in the `ui/flutter` submodule and runs only through FVM.
 `proxy-core` owns the single mimalloc build (`deps/better_mimalloc_rs`) used by

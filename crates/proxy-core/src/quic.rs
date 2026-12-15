@@ -362,6 +362,46 @@ fn timeout(_: tokio::time::error::Elapsed) -> io::Error {
     )
 }
 
+/// Non-owning handle for sampling the exact authenticated connection.
+/// A status cache must never keep an idle pooled connection alive.
+#[derive(Clone)]
+pub struct ConnectionRef {
+    shared: std::sync::Weak<SharedConnection>,
+    id: usize,
+}
+
+impl ConnectionRef {
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    pub fn downlink(&self) -> Option<proxy_path_quality::Downlink> {
+        let shared = self.shared.upgrade()?;
+        shared.health.downlink(&shared.connection)
+    }
+
+    pub(crate) async fn open_control(&self) -> io::Result<crate::upstream::CarrierStream> {
+        let shared = self
+            .shared
+            .upgrade()
+            .filter(|c| c.is_usable())
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let (send, recv) = tokio::select! {
+            biased;
+            _ = shared.health.isolated.cancelled() => return Err(io::ErrorKind::NotConnected.into()),
+            result = shared.connection.open_bi() => result.map_err(io::Error::other)?,
+        };
+        if !shared.is_usable() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(crate::upstream::CarrierStream::Quic(Box::new(QuicStream {
+            send,
+            recv,
+            shared,
+        })))
+    }
+}
+
 /// One QUIC stream, closed independently of its siblings.
 ///
 /// Dropping it behaves like closing a TCP socket: bytes already written are
@@ -380,6 +420,13 @@ impl QuicStream {
 
     pub fn peer_addr(&self) -> SocketAddr {
         self.shared.connection.remote_address()
+    }
+
+    pub fn connection_ref(&self) -> ConnectionRef {
+        ConnectionRef {
+            shared: Arc::downgrade(&self.shared),
+            id: self.connection_id(),
+        }
     }
 
     pub fn connection_id(&self) -> usize {
@@ -836,6 +883,7 @@ pub fn configure_trust(ca_file: Option<&Path>) -> io::Result<()> {
             config: config.clone(),
         }))
     });
+    crate::config::runtime::invalidate_access();
     Ok(())
 }
 

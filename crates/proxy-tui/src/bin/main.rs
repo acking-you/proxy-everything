@@ -32,6 +32,12 @@ async fn main() -> std::io::Result<()> {
         .or_else(|| std::env::var("SECRET_KEY").ok())
         .or_else(|| Some(DEFAULT_SECRET_KEY.to_string()));
 
+    let access = cli
+        .access_controller_port
+        .map(proxy_controller_client::AccessReader::new)
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let tab_count = TAB_COUNT + usize::from(access.is_some());
     enable_raw_mode()?;
     let mut stdout = stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -60,8 +66,23 @@ async fn main() -> std::io::Result<()> {
     // Auto-refresh timer
     let refresh_interval = Duration::from_secs(cli_arc.refresh);
     let mut last_refresh = std::time::Instant::now();
+    let (access_tx, mut access_rx) = tokio::sync::watch::channel(None);
+    let access_task = access.map(|reader| {
+        tokio::spawn(async move {
+            loop {
+                let view = Arc::new(reader.read().await);
+                if access_tx.send(Some(view)).is_err() {
+                    break;
+                }
+                tokio::time::sleep(refresh_interval.max(Duration::from_secs(1))).await;
+            }
+        })
+    });
 
     loop {
+        if access_rx.has_changed().unwrap_or(false) {
+            state.access = access_rx.borrow_and_update().clone();
+        }
         state.anim_frame = state.anim_frame.wrapping_add(1);
 
         // Check for new data
@@ -181,11 +202,11 @@ async fn main() -> std::io::Result<()> {
                         break;
                     }
                     KeyCode::Tab | KeyCode::Right => {
-                        state.tab_index = (state.tab_index + 1) % TAB_COUNT;
+                        state.tab_index = (state.tab_index + 1) % tab_count;
                         state.page_offset = 0;
                     }
                     KeyCode::BackTab | KeyCode::Left => {
-                        state.tab_index = (state.tab_index + TAB_COUNT - 1) % TAB_COUNT;
+                        state.tab_index = (state.tab_index + tab_count - 1) % tab_count;
                         state.page_offset = 0;
                     }
                     KeyCode::Up => match state.tab_index {
@@ -407,10 +428,10 @@ async fn main() -> std::io::Result<()> {
                     KeyCode::Char('/') if state.tab_index == 4 || state.tab_index == 5 => {
                         state.show_filter = true;
                     }
-                    KeyCode::PageUp if state.tab_index == 4 || state.tab_index == 5 => {
+                    KeyCode::PageUp if state.tab_index >= 4 => {
                         state.page_offset = state.page_offset.saturating_sub(state.page_size);
                     }
-                    KeyCode::PageDown if state.tab_index == 4 || state.tab_index == 5 => {
+                    KeyCode::PageDown if state.tab_index >= 4 => {
                         state.page_offset += state.page_size;
                     }
                     _ => {}
@@ -429,6 +450,10 @@ async fn main() -> std::io::Result<()> {
         }
     }
 
+    if let Some(task) = access_task {
+        task.abort();
+        let _ = task.await;
+    }
     fetcher_handle.abort();
     Ok(())
 }

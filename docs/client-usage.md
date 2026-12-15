@@ -25,7 +25,9 @@ After an interrupted system-proxy session, run `http-proxy-cli --restore-system-
 | `--quic-standby <RULES>` | Per-node QUIC standby ports (`host:primary=standby`, comma-separated; also `PROXY_QUIC_STANDBY`). An empty value drops the rules from the config file and the environment |
 | `--endpoint-dns <POLICY>` | How the server and upstream-proxy hostnames are resolved: `auto` (default: DoH first), `system`, `encrypted`, or a list ending in `system` for plaintext fallback. See [Endpoint DNS](endpoint-dns.md) |
 | `-k, --key` | 32-byte encryption key |
-| `--local-only` | Start only the loopback listener for this session using the profile read-only |
+| `--local-only` | Start only the loopback listener for this session using a read-only snapshot of the profile and its version minima. New minima last for this session only |
+| `--apply-access FILE` | Apply a [versioned JSON update](adaptive-access.md#策略举例) at native profile startup. Maximum 64 KiB. Incompatible with `--local-only` |
+| `--access-status PORT` | Print forwarding decisions from a running [local controller](local-controller.md#adaptive-access) using `CIPHERRELAY_CONTROLLER_TOKEN`, then exit |
 | `--restore-system-settings` | Apply pending desktop network recovery records and exit |
 | `--set-system-proxy` | Auto-set OS proxy (Linux/macOS/Windows) |
 | `--reverse-geo` | Reverse geo logic: proxy CN, direct others |

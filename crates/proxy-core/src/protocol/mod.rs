@@ -41,30 +41,7 @@ use crate::error::{CheckSumSnafu, MaxSizeSnafu, ProtocolIoSnafu, ProxyError};
 
 mod frame;
 pub use frame::{FrameReader, FrameWriter};
-
-/// Transport carried by a proxy connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyTransport {
-    /// A byte-stream TCP connection.
-    #[default]
-    Tcp,
-    /// A SOCKS5 UDP association whose datagrams are framed over the TCP tunnel.
-    UdpAssociate,
-    /// ICMP Echo requests to `host`; `port` selects IPv4 (4) or IPv6 (6).
-    IcmpEcho,
-}
-
-impl ProxyTransport {
-    /// Returns whether this is the original TCP transport.
-    ///
-    /// TCP is omitted from serialized headers so a current client emits the
-    /// same JSON shape as clients released before transport negotiation was
-    /// introduced. UDP associations must always carry an explicit value.
-    fn is_tcp(&self) -> bool {
-        *self == Self::Tcp
-    }
-}
+pub use proxy_wire::ProxyTransport;
 
 /// Type alias for data size fields in the wire protocol.
 pub type DataSize = u32;

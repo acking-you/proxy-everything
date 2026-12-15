@@ -9,7 +9,9 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod access;
 mod check;
+mod environment;
 mod flow;
 mod runtime;
 mod scheduler;
@@ -18,11 +20,12 @@ use arc_swap::ArcSwap;
 pub use check::CheckError;
 pub use flow::HopFlow;
 use parking_lot::Mutex;
+pub use proxy_access_model::{Graph, Hop, MAX_GRAPHS, MAX_HOPS};
 use proxy_core::upstream::UpstreamAddress;
 pub use proxy_route_policy::*;
 pub use runtime::{
-    Decision, GraphActivity, GraphSession, Health, Outcome, ProbeError, ProbeEvent, ProbeReceipt,
-    ProbeRequest, Reachability, RoutePreview, SchedulerStatus, Source,
+    Attempt, Decision, GraphActivity, GraphSession, Health, Outcome, ProbeError, ProbeEvent,
+    ProbeReceipt, ProbeRequest, Reachability, RoutePreview, SchedulerStatus, Source,
 };
 use runtime::{Profile, Runtime};
 use serde::{Deserialize, Serialize};
@@ -62,39 +65,6 @@ pub struct Rule {
     pub site: Site,
     pub target: Target,
 }
-
-/// Pinned during editing. A later catalogue refresh cannot reroute traffic.
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Hop {
-    pub node_id: NodeId,
-    #[serde(flatten)]
-    pub endpoint: UpstreamAddress,
-}
-
-impl Hop {
-    fn same_endpoint(&self, other: &Self) -> bool {
-        let a = &self.endpoint;
-        let b = &other.endpoint;
-        a.port == b.port
-            && a.carrier == b.carrier
-            && a.host
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(b.host.trim_end_matches('.'))
-    }
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Graph {
-    pub id: GraphId,
-    pub name: String,
-    pub chain: Vec<Hop>,
-    pub connect_timeout_ms: u64,
-}
-
-pub const MAX_GRAPHS: usize = 64;
-pub const MAX_HOPS: usize = 8;
 
 /// Website matches and referenced graphs are published as one immutable version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,7 +247,7 @@ impl RuleSet {
                         .chain
                         .iter()
                         .take(index)
-                        .any(|other| hop.same_endpoint(other))
+                        .any(|other| hop.same_endpoint(&other.endpoint))
                 {
                     return InvalidGraphSnafu.fail();
                 }
@@ -408,6 +378,7 @@ pub enum RulesError {
 /// published snapshot and replace the file atomically before publishing.
 #[derive(Debug)]
 pub struct SiteRules {
+    access: Arc<access::Store>,
     path: PathBuf,
     current: ArcSwap<Profile>,
     runtime: Arc<Runtime>,
@@ -418,9 +389,17 @@ pub struct SiteRules {
 impl SiteRules {
     /// Load the rules at `path`; a missing file is an empty rule set.
     pub fn open(path: PathBuf) -> Result<Self, RulesError> {
-        let rules = read(&path)?;
+        Self::open_snapshot(&path, &path)
+    }
+
+    /// Read rules, bindings and wire minima from one profile, directing all
+    /// subsequent writes (including automatic promotions) to the session copy.
+    pub fn open_snapshot(source: &Path, destination: &Path) -> Result<Self, RulesError> {
+        let rules = read(source)?;
+        let access = access::Store::open(source, destination, rules.scheduler().max_concurrency)?;
         Ok(Self {
-            path,
+            path: destination.to_owned(),
+            access,
             current: ArcSwap::from_pointee(Profile::new(Arc::new(rules), None, &[])),
             runtime: Arc::default(),
             edits: Mutex::new(()),
@@ -516,7 +495,7 @@ impl SiteRules {
                 .iter_mut()
                 .find(|g| &g.id == id)
                 .ok_or(InvalidRuleSet::UnknownGraph)?;
-            graph.chain.retain(|hop| !node.same_endpoint(hop));
+            graph.chain.retain(|hop| !node.same_endpoint(&hop.endpoint));
             graph.chain.insert(0, node);
             if resume {
                 config.graphs_paused = false;

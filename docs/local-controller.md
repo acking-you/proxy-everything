@@ -7,6 +7,33 @@ control-plane credentials. The same port also serves these operations as MCP
 tools at `/mcp`; [connect an agent](mcp.md) to call them without writing HTTP
 requests.
 
+## Adaptive access
+
+The same bearer token protects these routes and their MCP equivalents.
+The [v1 access policy](adaptive-access.md#策略举例) is separate from the graph
+file. Existing switch and graph APIs still take concrete endpoints.
+
+| HTTP | MCP | Behaviour |
+| --- | --- | --- |
+| `GET /v1/access` | `get_access_status` | Read the current policy and per-service selections, including passive graph observations. No probe or change to activity |
+| `PUT /v1/access` | `set_access_policy` | Atomically replace the policy using `expected_generation` and `policy`. Returns the updated status |
+| `POST /v1/access/refresh` | `refresh_access` | Queue a bounded recheck of a configured node using `{"node_id":"west"}`. Returns `queued`. Requires a running listener |
+
+Use `expected_chains` in the policy's graph order to check the exact list of
+pins. Changing a binding needs a reviewed chain. `reset_minimum` is a list of
+node IDs and explicitly clears their stored v3 minima. An edit conflict
+returns 409, an invalid policy 400, an unrecognized node 404, an unsupported
+carrier or a version below the minimum 422, and an unavailable listener 503.
+Samples can change without changing the policy generation.
+
+An ordinary upstream must match authorized catalogue endpoints. The controller
+can preserve or remove local grants. Adding an HTTPS test source, trusting a
+dedicated key or enabling server-advertised ports requires local configuration.
+`http-proxy-cli --access-status PORT` and `proxy-tui -H HOST --access-controller-port PORT`
+read this snapshot from loopback. Both take the token from
+`CIPHERRELAY_CONTROLLER_TOKEN`. The separate `http-proxy-admin -H HOST -p PORT access`
+command reads one server's offers using its configured control session.
+
 ## Enable it
 
 **Desktop** — Open **Website rules → Agent access** or **Subscription → Local control API**, turn the switch on,

@@ -9,6 +9,10 @@ use super::socks::SocksError;
 pub enum ClientError {
     #[snafu(display("No available endpoint in the selected route graph"))]
     RouteUnavailable,
+    #[snafu(display("Adaptive upstream unavailable"))]
+    Access {
+        source: proxy_routing::access::AccessError,
+    },
     #[snafu(display("Route endpoint did not pass the readiness check"))]
     RouteCheck { source: proxy_routing::CheckError },
     #[snafu(display(

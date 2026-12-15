@@ -13,20 +13,26 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/acking-you/proxy-everything"
 
 [workspace.dependencies]
 galaxy-geometry = { path = "crates/galaxy-geometry" }
+proxy-access = { path = "crates/proxy-access" }
+proxy-access-model = { path = "crates/proxy-access-model" }
 proxy-client = { path = "crates/proxy-client" }
 proxy-controller = { path = "crates/proxy-controller" }
+proxy-controller-client = { path = "crates/proxy-controller-client" }
 proxy-core = { path = "crates/proxy-core" }
 proxy-crypto = { path = "crates/proxy-crypto" }
+proxy-http-client = { path = "crates/proxy-http-client" }
 proxy-metrics = { path = "crates/proxy-metrics" }
+proxy-path-quality = { path = "crates/proxy-path-quality" }
 proxy-nodes = { path = "crates/proxy-nodes" }
 proxy-relay = { path = "crates/proxy-relay" }
+proxy-relay-access = { path = "crates/proxy-relay-access" }
 proxy-route-policy = { path = "crates/proxy-route-policy" }
 proxy-routing = { path = "crates/proxy-routing" }
 proxy-server = { path = "crates/proxy-server" }
@@ -35,6 +41,7 @@ proxy-timing-wheel = { path = "crates/proxy-timing-wheel" }
 proxy-ui-services = { path = "crates/proxy-ui-services" }
 proxy-updater = { path = "crates/proxy-updater" }
 proxy-usage = { path = "crates/proxy-usage" }
+proxy-wire = { path = "crates/proxy-wire" }
 
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
@@ -109,6 +116,7 @@ flate2 = "1.1"
 
 # Encoding
 base64 = "0.23"
+hex = "0.4"
 
 # CLI
 clap = { version = "4.6.7", features = ["derive", "env"] }
