@@ -42,10 +42,40 @@
 - 拆出共享协议类型和 HTTP 客户端构造器后，在相同条件下用新构建重复全部 12 组。
   8 组高丢包首次看到新流选择 TCP 的时间为 5.01–6.02 秒，4 组对照持续使用 QUIC，所有入口始终可达。
   360 个小请求均按时完成，无重复交付。6 个零丢包大下载按时完成，30 个带丢包大下载超出时限。
+- 额外对照中，两个进程组共用 Python 事件循环时，一组进程退出会延误另一组转发计时。改为每个进程组独立使用事件循环，
+  在未注入丢包时，固定 QUIC 和自动接入各 30 次冷启动均成功。对同一种子 810 的 12 次高丢包复测中，
+  `d0a0c9f` 有三组约 16 秒才看到 TCP，一组在 16.5 秒观察期内未看到 TCP。一次查询读到第 6 个快照的 7/92，
+  第 7 个快照的丢包已达到 11/84，但下次查询时已是第 12 个快照的 6/88，两次均未触发 8% 阈值。
+  [发送端统计](../crates/proxy-core/src/quic/health.rs)改以本周期第一次实际查询时的计数作为窗口终点。
+  回归测试覆盖窗口中途的突发丢包、序号去重、采样断档、路径变更和计数回退。
+  使用相同种子再跑 12 组，全部在 4.52–6.52 秒间观察到新流选择 TCP。360 个小请求中，
+  3 秒内完成的数量从 210 个变为 293 个。两轮的 360 个请求均在 19 秒内完成。
+  实际数据报数量受转发选择和调度影响，固定种子不会固定包的发送时刻。
 - macOS 开发机通过 `make clippy`、`make fmt`、`cargo test --workspace --locked` 和 `cargo build --workspace --locked`。
-  本次工作区共 483 项通过、0 项失败、6 项按原有标记忽略。另有 47 项 Release 测试全部通过。
+  本次工作区共 484 项通过、0 项失败、6 项按原有标记忽略。另有 51 项 Release 测试全部通过。
   关闭客户端默认功能的构建检查和 iOS 原生接口检查均通过。
   以最新原生库运行 Flutter 分析、245 项测试和 macOS 调试版构建，包含旧操作 ABI、异步回调、图状态和编辑冲突。
+
+### 固定 QUIC 与自动接入对照
+
+使用本分支调试构建，三组均先用 QUIC + v3。每组分别使用相同的 8 个高丢包试验参数，
+各 240 个网页小请求。每个请求单独计时，失败和超过时限的请求也计入分母，在分位数中排到最后。
+只在 QUIC 下行注入目标 17% 的丢包。每秒两次读取状态，不代表同样频率的网络探测。
+
+| v3 接入策略 | 实际丢弃 / 发出数据报 | 3 秒内完成 | 10 秒内完成 | 19 秒内完成 | P90 | 首次观测到 TCP |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 固定 QUIC | 396 / 2766 | 2 | 169 | 222 | 16.771 秒 | 无 |
+| 自动，TCP 走本地回环 | 299 / 2209 | 202 | 240 | 240 | 3.678 秒 | 4.51–5.54 秒 |
+| 自动，TCP 应用数据双向各延迟 113 毫秒 | 305 / 2256 | 204 | 240 | 240 | 3.829 秒 | 4.51–6.52 秒 |
+
+固定组另有 15 次 HTTP 502 和 3 次超时。三组均未发现重复交付，各组原有的 24 个大下载均超过 19 秒。
+两组自动策略另各跑 2 次零丢包和 2 次目标 3% 丢包对照，全部保留 QUIC。
+第三组的 TCP 内核握手、确认和重传仍由本机处理，未注入 TCP 丢包。数据反映特定的回环条件，无法作为公网时限或吞吐承诺。
+
+增加采样间路径变化和并发乱序保护后，在相同条件下又复测 36 组。
+高丢包时固定 QUIC、自动和附加 TCP 延迟三组在 10 秒内分别完成 182、240 和 240 个小请求，
+19 秒内分别完成 230、240 和 240 个。两组自动接入分别在 4.53–11.53 秒和 5.01–6.53 秒看到新流选择 TCP。
+零丢包与低丢包对照均保持 QUIC。各轮结果随调度变化，首次看到 TCP 的时刻也不代表既有请求的完成时间。
 
 ### 分配与依赖范围
 
@@ -77,6 +107,7 @@ cargo test --locked -p proxy-client --test adaptive_access --test local_controll
 cargo test --locked -p proxy-wire -p proxy-access-model --all-features
 cargo test --locked -p proxy-controller-client -p proxy-http-client
 cargo test --locked -p proxy-core control::access
+cargo test --locked -p proxy-core quic::health
 cargo test --locked -p proxy-routing -p proxy-path-quality -p proxy-access -p proxy-controller-client -p proxy-relay-access
 cargo test --locked -p proxy-server --test quic_transport --test relay_integration --test protocol_compatibility
 cargo check --locked -p proxy-client --no-default-features

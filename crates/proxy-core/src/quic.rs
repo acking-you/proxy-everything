@@ -377,7 +377,7 @@ impl ConnectionRef {
 
     pub fn downlink(&self) -> Option<proxy_path_quality::Downlink> {
         let shared = self.shared.upgrade()?;
-        shared.health.downlink(shared.connection.remote_address())
+        shared.health.downlink(&shared.connection)
     }
 
     pub(crate) async fn open_control(&self) -> io::Result<crate::upstream::CarrierStream> {
