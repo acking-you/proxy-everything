@@ -1,6 +1,7 @@
 //! Versioned local policy. Graph indices are resolved once and the original
 //! chain travels with the policy so an edit can never give indices new meaning.
 use std::collections::HashSet;
+use std::hash::RandomState;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,14 +9,30 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use proxy_core::secure_transport::WireProtocol;
 use proxy_core::upstream::UpstreamAddress;
+use proxy_route_policy::{valid_baseline, valid_tiers};
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
-use super::{Class, Plan, Store};
-use crate::{
-    GraphId, Hop, MAX_GRAPHS, MAX_HOPS, NodeId, RuleSet, RulesError, SiteRules, WireChoice,
-    valid_baseline, valid_tiers,
+use super::{
+    Apply, Candidate, Class, Hop, MAX_GRAPHS, MAX_HOPS, Mode, NodeId, Plan, Policy, Routes, Store,
+    WireChoice,
 };
+
+#[derive(Debug, Snafu)]
+pub enum OpenError {
+    #[snafu(display("Could not read access policy from {}", path.display()))]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[snafu(display("{} exceeds the access policy file budget", path.display()))]
+    TooLarge { path: PathBuf },
+    #[snafu(display("Malformed access policy in {}", path.display()))]
+    Decode {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+}
 
 const FILE_LIMIT: usize = 2 * 1024 * 1024;
 const FLOOR_LIMIT: usize = 4096;
@@ -38,105 +55,29 @@ pub enum PolicyError {
     UnknownNode,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    Fixed,
-    Auto,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpstreamPolicy {
-    pub mode: Mode,
-    pub node_id: NodeId,
-    pub endpoints: Vec<UpstreamAddress>,
-    #[serde(default)]
-    pub allow_advertised_ports: bool,
-    /// Explicit operator assertion for v3/TCP discovery. The built-in key
-    /// can never grant the right to add a new port.
-    #[serde(default)]
-    pub dedicated_key: bool,
-    pub wire: WireChoice,
-    pub min_wire: WireProtocol,
-    #[serde(default)]
-    pub legacy_baseline: Vec<usize>,
-    pub setup_budget_ms: u64,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GraphPolicy {
-    pub id: GraphId,
-    #[serde(default)]
-    pub quality_failover: bool,
-    #[serde(default)]
-    pub tiers: Vec<Vec<usize>>,
-    #[serde(default)]
-    pub wire: Option<WireChoice>,
-    #[serde(default)]
-    pub min_wire: Option<WireProtocol>,
-    #[serde(default)]
-    pub legacy_baseline: Vec<usize>,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TestSource {
-    pub url: String,
-    pub sha256: String,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Policy {
-    pub version: u16,
-    #[serde(default)]
-    pub upstream: Option<UpstreamPolicy>,
-    #[serde(default)]
-    pub graphs: Vec<GraphPolicy>,
-    #[serde(default)]
-    pub test_source: Option<TestSource>,
-}
-
-impl Default for Policy {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            upstream: None,
-            graphs: Vec::new(),
-            test_source: None,
-        }
-    }
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Apply {
-    pub expected_generation: u64,
-    pub policy: Policy,
-    /// Optional optimistic check of exact chains, in policy order. Required
-    /// when rebinding an index to a changed graph.
-    #[serde(default)]
-    pub expected_chains: Option<Vec<Vec<Hop>>>,
-    /// Downgrades require an explicit re-registration of a specific node.
-    #[serde(default)]
-    pub reset_minimum: Vec<NodeId>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
-pub(super) struct Floor {
-    pub(super) node_id: NodeId,
+struct Floor {
+    node_id: NodeId,
     host: String,
     class: Class,
 }
 
-impl Floor {
-    pub fn new(hop: &Hop, class: Class) -> Self {
+type Floors = hashbrown::HashSet<Floor, RandomState>;
+
+// Field order matches the owned key's derived Hash. A cached connection
+// borrows both strings. Only the first durable upgrade owns a new key.
+#[derive(Hash)]
+struct FloorRef<'a> {
+    node_id: &'a NodeId,
+    host: &'a str,
+    class: Class,
+}
+
+impl<'a> FloorRef<'a> {
+    fn new(path: &'a Candidate, class: Class) -> Self {
         Self {
-            node_id: hop.node_id.clone(),
-            host: normalized(&hop.endpoint),
+            node_id: &path.hop.node_id,
+            host: &path.canonical_host,
             class: if class == Class::Dns {
                 Class::Tcp
             } else {
@@ -144,9 +85,23 @@ impl Floor {
             },
         }
     }
+
+    fn into_owned(self) -> Floor {
+        Floor {
+            node_id: self.node_id.clone(),
+            host: self.host.to_owned(),
+            class: self.class,
+        }
+    }
 }
 
-fn normalized(addr: &UpstreamAddress) -> String {
+impl hashbrown::Equivalent<Floor> for FloorRef<'_> {
+    fn equivalent(&self, value: &Floor) -> bool {
+        self.node_id == &value.node_id && self.host == value.host && self.class == value.class
+    }
+}
+
+pub(super) fn normalized(addr: &UpstreamAddress) -> String {
     addr.host.trim_end_matches('.').to_ascii_lowercase()
 }
 
@@ -156,7 +111,7 @@ pub(super) struct Saved {
     pub policy: Policy,
     pub bindings: Vec<Vec<Hop>>,
     #[serde(default)]
-    pub floors: HashSet<Floor>,
+    floors: Floors,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -232,9 +187,17 @@ impl Saved {
         Ok(())
     }
 
-    fn bind(&mut self, update: Apply, rules: &RuleSet) -> Result<(), PolicyError> {
+    fn bind(&mut self, update: Apply, rules: &impl Routes) -> Result<(), PolicyError> {
         if self.generation != update.expected_generation {
             return Err(PolicyError::Conflict);
+        }
+        if update.policy.graphs.len() > MAX_GRAPHS
+            || update.reset_minimum.len() > MAX_GRAPHS * MAX_HOPS + 1
+        {
+            return InvalidSnafu {
+                reason: "too many graphs or minimum resets",
+            }
+            .fail();
         }
         self.generation = self
             .generation
@@ -268,27 +231,20 @@ impl Saved {
                 bindings.push(pins.clone());
                 continue;
             }
-            let pins = &rules
-                .graphs()
-                .iter()
-                .find(|spec| spec.id == graph.id)
+            let pins: Vec<_> = rules
+                .pins(&graph.id)
                 .ok_or(PolicyError::Invalid {
                     reason: "unknown graph",
                 })?
-                .chain;
+                .cloned()
+                .collect();
             if expected
                 .or_else(|| previous.map(|(_, old)| old))
-                .is_some_and(|checked| checked != pins)
+                .is_some_and(|checked| checked != &pins)
             {
                 return Err(PolicyError::Conflict);
             }
-            bindings.push(pins.clone());
-        }
-        if update.reset_minimum.len() > crate::MAX_GRAPHS * MAX_HOPS + 1 {
-            return InvalidSnafu {
-                reason: "too many minimum resets",
-            }
-            .fail();
+            bindings.push(pins);
         }
         self.floors
             .retain(|f| !update.reset_minimum.contains(&f.node_id));
@@ -330,10 +286,9 @@ impl Saved {
             }
             for previous in &self.policy.graphs {
                 if !update.policy.graphs.iter().any(|g| g.id == previous.id)
-                    && rules.graphs().iter().any(|g| {
-                        g.id == previous.id
-                            && g.chain.iter().any(|p| locked(&p.node_id, &p.endpoint))
-                    })
+                    && rules
+                        .pins(&previous.id)
+                        .is_some_and(|mut pins| pins.any(|p| locked(&p.node_id, &p.endpoint)))
                 {
                     return Err(PolicyError::Minimum);
                 }
@@ -359,11 +314,11 @@ impl Saved {
 pub(super) struct Journal {
     path: PathBuf,
     saved: Mutex<Saved>,
-    floors: ArcSwap<HashSet<Floor>>,
+    floors: ArcSwap<Floors>,
 }
 
 impl Journal {
-    pub fn open(path: &Path, destination: &Path, limit: usize) -> Result<(Self, Plan), RulesError> {
+    pub fn open(path: &Path, destination: &Path, limit: usize) -> Result<(Self, Plan), OpenError> {
         use std::io::Read;
         let path = path.with_extension("access.json");
         let saved: Saved = match std::fs::File::open(&path) {
@@ -371,25 +326,25 @@ impl Journal {
                 let mut bytes = Vec::new();
                 file.take(FILE_LIMIT as u64 + 1)
                     .read_to_end(&mut bytes)
-                    .map_err(|source| RulesError::Read {
+                    .map_err(|source| OpenError::Read {
                         path: path.clone(),
                         source,
                     })?;
                 if bytes.len() > FILE_LIMIT {
-                    return Err(RulesError::TooLarge { path });
+                    return Err(OpenError::TooLarge { path });
                 }
-                serde_json::from_slice(&bytes).map_err(|source| RulesError::Decode {
+                serde_json::from_slice(&bytes).map_err(|source| OpenError::Decode {
                     path: path.clone(),
                     source,
                 })?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
-            Err(source) => return Err(RulesError::Read { path, source }),
+            Err(source) => return Err(OpenError::Read { path, source }),
         };
         let plan = saved
             .validate()
             .and_then(|()| Plan::compile(&saved, limit))
-            .map_err(|e| RulesError::Read {
+            .map_err(|e| OpenError::Read {
                 path: path.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
             })?;
@@ -416,9 +371,9 @@ impl Journal {
         nodes
     }
 
-    pub fn requires_v3(&self, hop: &Hop, class: Class) -> bool {
+    pub fn requires_v3(&self, path: &Candidate, class: Class) -> bool {
         let floors = self.floors.load();
-        !floors.is_empty() && floors.contains(&Floor::new(hop, class))
+        !floors.is_empty() && floors.contains(&FloorRef::new(path, class))
     }
 
     fn persist(&self, next: &Saved) -> Result<(), PolicyError> {
@@ -444,17 +399,20 @@ impl Store {
     pub(super) async fn promote(
         self: &Arc<Self>,
         plan: &Plan,
-        hop: &Hop,
+        path: &Candidate,
         class: Class,
     ) -> Result<(), PolicyError> {
-        let current = self.plan.load_full();
-        if !std::ptr::eq(current.as_ref(), plan) || !self.valid(plan) {
+        if !self.valid(plan) {
             return Err(PolicyError::Conflict);
         }
-        let floor = Floor::new(hop, class);
-        if self.journal.floors.load().contains(&floor) {
+        if self.journal.requires_v3(path, class) {
             return Ok(());
         }
+        let current = self.plan.load_full();
+        if !std::ptr::eq(current.as_ref(), plan) {
+            return Err(PolicyError::Conflict);
+        }
+        let floor = FloorRef::new(path, class).into_owned();
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             let mut saved = store.journal.saved.lock();
@@ -473,7 +431,7 @@ impl Store {
             for group in current.groups() {
                 for path in group.candidates.read().iter() {
                     if path.hop.node_id != floor.node_id
-                        || normalized(&path.hop.endpoint) != floor.host
+                        || path.canonical_host.as_ref() != floor.host
                     {
                         continue;
                     }
@@ -494,23 +452,19 @@ impl Store {
         .await
         .map_err(|source| PolicyError::Worker { source })?
     }
-}
 
-impl SiteRules {
     /// Synchronous durable edit. UI adapters call this off their render thread.
-    pub fn apply_access(&self, update: Apply) -> Result<u64, PolicyError> {
-        let _edit = self.edits.lock();
-        let mut saved = self.access.journal.saved.lock();
+    pub fn apply_access(&self, config: &impl Routes, update: Apply) -> Result<u64, PolicyError> {
+        let mut saved = self.journal.saved.lock();
         let mut next = saved.clone();
         let resets = update.reset_minimum.clone();
-        next.bind(update, &self.snapshot())?;
-        let mut plan = Plan::compile(&next, self.snapshot().scheduler().max_concurrency)?;
-        self.access.journal.persist(&next)?;
+        next.bind(update, config)?;
+        let mut plan = Plan::compile(&next, config.scheduler().max_concurrency)?;
+        self.journal.persist(&next)?;
         *saved = next;
-        plan.keep_unchanged(&self.access.plan.load(), &resets);
-        self.access.plan.store(Arc::new(plan));
-        self.access.changed.notify_one();
-        self.runtime.changed.notify_one();
+        plan.keep_unchanged(&self.plan.load(), &resets);
+        self.plan.store(Arc::new(plan));
+        self.changed.notify_one();
         Ok(saved.generation)
     }
 }

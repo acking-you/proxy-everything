@@ -7,17 +7,18 @@ use proxy_core::secure_transport::WireProtocol;
 use proxy_core::upstream::UpstreamAddress;
 
 use super::discovery::Check;
-use super::{AccessError, Class, ProbeMode, SiteRules};
+use super::{AccessError, Class, ProbeMode, Store};
 
-impl SiteRules {
+impl Store {
     /// Open a session, never replay an operation. The caller owns the total
     /// timeout including this read-only discovery and the subsequent request.
     pub async fn management_client(
-        &self,
+        self: &Arc<Self>,
+        mode: ProbeMode,
         endpoint: &UpstreamAddress,
         key: &str,
     ) -> Option<Result<ControlClient, AccessError>> {
-        let plan = self.access.current();
+        let plan = self.current();
         let group = plan.ordinary.as_ref()?;
         let first = group.candidates.read().first()?.clone();
         if &first.hop.endpoint != endpoint {
@@ -25,7 +26,6 @@ impl SiteRules {
         }
         Some(
             async {
-                let mode = self.snapshot().scheduler().mode;
                 let same_key =
                     proxy_core::config::runtime::with_secret_key(|k, _| k == key.as_bytes());
                 let client = |address, wire, handoff| {
@@ -38,33 +38,30 @@ impl SiteRules {
                         .strategy
                         .fixed()
                         .map_err(|source| AccessError::Carrier { source })?;
-                    let wire =
-                        fixed.unwrap_or(if first.legacy_allowed(&self.access, Class::Control) {
-                            WireProtocol::Legacy
-                        } else {
-                            WireProtocol::V3
-                        });
-                    if wire == WireProtocol::Legacy
-                        && !first.legacy_allowed(&self.access, Class::Control)
-                    {
+                    let wire = fixed.unwrap_or(if first.legacy_allowed(self, Class::Control) {
+                        WireProtocol::Legacy
+                    } else {
+                        WireProtocol::V3
+                    });
+                    if wire == WireProtocol::Legacy && !first.legacy_allowed(self, Class::Control) {
                         return Err(AccessError::Minimum);
                     }
                     let client = client(endpoint, wire, None)
                         .await
                         .map_err(|source| AccessError::Control { source })?;
-                    if !self.access.valid(&plan)
+                    if !self.valid(&plan)
                         || wire == WireProtocol::Legacy
-                            && !first.legacy_allowed(&self.access, Class::Control)
+                            && !first.legacy_allowed(self, Class::Control)
                     {
                         return Err(AccessError::Stale);
                     }
                     return Ok(client);
                 }
                 if let Err(error) = first
-                    .verify(&self.access, &plan, group, Check::new(mode, false))
+                    .verify(self, &plan, group, Check::new(mode, false))
                     .await
                 {
-                    first.failed(&error, self.access.now());
+                    first.failed(&error, self.now());
                     if error.hard()
                         || matches!(error, AccessError::Policy { .. } | AccessError::Stale)
                     {
@@ -73,7 +70,7 @@ impl SiteRules {
                 }
                 let (target, wire, revision, handoff) = {
                     let paths = group.candidates.read();
-                    let now = self.access.now();
+                    let now = self.now();
                     let index = group
                         .management(&paths, now)
                         .ok_or(AccessError::Unavailable)?;
@@ -92,28 +89,26 @@ impl SiteRules {
                     };
                     (target, wire, proof.revision, handoff)
                 };
-                if !self.access.valid(&plan)
-                    || wire == WireProtocol::Legacy
-                        && !target.legacy_allowed(&self.access, Class::Control)
+                if !self.valid(&plan)
+                    || wire == WireProtocol::Legacy && !target.legacy_allowed(self, Class::Control)
                 {
                     return Err(AccessError::Stale);
                 }
                 let client = client(&target.hop.endpoint, wire, handoff)
                     .await
                     .map_err(|source| AccessError::Control { source })
-                    .inspect_err(|error| target.failed(error, self.access.now()))?;
+                    .inspect_err(|error| target.failed(error, self.now()))?;
                 // Discovery is read-only. Recheck both bindings after awaiting
                 // the handshake, before the caller can issue an operation.
                 let paths = group.candidates.read();
-                let now = self.access.now();
+                let now = self.now();
                 let current = group
                     .management(&paths, now)
                     .and_then(|i| paths.get(i))
                     .is_some_and(|p| Arc::ptr_eq(p, &target));
                 if !current
-                    || !self.access.valid(&plan)
-                    || wire == WireProtocol::Legacy
-                        && !target.legacy_allowed(&self.access, Class::Control)
+                    || !self.valid(&plan)
+                    || wire == WireProtocol::Legacy && !target.legacy_allowed(self, Class::Control)
                     || !target.info.lock().proof.as_ref().is_some_and(|p| {
                         p.expires > now && p.control == Some(wire) && p.revision == revision
                     })

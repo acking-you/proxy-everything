@@ -28,7 +28,7 @@ pub(super) async fn handle_control_session(
         if encrypted && let Some(query) = query {
             let answer = ctx.access.answer(
                 query,
-                &ctx.relay,
+                ctx.relay.access_snapshot(query.offers),
                 ctx.require_secure_transport,
                 connection.as_ref(),
             );

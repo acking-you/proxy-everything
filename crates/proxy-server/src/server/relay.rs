@@ -77,7 +77,7 @@ impl RelayManager {
 
     /// Check if relay is enabled.
     pub fn is_enabled(&self) -> bool {
-        self.access.read().enabled
+        self.access.read().enabled()
     }
 
     /// Select an upstream target.
@@ -105,7 +105,7 @@ impl RelayManager {
         service: Option<proxy_core::ProxyTransport>,
     ) -> std::io::Result<Option<proxy_core::relay::TargetLease>> {
         let catalog = self.access.read();
-        if !catalog.enabled {
+        if !catalog.enabled() {
             return Ok(None);
         }
         let now = tokio::time::Instant::now();

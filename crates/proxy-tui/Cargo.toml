@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-proxy-controller.workspace = true
+proxy-controller-client.workspace = true
 proxy-core.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }

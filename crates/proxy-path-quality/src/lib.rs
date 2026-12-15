@@ -2,6 +2,7 @@
 //! are monotonic milliseconds supplied by the owner. A control Pong cannot
 //! enter this state machine.
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +104,23 @@ struct Sample {
 /// A reservation consumes at most one outcome. The owner releases unused
 /// reservations on cancellation. Epochs invalidate old streams after isolation.
 #[derive(Debug)]
-pub struct Reservation(u64);
+pub struct Reservation(Epoch);
+
+// Keep an optional, single-use reservation one word wide in every stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Epoch(NonZeroU64);
+
+impl Default for Epoch {
+    fn default() -> Self {
+        Self(NonZeroU64::MIN)
+    }
+}
+
+impl Epoch {
+    fn advance(&mut self) {
+        self.0 = self.0.checked_add(1).unwrap_or(NonZeroU64::MIN);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Observation {
@@ -127,7 +144,7 @@ pub enum Observation {
 #[derive(Debug, Default)]
 pub struct Gate {
     state: Quality,
-    epoch: u64,
+    epoch: Epoch,
     until: u64,
     backoff: u8,
     reserved: bool,
@@ -361,7 +378,7 @@ impl Gate {
                     },
             );
             self.backoff = (self.backoff + 1).min(2);
-            self.epoch = self.epoch.wrapping_add(1);
+            self.epoch.advance();
             self.state = Quality::Isolated;
             self.reserved = false;
             self.proof = None;

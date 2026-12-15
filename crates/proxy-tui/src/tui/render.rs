@@ -760,7 +760,7 @@ fn draw_topn_tab(f: &mut Frame, area: Rect, data: &FetchedData, state: &AppState
 }
 
 fn draw_access(f: &mut Frame, area: Rect, state: &mut AppState) {
-    let Some(Ok(view)) = &state.access else {
+    let Some(Ok(view)) = state.access.as_deref() else {
         f.render_widget(
             Paragraph::new("Local access unavailable. Check the listener and controller token."),
             area,

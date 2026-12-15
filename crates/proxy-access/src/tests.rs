@@ -6,7 +6,33 @@ use serde_json::json;
 use tokio::time::advance;
 
 use super::*;
-use crate::{Graph, Site};
+
+#[derive(Clone, Default)]
+struct Profile {
+    graphs: Vec<Graph>,
+    policy: ProbePolicy,
+}
+
+impl Routes for Profile {
+    fn pins(&self, id: &GraphId) -> Option<impl Iterator<Item = &Hop>> {
+        self.graphs
+            .iter()
+            .find(|graph| &graph.id == id)
+            .map(|graph| graph.chain.iter())
+    }
+
+    fn graphs_paused(&self) -> bool {
+        false
+    }
+
+    fn scheduler(&self) -> ProbePolicy {
+        self.policy
+    }
+}
+
+fn open(path: &Path) -> Arc<Store> {
+    Store::open(path, path, ProbePolicy::default().max_concurrency).unwrap()
+}
 
 fn graph() -> Graph {
     serde_json::from_value(json!({
@@ -24,8 +50,8 @@ fn update() -> Apply {
     })).unwrap()
 }
 
-fn verified(rules: &SiteRules, path: &Candidate) -> discovery::Proof {
-    let mut proof = discovery::Proof::base(rules.access.now(), ProbeMode::Native);
+fn verified(rules: &Arc<Store>, path: &Candidate) -> discovery::Proof {
+    let mut proof = discovery::Proof::base(rules.now(), ProbeMode::Native);
     proof.control = Some(WireProtocol::V3);
     proof.data.fill(Some(WireProtocol::V3));
     proof.revision = Some(Stamp::random());
@@ -34,9 +60,9 @@ fn verified(rules: &SiteRules, path: &Candidate) -> discovery::Proof {
     proof
 }
 
-fn observe(rules: &SiteRules, path: &Arc<Candidate>, target: u64) -> ObservationGuard {
+fn observe(rules: &Arc<Store>, path: &Arc<Candidate>, target: u64) -> ObservationGuard {
     ObservationGuard::reserve(
-        &rules.access,
+        rules,
         path,
         Class::Tcp,
         WireProtocol::V3,
@@ -50,19 +76,26 @@ fn observe(rules: &SiteRules, path: &Arc<Candidate>, target: u64) -> Observation
 #[tokio::test(start_paused = true)]
 async fn ping_and_late_success_cannot_rescue_an_isolated_graph_pin() {
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let rules = open(&dir.path().join("rules.json"));
     let graph = graph();
-    rules.set_graph(graph.clone(), true).unwrap();
-    rules.apply_access(update()).unwrap();
-    let plan = rules.access.current();
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
+    rules.apply_access(&profile, update()).unwrap();
+    let plan = rules.current();
     let group = &plan.graphs[&graph.id];
     let paths = group.candidates.read().clone();
     let first = &paths[0];
     let proof = verified(&rules, first);
     verified(&rules, &paths[1]);
-    let site = "www.example:443".parse::<Site>().unwrap();
-    let preview = || rules.preview(&site).unwrap().chosen.unwrap();
-    let status = || rules.access_status().selections.remove(0);
+    let preview = || {
+        graph.chain[rules
+            .access_order(&graph.id, graph.chain.iter(), 443)
+            .unwrap()[0]]
+            .clone()
+    };
+    let status = || rules.access_status(&profile, |_| true).selections.remove(0);
     let late = observe(&rules, first, 99);
     let tickets = [1, 2, 1].map(|target| observe(&rules, first, target));
     for (i, ticket) in tickets.into_iter().enumerate() {
@@ -77,11 +110,11 @@ async fn ping_and_late_success_cannot_rescue_an_isolated_graph_pin() {
     }
     late.success(20);
     assert_eq!(preview(), graph.chain[1]);
-    assert_eq!(status().reason, dial::Reason::AlternativeIsolated);
+    assert_eq!(status().reason, Reason::AlternativeIsolated);
     assert_eq!(status().candidates[0].quality.quality, Quality::Isolated);
     assert_eq!(status().candidates[0].quality.retry_in_ms, Some(30_000));
     assert_eq!(
-        rules.access_status().selections[1].selected,
+        rules.access_status(&profile, |_| true).selections[1].selected,
         Some(0),
         "DNS stays independent"
     );
@@ -96,91 +129,91 @@ async fn ping_and_late_success_cannot_rescue_an_isolated_graph_pin() {
     observe(&rules, first, 6).success(10);
     assert_eq!(status().candidates[0].quality.quality, Quality::Healthy);
     assert_eq!(preview(), graph.chain[0]);
-    assert!(rules.activity()[0].flows.is_empty());
-    assert_eq!(rules.activity()[0].connections, 0);
 
     // Saturation skips observations, never blocks a normal stream.
-    let _all = rules.access.slots.try_acquire_many(4096).unwrap();
+    let _all = rules.slots.try_acquire_many(4096).unwrap();
     assert!(
-        ObservationGuard::reserve(
-            &rules.access,
-            first,
-            Class::Tcp,
-            WireProtocol::V3,
-            Some(0),
-            true
-        )
-        .unwrap()
-        .is_none()
+        ObservationGuard::reserve(&rules, first, Class::Tcp, WireProtocol::V3, Some(0), true)
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(rules.access_status().observations_skipped, 1);
+    assert_eq!(
+        rules.access_status(&profile, |_| true).observations_skipped,
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn controlled_validation_never_extends_the_traffic_idle_window() {
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let rules = open(&dir.path().join("rules.json"));
     let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut graph = graph();
     graph.chain[1].endpoint =
         UpstreamAddress::from_host("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
-    rules.set_graph(graph.clone(), true).unwrap();
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
     let mut input = update();
     input.policy.test_source = Some(TestSource {
         url: "https://test.example/check".into(),
         sha256: "00".repeat(32),
     });
-    rules.apply_access(input).unwrap();
-    let plan = rules.access.current();
+    rules.apply_access(&profile, input).unwrap();
+    let plan = rules.current();
     let path = plan.graphs[&graph.id].candidates.read()[1].clone();
     verified(&rules, &path);
-    let mut policy = rules.snapshot().scheduler();
+    let mut policy = profile.policy;
     policy.idle_grace_s = 12;
-    assert!(matches!(rules.access_job(policy), (None, false)));
+    assert!(matches!(rules.access_job(&profile, policy), (None, false)));
     observe(&rules, &path, 0).success(10);
     advance(Duration::from_secs(10)).await;
-    let capacity = rules.access.slots.available_permits();
+    let capacity = rules.slots.available_permits();
     {
-        let job = rules.access_job(policy).0.unwrap();
-        let mut validation = std::pin::pin!(job.run(&rules, policy));
+        let job = rules.access_job(&profile, policy).0.unwrap();
+        let mut validation = std::pin::pin!(job.run(&rules, &profile, policy));
         // Poll through reservation without racing the paused clock against
         // the OS scheduling the local TCP handshake.
         assert!(futures::poll!(validation.as_mut()).is_pending());
-        assert_eq!(rules.access.slots.available_permits(), capacity - 1);
+        assert_eq!(rules.slots.available_permits(), capacity - 1);
         advance(Duration::from_secs(2)).await;
-        assert!(matches!(rules.access_job(policy), (None, false)));
+        assert!(matches!(rules.access_job(&profile, policy), (None, false)));
     }
     // Cancelling a pending test and completing one use the same drop guard.
-    assert!(matches!(rules.access_job(policy), (None, false)));
+    assert!(matches!(rules.access_job(&profile, policy), (None, false)));
     advance(Duration::from_secs(10)).await;
-    assert!(matches!(rules.access_job(policy), (None, false)));
-    assert_eq!(rules.access.slots.available_permits(), capacity);
+    assert!(matches!(rules.access_job(&profile, policy), (None, false)));
+    assert_eq!(rules.slots.available_permits(), capacity);
 }
 
 #[tokio::test(start_paused = true)]
 async fn response_optimization_needs_two_complete_windows_and_respects_identity() {
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let rules = open(&dir.path().join("rules.json"));
     let graph = graph();
-    rules.set_graph(graph.clone(), true).unwrap();
-    rules.apply_access(update()).unwrap();
-    let plan = rules.access.current();
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
+    rules.apply_access(&profile, update()).unwrap();
+    let plan = rules.current();
     let group = &plan.graphs[&graph.id];
     let paths = group.candidates.read().clone();
     let mut a = verified(&rules, &paths[0]);
     let mut b = verified(&rules, &paths[1]);
-    group.selected(Class::Tcp, 0, dial::Reason::SavedOrder, rules.access.now());
+    group.selected(Class::Tcp, 0, Reason::SavedOrder, rules.now());
     for expected in [0, 1] {
         advance(Duration::from_secs(15)).await;
         for i in 0..5 {
             observe(&rules, &paths[0], i).success(100);
             observe(&rules, &paths[1], i).success(75);
         }
-        group.compare(&paths, rules.access.now(), false);
-        let view = rules.access_status();
+        group.compare(&paths, rules.now(), false);
+        let view = rules.access_status(&profile, |_| true);
         assert_eq!(view.selections[0].selected, Some(expected));
     }
-    let now = rules.access.now();
+    let now = rules.now();
     a.management.push(paths[1].hop.endpoint.clone());
     b.management.push(paths[0].hop.endpoint.clone());
     paths[0].info.lock().proof = Some(Arc::new(a.clone()));
@@ -197,37 +230,70 @@ async fn response_optimization_needs_two_complete_windows_and_respects_identity(
     observe(&rules, &paths[0], 7).invalid_record();
     assert!(paths[0].snapshot(Class::Tcp, now).identity_failure);
     assert!(group.management(&paths, now).is_none());
-    assert!(
-        group
-            .order(&rules.access, &paths, Class::Tcp, now)
-            .0
-            .is_empty()
-    );
+    assert!(group.order(&rules, &paths, Class::Tcp, now).0.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn graphs_sharing_a_link_wake_at_its_actual_report_deadline() {
+    let checks = checks::Checks::new(&Policy::default(), &[], 1);
+    let mut first = Info::default();
+    let mut second = Info::default();
+    let slot = first.sampling_window(&checks, 7).unwrap();
+    let before_expiry = checks::SAMPLE_INTERVAL - Duration::from_micros(100);
+    advance(before_expiry).await;
+    let shared = second.sampling_window(&checks, 7).unwrap();
+    assert!(Arc::ptr_eq(&slot, &shared));
+    assert_eq!(first.next_sample, second.next_sample);
+    assert!(!Arc::ptr_eq(&slot, &checks.window(8).unwrap()));
+    advance(Duration::from_micros(100)).await;
+    assert_eq!(first.next_sample, Some(Instant::now()));
+    let fresh = first.sampling_window(&checks, 7).unwrap();
+    assert!(!Arc::ptr_eq(&fresh, &slot));
+    assert!(Arc::ptr_eq(
+        &fresh,
+        &second.sampling_window(&checks, 7).unwrap()
+    ));
 }
 
 #[tokio::test(start_paused = true)]
 async fn local_contention_and_stale_results_cannot_disqualify_a_current_pin() {
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let rules = open(&dir.path().join("rules.json"));
     let graph = graph();
-    rules.set_graph(graph.clone(), true).unwrap();
-    rules.apply_access(update()).unwrap();
-    let plan = rules.access.current();
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
+    rules.apply_access(&profile, update()).unwrap();
+    let plan = rules.current();
     let group = &plan.graphs[&graph.id];
     let pin = group.candidates.read()[0].clone();
     verified(&rules, &pin);
     let exclusive = pin.checking.lock().await;
+    let now = rules.now();
+    let cached = pin
+        .verify(
+            &rules,
+            &plan,
+            group,
+            discovery::Check::for_dial(ProbeMode::Native, Duration::from_millis(250)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cached.wire(Class::Tcp), Some(WireProtocol::V3));
+    assert_eq!(
+        rules.now(),
+        now,
+        "a cached dial waited for proactive discovery"
+    );
     assert!(matches!(
         rules
-            .probe_access(&pin.hop, rules.snapshot().scheduler())
+            .probe_access(|| Arc::new(profile.clone()), &pin.hop, profile.policy)
             .await,
         Some(Err(AccessError::Unavailable))
     ));
     drop(exclusive);
-    assert_eq!(
-        pin.snapshot(Class::Tcp, rules.access.now()).reachable,
-        Some(true)
-    );
+    assert_eq!(pin.snapshot(Class::Tcp, rules.now()).reachable, Some(true));
     let old = observe(&rules, &pin, 5);
     {
         // The old stream remains alive while the replacement connection
@@ -240,23 +306,43 @@ async fn local_contention_and_stale_results_cannot_disqualify_a_current_pin() {
         let old_link = channel.attach(1);
         channel.detach();
         let current = channel.attach(2);
-        assert!(channel.needs_sample(rules.access.now()));
+        let observers = info.observers(rules.now());
         drop(current);
-        assert!(!channel.needs_sample(rules.access.now()));
-        drop(old_link);
+        assert!(info.observers(rules.now()).is_empty());
+        let later = info
+            .channels
+            .entry((Class::Dns, WireProtocol::V3))
+            .or_default()
+            .attach(2);
+        assert!(info.congestion(&observers, rules.now()));
+        for (class, expected) in [(Class::Tcp, true), (Class::Dns, false)] {
+            let state = &info.channels[&(class, WireProtocol::V3)];
+            assert_eq!(
+                state.shared.gate.lock().snapshot(rules.now()).congested,
+                expected
+            );
+        }
+        let state = info
+            .channels
+            .get_mut(&(Class::Tcp, WireProtocol::V3))
+            .unwrap();
+        state.detach();
+        let rebound = state.attach(2);
+        assert!(!info.congestion(&observers, rules.now()));
+        drop((old_link, later, rebound));
         info.invalidate();
     }
     verified(&rules, &pin);
     old.invalid_record();
-    assert!(pin.available(rules.access.now()));
-    let now = rules.access.now();
+    assert!(pin.available(rules.now()));
+    let now = rules.now();
     pin.advertised_until.store(now + 500, Ordering::Release);
     assert_eq!(pin.snapshot(Class::Tcp, now).expires_in_ms, Some(500));
     assert!(pin.snapshot(Class::Tcp, now + 500).wire.is_none());
-    rules.access.reset_checks(plan.checks.limit);
-    assert!(!rules.access.valid(&plan));
+    rules.reset_checks(plan.checks.limit);
+    assert!(!rules.valid(&plan));
     assert!(
-        rules.access_status().selections[0].candidates[0]
+        rules.access_status(&profile, |_| true).selections[0].candidates[0]
             .wire
             .is_none()
     );
@@ -266,9 +352,12 @@ async fn local_contention_and_stale_results_cannot_disqualify_a_current_pin() {
 async fn edits_bind_exact_chains_and_failed_persistence_does_not_adopt_v3() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rules.json");
-    let rules = SiteRules::open(path.clone()).unwrap();
+    let rules = open(&path);
     let mut graph = graph();
-    rules.set_graph(graph.clone(), true).unwrap();
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
     for tiers in [
         json!([[1], [0]]),
         json!([[0, 0]]),
@@ -278,72 +367,64 @@ async fn edits_bind_exact_chains_and_failed_persistence_does_not_adopt_v3() {
         let mut input = update();
         input.policy.graphs[0].tiers = serde_json::from_value(tiers).unwrap();
         assert!(matches!(
-            rules.apply_access(input),
+            rules.apply_access(&profile, input),
             Err(PolicyError::Invalid { .. })
         ));
     }
     let mut input = update();
-    input.expected_generation = rules.apply_access(input.clone()).unwrap();
+    input.expected_generation = rules.apply_access(&profile, input.clone()).unwrap();
     graph.chain.swap(0, 1);
-    rules.set_graph(graph.clone(), true).unwrap();
-    assert!(!rules.access_status().selections[0].bound);
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
+    assert!(!rules.access_status(&profile, |_| true).selections[0].bound);
     assert!(
         rules
-            .preview(&"host.example:443".parse().unwrap())
+            .access_order(&graph.id, graph.chain.iter(), 443)
             .unwrap()
-            .exhausted
+            .is_empty()
     );
     assert!(matches!(
-        rules.apply_access(input.clone()),
+        rules.apply_access(&profile, input.clone()),
         Err(PolicyError::Conflict)
     ));
-    let inactive = rules.access.current();
+    let inactive = rules.current();
     let old_group = &inactive.graphs[&graph.id];
     input.expected_chains = Some(vec![old_group.initial.clone()]);
-    input.expected_generation = rules.apply_access(input.clone()).unwrap();
-    assert!(!rules.access_status().selections[0].bound);
-    let stale = rules.access.current();
+    input.expected_generation = rules.apply_access(&profile, input.clone()).unwrap();
+    assert!(!rules.access_status(&profile, |_| true).selections[0].bound);
+    let stale = rules.current();
     assert!(Arc::ptr_eq(old_group, &stale.graphs[&graph.id]));
     input.expected_chains = Some(vec![graph.chain.clone()]);
-    rules.apply_access(input).unwrap();
-    let plan = rules.access.current();
+    rules.apply_access(&profile, input).unwrap();
+    let plan = rules.current();
     assert!(!Arc::ptr_eq(old_group, &plan.graphs[&graph.id]));
-    assert!(rules.access_status().selections[0].bound);
+    assert!(rules.access_status(&profile, |_| true).selections[0].bound);
     let policy_path = path.with_extension("access.json");
     let original = std::fs::read(&policy_path).unwrap();
-    let snapshot = SiteRules::open_snapshot(&path, &dir.path().join("temporary.json")).unwrap();
+    let snapshot = Store::open(
+        &path,
+        &dir.path().join("temporary.json"),
+        profile.policy.max_concurrency,
+    )
+    .unwrap();
+    let upgraded = plan.graphs[&graph.id].candidates.read()[0].clone();
     snapshot
-        .access
-        .promote(&snapshot.access.current(), &graph.chain[0], Class::Dns)
+        .promote(&snapshot.current(), &upgraded, Class::Dns)
         .await
         .unwrap();
-    assert!(
-        snapshot
-            .access
-            .journal
-            .requires_v3(&graph.chain[0], Class::Tcp)
-    );
+    assert!(snapshot.journal.requires_v3(&upgraded, Class::Tcp));
     assert_eq!(std::fs::read(&policy_path).unwrap(), original);
     std::fs::remove_file(&policy_path).unwrap();
     std::fs::create_dir(&policy_path).unwrap();
     assert!(matches!(
-        rules
-            .access
-            .promote(&plan, &graph.chain[0], Class::Dns)
-            .await,
+        rules.promote(&plan, &upgraded, Class::Dns).await,
         Err(PolicyError::Storage { .. })
     ));
-    assert!(
-        !rules
-            .access
-            .journal
-            .requires_v3(&graph.chain[0], Class::Tcp)
-    );
+    assert!(!rules.journal.requires_v3(&upgraded, Class::Tcp));
     assert!(matches!(
-        rules
-            .access
-            .promote(&stale, &graph.chain[0], Class::Dns)
-            .await,
+        rules.promote(&stale, &upgraded, Class::Dns).await,
         Err(PolicyError::Conflict)
     ));
 }
@@ -352,21 +433,25 @@ async fn edits_bind_exact_chains_and_failed_persistence_does_not_adopt_v3() {
 async fn a_sibling_upgrade_retires_cached_offers_and_queued_legacy_checks() {
     use tokio::time::{Instant, timeout};
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let rules = open(&dir.path().join("rules.json"));
     let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut graph = graph();
     graph.chain[0].endpoint.host = "127.0.0.1".into();
     graph.chain[1].endpoint =
         UpstreamAddress::from_host("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
-    rules.set_graph(graph.clone(), true).unwrap();
+    let profile = Profile {
+        graphs: vec![graph.clone()],
+        ..Profile::default()
+    };
     let mut input = update();
     input.policy.graphs[0].min_wire = Some(WireProtocol::Legacy);
     input.policy.graphs[0].wire = Some(WireChoice::Legacy);
-    rules.apply_access(input).unwrap();
-    let store = &rules.access;
+    rules.apply_access(&profile, input).unwrap();
+    let store = &rules;
     let plan = store.current();
     let group = &plan.graphs[&graph.id];
     let pin = group.candidates.read()[1].clone();
+    let upgraded = group.candidates.read()[0].clone();
     let mut proof = discovery::Proof::base(store.now(), ProbeMode::Native);
     proof.control = Some(WireProtocol::Legacy);
     proof.data.fill(Some(WireProtocol::Legacy));
@@ -375,10 +460,7 @@ async fn a_sibling_upgrade_retires_cached_offers_and_queued_legacy_checks() {
     // A different graph or the ordinary upstream adopted v3 on this identity.
     // An already issued snapshot stays immutable for an existing session.
     let before = pin.info.lock().proof.clone().unwrap();
-    store
-        .promote(&plan, &graph.chain[0], Class::Dns)
-        .await
-        .unwrap();
+    store.promote(&plan, &upgraded, Class::Dns).await.unwrap();
     assert_eq!(before.wire(Class::Tcp), Some(WireProtocol::Legacy));
     assert_eq!(pin.observed_wire(Class::Tcp, store.now()), None);
     assert_eq!(pin.observed_wire(Class::Dns, store.now()), None);
@@ -404,7 +486,7 @@ async fn a_sibling_upgrade_retires_cached_offers_and_queued_legacy_checks() {
     ));
     assert!(futures::poll!(pending.as_mut()).is_pending());
     store
-        .promote(&plan, &graph.chain[0], Class::Control)
+        .promote(&plan, &upgraded, Class::Control)
         .await
         .unwrap();
     drop(permits);
@@ -429,7 +511,8 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
     use tokio::time::timeout;
 
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let rules = open(&dir.path().join("rules.json"));
+    let mut profile = Profile::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let endpoint = UpstreamAddress::from_host("127.0.0.1", address.port()).unwrap();
@@ -493,15 +576,20 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
     };
     let dial = || async {
         rules
-            .access_upstream(&endpoint, "site.example", 443, Class::Tcp)
+            .access_upstream(
+                ProbeMode::Native,
+                &endpoint,
+                "site.example",
+                443,
+                Class::Tcp,
+            )
             .await
             .unwrap()
     };
     for limit in [4, 1] {
-        rules
-            .update_scheduler(|p| p.max_concurrency = limit)
-            .unwrap();
-        update.expected_generation = rules.apply_access(update.clone()).unwrap();
+        profile.policy.max_concurrency = limit;
+        rules.reset_checks(limit);
+        update.expected_generation = rules.apply_access(&profile, update.clone()).unwrap();
         let (selected, ()) = timeout(Duration::from_secs(2), async {
             tokio::join!(dial(), old_peer())
         })
@@ -513,7 +601,7 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
     let up = update.policy.upstream.as_mut().unwrap();
     up.min_wire = WireProtocol::V3;
     up.legacy_baseline.clear();
-    rules.apply_access(update).unwrap();
+    rules.apply_access(&profile, update).unwrap();
     let strict_peer = async {
         let (mut v3, _) = listener.accept().await.unwrap();
         let mut magic = [0; 4];
@@ -534,12 +622,12 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
     );
 
     // Carrier-only mode must never emit a hidden discovery request.
-    let plan = rules.access.current();
+    let plan = rules.current();
     let group = plan.ordinary.as_ref().unwrap();
     let first = group.candidates.read()[0].clone();
     first
         .verify(
-            &rules.access,
+            &rules,
             &plan,
             group,
             discovery::Check::new(ProbeMode::Carrier, true),
@@ -551,41 +639,48 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
 }
 
 #[tokio::test(start_paused = true)]
-async fn passive_graph_history_does_not_reorder_authorize_or_probe() {
+async fn renewed_ports_keep_history_and_withdrawals_revoke_in_flight_snapshots() {
     let dir = tempfile::tempdir().unwrap();
-    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
-    let graph = graph();
-    rules.set_graph(graph.clone(), true).unwrap();
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stream = tokio::net::TcpStream::connect(socket.local_addr().unwrap())
-        .await
-        .unwrap()
-        .into();
-    for host in ["one.example", "two.example", "one.example"] {
-        let crate::Decision::Graph(session) = rules.decide(host, 443) else {
-            panic!("graph")
-        };
-        assert!(rules.access_graph(&session, host, 443).await.is_none());
-        let attempt = session.candidates().next().unwrap();
-        let ticket = rules.observe_fixed(&attempt, host, 443, &stream).unwrap();
-        attempt.finish(crate::Outcome::Reachable);
-        ticket.timeout(false);
-        advance(Duration::from_secs(1)).await;
-    }
-    let view = rules.access_status();
-    assert!(view.policy.graphs.is_empty());
-    assert_eq!(view.selections.len(), 1);
-    let selection = &view.selections[0];
-    assert_eq!(selection.selected, Some(0));
-    assert_eq!(selection.candidates[0].quality.quality, Quality::Isolated);
-    assert_eq!(selection.candidates[0].reachable, Some(true));
-    assert_eq!(selection.candidates[0].control_wire, None);
-    assert!(rules.access_job(rules.snapshot().scheduler()).0.is_none());
+    let store = open(&dir.path().join("rules.json"));
+    let input = serde_json::from_value(json!({
+        "expected_generation":0, "policy":{"version":1,"upstream":{
+            "node_id":"edge","mode":"auto","wire":"auto","min_wire":"v3",
+            "endpoints":[{"host":"edge.example","port":1081}],
+            "allow_advertised_ports":true,"setup_budget_ms":3000
+        }}
+    }))
+    .unwrap();
+    store.apply_access(&Profile::default(), input).unwrap();
+    let plan = store.current();
+    let group = plan.ordinary.as_ref().unwrap();
+    let first = group.candidates.read()[0].clone();
+    let ports = (1082..=1090)
+        .map(|port| UpstreamAddress::from_host("edge.example", port).unwrap())
+        .collect::<Vec<_>>();
+    let now = store.now();
+    group.announce(&first, &ports, now + 100, now);
+    let old = group.candidates.read().clone();
+    assert_eq!(old.len(), MAX_HOPS);
+    let path = &old[1];
+    verified(&store, path);
+    group.selected(Class::Tcp, 1, Reason::HigherVersion, now);
+    group.announce(&first, &ports, now + 200, now);
+    assert!(path.available(now + 101));
+    assert!(Arc::ptr_eq(&old, &group.candidates.read()));
     assert_eq!(
-        rules
-            .preview(&"one.example:443".parse().unwrap())
-            .unwrap()
-            .chosen,
-        Some(graph.chain[0].clone())
+        group.order(&store, &old, Class::Tcp, now).0.first(),
+        Some(&1)
     );
+    group.announce(&first, &ports[1..], now + 200, now);
+    assert!(matches!(
+        path.authorize_probe(&store, &plan, Class::Tcp, WireProtocol::V3),
+        Err(AccessError::Stale)
+    ));
+    assert!(group.chosen.lock().is_empty());
+    let current = group.candidates.read();
+    assert_eq!(current.len(), MAX_HOPS);
+    assert!(Arc::ptr_eq(&current[0], &first));
+    assert!(Arc::ptr_eq(&current[1], &old[2]));
+    assert!(first.available(now + 201));
+    assert!(!current[1].available(now + 201));
 }

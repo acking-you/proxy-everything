@@ -203,7 +203,11 @@ impl Driver<'_> {
 }
 
 async fn probe(work: Work, rules: &SiteRules, policy: ProbePolicy) -> (Work, Option<Outcome>) {
-    if let Some(result) = rules.probe_access(&work.node.hop, policy).await {
+    if let Some(result) = rules
+        .access
+        .probe_access(|| rules.current.load_full(), &work.node.hop, policy)
+        .await
+    {
         let outcome = match result {
             Ok(()) => Some(Outcome::Reachable),
             Err(AccessError::Deadline) => Some(Outcome::Timeout),
@@ -301,17 +305,19 @@ impl SiteRules {
             }
             let mut access_tick = false;
             while workers.len() + adaptive.len() < driver.policy.max_concurrency {
-                let (work, tick) = self.access_job(driver.policy);
+                let (work, tick) = self
+                    .access
+                    .access_job(self.current.load().as_ref(), driver.policy);
                 access_tick = tick;
                 let Some(work) = work else {
                     break;
                 };
-                adaptive.push(work.run(self, driver.policy));
+                adaptive.push(self.run_access_job(work, driver.policy));
             }
             ticking = access_tick || !driver.jobs.is_empty() || !adaptive.is_empty();
             tokio::select! {
                 _ = runtime.changed.notified() => reconcile = true,
-                _ = self.access.changed.notified() => {},
+                _ = self.access.notified() => {},
                 Some(()) = adaptive.next(), if !adaptive.is_empty() => {},
                 Some((work, outcome)) = workers.next(), if !workers.is_empty() => driver.complete(self, work, outcome),
                 _ = sleep(Duration::from_millis(1000 - now % 1000)), if ticking => {}

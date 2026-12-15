@@ -246,9 +246,8 @@ impl ProxyContext<'_> {
                     .await;
                     let outcome = match result {
                         Ok(Ok(mut connection)) => {
-                            connection.observation = rules
-                                .observe_fixed(&attempt, host, port, &connection.stream)
-                                .map(Box::new);
+                            connection.observation =
+                                rules.observe_fixed(&attempt, host, port, &connection.stream);
                             attempt.finish(Outcome::Reachable);
                             return Ok(Some(connection));
                         }

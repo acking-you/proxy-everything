@@ -1,6 +1,6 @@
 # CipherRelay 自动接入与链路质量协同设计
 
-**协议第 1 版，按配置档显式启用。** 本分支在 native 0.12.0 基础上实现了可选的 `access` 协商。
+**协议第 1 版，按配置档显式启用。** native 0.13.0 与客户端 2.7.0 支持可选的 `access` 协商。
 旧配置保持原有的端点、版本与路由顺序。运行中的旧客户端和服务器需要分别升级才能使用各自的新功能。
 现有行为以 [路由图](routing.md)、[QUIC](quic-transport.md) 和 [v3](secure-transport-v3.md) 为准。
 [验证记录](adaptive-access-validation.md) 区分本地回环测试、单向丢包模拟和需要上线后观察的指标。
@@ -433,6 +433,8 @@ UDP 必须保留原生就绪确认，ICMP 使用已有专用验证，不能从 T
   每次隔离和半开生成新测量代次，旧流成功不能解除新隔离。
 - 按端点合并检查，复用现有调度器、并发上限和单调时间轮。失败复核无需等到正常周期。
   每条繁忙 QUIC 连接至多每 5 秒查询一次统计，无活动或无能力时不轮询。
+  多张图复用同一物理连接的查询结果和到期时刻。发起查询时按服务记录正在观察的连接，
+  已结束的请求仍可贡献该次反馈。切换物理连接、服务重绑或后来才接入的服务不会沿用这次测量。
   单端点受控验证至少间隔 10 秒，半开可用相隔 2 秒的两次验证替代，不能无限加速。
   定时验证只在业务活动期和 `idle_grace_s` 宽限期内运行。受控验证、手动刷新和端口公告均不延长宽限期。
 - 质量样本 60 秒过期，降级在没有新证据时随样本过期回到未知。每个监听器至多保留 512 个图端点
@@ -479,6 +481,8 @@ UDP 必须保留原生就绪确认，ICMP 使用已有专用验证，不能从 T
   客户端应按短 TTL 重新验证。收到能力查询后的 300 秒内，维护任务按需每 15 秒最多发起一轮，
   最多验证 64 个已配置的目标、同时最多 4 个。原生下游仅用 v3 做只读验证。
   目标超限、能力未知、过期或深度超限时不提供自动升级保证。无法验证的旧下游仍按显式固定配置兼容。
+  已验证的目标如果只对某版本公告控制能力，原生中继仍可沿用该版本的显式固定配置，但不为数据升级背书。
+  如果公告中完全没有该版本，就从该版本候选中排除这个目标。例如只支持 v3 的中继不会收到 legacy 会话。
   深度限制约束能力传播，部署者仍须避免数据中继环路。
   每一跳的拥塞反馈仅描述发往直接对端的方向，入口不得伪造全程丢包率。
 - 一旦把会话前导、头或数据交给一个下游，禁止转到另一出口重放。
@@ -580,6 +584,7 @@ UDP 必须保留原生就绪确认，ICMP 使用已有专用验证，不能从 T
 
 - UI 提供“固定”和“自动”两个入口，分别显示允许集合、实际承载、实际版本、入口可达性、
   业务质量、选择原因、采样时间及隔离倒计时。预览不发包，不延长图活跃期。
+  读取新快照失败时，客户端将之前配置了接入策略的图标为状态待确认，直到下一次读取成功。
   身份、版本或功能未知时如实显示未知。手动切换仍精确固定，恢复自动需显式操作。
 - 全部本地接口沿用[回环鉴权与错误封装](local-controller.md)。`GET /v1/access` 读取快照，
   `PUT /v1/access` 带 `expected_generation` 和 `policy` 原子替换、`POST /v1/access/refresh`
@@ -642,10 +647,14 @@ UDP 必须保留原生就绪确认，ICMP 使用已有专用验证，不能从 T
 | 位置 | 职责 |
 | --- | --- |
 | [proxy-core](../crates/proxy-core/src/session.rs) | 私有控制信封、显式每会话版本、QUIC 采样与同连接控制流。复用 `from_stream_with_protocol` 和 `get_tcp_proxy_stream_with_protocol`，禁止切换全局版本来探测 |
-| [proxy-route-policy](../crates/proxy-route-policy/src/lib.rs) 和 [proxy-routing](../crates/proxy-routing/src/runtime.rs) | 前者校验纯策略，后者编译端点、合并探测、分配新流并维护图与代次 |
+| [proxy-access-model](../crates/proxy-access-model/src/lib.rs) | 共享精确端点、图、策略、选择原因和状态快照类型 |
+| [proxy-access](../crates/proxy-access/src/lib.rs) | 编译接入策略、验证候选、维护版本下限和转发状态。按 `Routes` 和 `GraphRoute` 的静态约束从已发布的图索引借用端点并提交一次性结果。成员变化时更新共享候选快照，拨号复用原快照并在栈内排序 |
+| [proxy-route-policy](../crates/proxy-route-policy/src/lib.rs) 和 [proxy-routing](../crates/proxy-routing/src/access.rs) | 前者校验纯策略，后者提供图与可达性，维护代次、探测调度、流量统计和租约 |
 | [proxy-path-quality](../crates/proxy-path-quality/src/lib.rs) | 客户端质量状态机与两端共享的下行判断，输入为时间、类型化事件与参数，输出为状态及决策原因。无网络、存储或运行时依赖 |
 | [proxy-client](../crates/proxy-client/src/client/forward.rs) | 使用现有成功写入观察点，补充首次可交付读取与有向错误，取消时释放计时器。确保数据计费语义不变 |
-| [proxy-server](../crates/proxy-server/src/server/connection.rs) 和 [proxy-relay](../crates/proxy-relay/src/balancer.rs) | 入口按连接附带受限统计，出口验证服务，中继按已知版本与能力筛选目标，保留负载均衡语义 |
+| [proxy-relay-access](../crates/proxy-relay-access/src/lib.rs) | 维护监听器公告、下游能力交集和版本筛选，处理过期与撤销 |
+| [proxy-server](../crates/proxy-server/src/server/connection.rs) 和 [proxy-relay](../crates/proxy-relay/src/balancer.rs) | 入口按连接附带受限统计，出口验证服务，中继在合格目标中按原有策略分配 |
+| [proxy-controller-client](../crates/proxy-controller-client/src/lib.rs) | CLI 和 TUI 使用同一带鉴权、限长的回环状态读取器，TUI 无需链接路由器或 MCP 服务端 |
 | proxy-controller、proxy-ffi、Flutter | 展示同一不可变快照，支持操作代次、旧库检测与回滚。不得在 UI 重写选择器 |
 
 ## 8. 升级与退出条件

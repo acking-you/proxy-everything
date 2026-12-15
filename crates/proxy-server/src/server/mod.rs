@@ -65,7 +65,7 @@
 //! When `TURELY_PROXY_SERVER` is configured or relay is enabled, the server
 //! acts as a transparent relay, forwarding all traffic to another proxy server.
 
-mod access;
+use proxy_relay_access as access;
 mod advertise;
 mod connection;
 mod control;

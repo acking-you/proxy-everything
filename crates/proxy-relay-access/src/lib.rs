@@ -13,12 +13,10 @@ use proxy_core::secure_transport::WireProtocol;
 use proxy_core::upstream::{Carrier, UpstreamAddress};
 use tokio::time::Instant;
 
-use super::RelayManager;
-
 const SERVICES: [Service; 3] = [Service::Tcp, Service::UdpAssociate, Service::IcmpEcho];
 const MAX_TARGETS: usize = 64;
 
-pub(super) struct Listeners {
+pub struct Listeners {
     ports: [(Carrier, Option<NonZeroU16>); 2],
 }
 
@@ -43,12 +41,11 @@ impl Listeners {
     pub fn answer(
         &self,
         query: Query,
-        relay: &RelayManager,
+        snapshot: Snapshot,
         require_v3: bool,
         connection: Option<&ConnectionRef>,
     ) -> Reply {
-        let snapshot = relay.access_snapshot(query.offers);
-        let mut offers = Vec::new();
+        let mut offers = Vec::with_capacity(if query.offers { 4 } else { 0 });
         if query.offers {
             for (carrier, port) in self.ports {
                 let Some(port) = port else { continue };
@@ -56,11 +53,13 @@ impl Listeners {
                     if require_v3 && wire == WireProtocol::Legacy {
                         continue;
                     }
-                    let mut features = vec![Feature::GetQuicEndpoint];
+                    let mut features = Vec::with_capacity(2);
+                    features.push(Feature::GetQuicEndpoint);
                     if carrier == Carrier::Quic {
                         features.push(Feature::DownlinkV1);
                     }
-                    let mut services = vec![Service::Control];
+                    let mut services = Vec::with_capacity(4);
+                    services.push(Service::Control);
                     services.extend(SERVICES.into_iter().filter(|&s| snapshot.allows(wire, s)));
                     offers.push(Offer {
                         carrier,
@@ -91,7 +90,11 @@ struct Services {
 }
 
 impl Services {
-    const ALL: Self = Self { legacy: 7, v3: 7 };
+    const ALL: Self = Self {
+        legacy: Self::DATA,
+        v3: Self::DATA,
+    };
+    const DATA: u8 = bit(Service::Tcp) | bit(Service::UdpAssociate) | bit(Service::IcmpEcho);
     const UNKNOWN: Self = Self { legacy: 0, v3: 0 };
 
     fn mask(self, wire: WireProtocol) -> u8 {
@@ -108,8 +111,8 @@ impl Services {
 
     fn external(kind: ExternalProxyKind) -> Self {
         let mask = match kind {
-            ExternalProxyKind::Socks5 => 3,
-            ExternalProxyKind::Http => 1,
+            ExternalProxyKind::Socks5 => bit(Service::Tcp) | bit(Service::UdpAssociate),
+            ExternalProxyKind::Http => bit(Service::Tcp),
         };
         Self {
             legacy: mask,
@@ -118,16 +121,16 @@ impl Services {
     }
 }
 
-fn bit(service: Service) -> u8 {
+const fn bit(service: Service) -> u8 {
     match service {
         Service::Tcp => 1,
         Service::UdpAssociate => 2,
         Service::IcmpEcho => 4,
-        Service::Control => 0,
+        Service::Control => 8,
     }
 }
 
-pub(super) struct Snapshot {
+pub struct Snapshot {
     role: Role,
     revision: Stamp,
     depth: u8,
@@ -141,7 +144,7 @@ impl Snapshot {
     }
 }
 
-pub(super) struct Peer {
+pub struct Peer {
     revision: Stamp,
     depth: u8,
     services: Services,
@@ -149,7 +152,7 @@ pub(super) struct Peer {
     role: Role,
 }
 
-pub(super) async fn verify(addr: &str) -> Option<Peer> {
+pub async fn verify(addr: &str) -> Option<Peer> {
     let endpoint = UpstreamAddress::parse(addr).ok()?;
     let start = Instant::now();
     let key = proxy_core::config::runtime::with_secret_key(|key, _| {
@@ -159,30 +162,36 @@ pub(super) async fn verify(addr: &str) -> Option<Peer> {
         .await
         .ok()?;
     let reply = client.access(Query::discover()).await.ok()??;
-    if reply.role == Role::Unknown || reply.path_depth >= 8 {
-        return None;
+    Peer::from_reply(&endpoint, &reply, start)
+}
+
+impl Peer {
+    fn from_reply(endpoint: &UpstreamAddress, reply: &Reply, start: Instant) -> Option<Self> {
+        if reply.role == Role::Unknown || reply.path_depth >= 8 {
+            return None;
+        }
+        let mask = |wire| {
+            reply
+                .offer(endpoint, wire)
+                .map_or(0, |o| o.services.iter().fold(0, |bits, s| bits | bit(*s)))
+        };
+        Some(Peer {
+            revision: reply.revision,
+            role: reply.role,
+            depth: reply.path_depth + 1,
+            services: Services {
+                legacy: mask(WireProtocol::Legacy),
+                v3: mask(WireProtocol::V3),
+            },
+            until: start + Duration::from_secs(reply.ttl_s.into()),
+        })
     }
-    let mask = |wire| {
-        reply
-            .offer(&endpoint, wire)
-            .map_or(0, |o| o.services.iter().fold(0, |bits, s| bits | bit(*s)))
-    };
-    Some(Peer {
-        revision: reply.revision,
-        role: reply.role,
-        depth: reply.path_depth + 1,
-        services: Services {
-            legacy: mask(WireProtocol::Legacy),
-            v3: mask(WireProtocol::V3),
-        },
-        until: start + Duration::from_secs(reply.ttl_s.into()),
-    })
 }
 
 /// Targets are exactly those configured by the relay operator. Unknown peers
 /// may still carry fixed traffic, but cannot provide an upgrade guarantee.
-pub(super) struct Catalog {
-    pub enabled: bool,
+pub struct Catalog {
+    enabled: bool,
     revision: Stamp,
     generation: u64,
     native: HashMap<String, Option<Peer>>,
@@ -208,6 +217,10 @@ impl Default for Catalog {
 }
 
 impl Catalog {
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub fn replace(&mut self, enabled: bool, targets: &[ResolvedTarget], reconfigured: bool) {
         let mut native = HashMap::new();
         let mut external = None;
@@ -357,10 +370,14 @@ impl Catalog {
                 else {
                     return true;
                 };
-                if peer.role == Role::Relay && peer.services.mask(wire) == 0 {
+                let offered = peer.services.mask(wire);
+                // A control-only relay may have an unverified fixed route.
+                // Absence of this wire in an authenticated offer is different:
+                // a v3-only peer must never receive a legacy session.
+                if peer.role == Role::Relay && offered == bit(Service::Control) {
                     return true;
                 }
-                peer.services.mask(wire)
+                offered & Services::DATA
             }
         };
         match service {
@@ -383,6 +400,56 @@ mod tests {
             route,
             weight: 1,
             healthy: true,
+        }
+    }
+
+    #[test]
+    fn a_missing_wire_is_not_a_control_only_fixed_route() {
+        let now = Instant::now();
+        let address = "edge.example:1081";
+        let endpoint = UpstreamAddress::parse(address).unwrap();
+        let route = target(RelayRoute::ProxyServer {
+            addr: address.into(),
+        });
+        let mut catalog = Catalog::default();
+        catalog.replace(true, std::slice::from_ref(&route), true);
+        let offer = |wire, services| Offer {
+            carrier: endpoint.carrier,
+            port: NonZeroU16::new(endpoint.port).unwrap(),
+            wire,
+            services,
+            features: vec![],
+        };
+        let mut offers = vec![offer(
+            WireProtocol::V3,
+            vec![Service::Control, Service::Tcp],
+        )];
+        for allow_fixed in [false, true] {
+            let reply =
+                Query::discover().answer(Stamp::random(), Role::Relay, offers.clone(), None);
+            catalog.record(
+                catalog.generation,
+                address,
+                Peer::from_reply(&endpoint, &reply, now),
+            );
+            assert!(catalog.accepts(&route, WireProtocol::V3, None, now));
+            assert!(!catalog.accepts(
+                &route,
+                WireProtocol::V3,
+                Some(ProxyTransport::UdpAssociate),
+                now
+            ));
+            assert_eq!(
+                catalog.accepts(&route, WireProtocol::Legacy, Some(ProxyTransport::Tcp), now),
+                allow_fixed
+            );
+            // Neither case supplies an end-to-end guarantee for discovery.
+            assert!(
+                !catalog
+                    .snapshot(now, false)
+                    .allows(WireProtocol::Legacy, Service::Tcp)
+            );
+            offers.push(offer(WireProtocol::Legacy, vec![Service::Control]));
         }
     }
 

@@ -1,18 +1,20 @@
 //! Bounded background work owned by the existing graph scheduler.
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use proxy_path_quality::{Observation, Quality};
+use smallvec::SmallVec;
 use tokio::time::{Instant, timeout};
 
-use super::checks::SAMPLE_MS;
-use super::dial::Reason;
+use super::checks::{Checks, SAMPLE_INTERVAL, Window};
 use super::discovery::Check;
-use super::{AccessError, Candidate, Class, Group, ObservationGuard, Plan, ProbeMode, Store};
-use crate::{Hop, ProbePolicy, SiteRules};
+use super::{
+    AccessError, Candidate, Class, Group, Hop, Info, ObservationGuard, Plan, ProbeMode,
+    ProbePolicy, Reason, Routes, Store,
+};
 
-pub(crate) struct Listener<'a>(&'a Store);
+pub struct Listener<'a>(&'a Store);
 
 impl Drop for Listener<'_> {
     fn drop(&mut self) {
@@ -20,7 +22,7 @@ impl Drop for Listener<'_> {
     }
 }
 
-pub(crate) struct Job {
+pub struct Job {
     plan: Arc<Plan>,
     group: Arc<Group>,
     path: Arc<Candidate>,
@@ -40,7 +42,7 @@ impl Drop for Job {
 }
 
 impl Store {
-    pub(crate) fn start(&self) -> Listener<'_> {
+    pub fn start(&self) -> Listener<'_> {
         self.plan.rcu(|old| Arc::new(old.cold(old.checks.limit)));
         self.running.store(true, Ordering::Release);
         Listener(self)
@@ -107,6 +109,49 @@ impl Group {
     }
 }
 
+impl Info {
+    pub(super) fn sampling_window(
+        &mut self,
+        checks: &Checks,
+        connection: usize,
+    ) -> Option<Arc<Window>> {
+        let window = checks.window(connection);
+        self.next_sample = Some(
+            window
+                .as_ref()
+                .map_or_else(|| Instant::now() + SAMPLE_INTERVAL, |slot| slot.until),
+        );
+        window
+    }
+
+    // Take weak references at dispatch. A completed request still belongs to
+    // this sample, but a later service or a replacement link does not. A
+    // pending report must not itself look like an active transfer.
+    pub(super) fn observers(&self, now: u64) -> SmallVec<Weak<usize>, 4> {
+        self.channels
+            .values()
+            .filter_map(|c| c.sample_token(now).map(Arc::downgrade))
+            .collect()
+    }
+
+    pub(super) fn congestion(&self, observers: &[Weak<usize>], now: u64) -> bool {
+        let mut applied = false;
+        for channel in self.channels.values() {
+            if let Some(link) = &channel.link
+                && observers.iter().any(|o| o.as_ptr() == Arc::as_ptr(link))
+            {
+                channel
+                    .shared
+                    .gate
+                    .lock()
+                    .congestion(now, rand::random_range(0..=3000));
+                applied = true;
+            }
+        }
+        applied
+    }
+}
+
 impl Candidate {
     fn job(&self, now: u64, policy: ProbePolicy, controlled: bool) -> (Option<Action>, bool) {
         let mut info = self.info.lock();
@@ -147,16 +192,18 @@ impl Candidate {
             return (None, recheck);
         }
         if active_flows
-            && now >= info.next_sample
             && info.link.is_some()
-            && info.channels.values().any(|c| c.needs_sample(now))
+            && info.next_sample.is_some_and(|due| Instant::now() >= due)
+            && info
+                .channels
+                .values()
+                .any(|c| c.sample_token(now).is_some())
             && info
                 .proof
                 .as_ref()
-                .is_some_and(|p| p.downlink && p.expires > now)
+                .is_some_and(|p| p.downlink && p.control.is_some() && p.expires > now)
             && policy.mode == ProbeMode::Native
         {
-            info.next_sample = now + SAMPLE_MS;
             return (Some(Action::Sample), true);
         }
         if controlled
@@ -173,25 +220,38 @@ impl Candidate {
     }
 
     async fn sample(&self, store: &Store, plan: &Plan, group: &Group) {
-        let (link, wire, revision) = {
-            let info = self.info.lock();
+        let (link, wire, revision, observers, window) = {
+            let mut info = self.info.lock();
             let (Some(link), Some(proof)) = (&info.link, &info.proof) else {
                 return;
             };
             let Some(wire) = proof.control else {
                 return;
             };
-            (link.clone(), wire, proof.revision)
+            let observers = info.observers(store.now());
+            if observers.is_empty() {
+                return;
+            }
+            let (link, revision) = (link.clone(), proof.revision);
+            let Some(window) = info.sampling_window(&plan.checks, link.id()) else {
+                return;
+            };
+            (link, wire, revision, observers, window)
         };
         let authorized = || {
             self.authorize_probe(store, plan, Class::Control, wire)
                 .is_ok()
         };
+        tracing::trace!(connection_id = link.id(), "querying QUIC downlink");
         let Some(report) = plan
             .checks
-            .sample(&self.hop.node_id, &link, wire, authorized)
+            .sample(&window, &self.hop.node_id, &link, wire, authorized)
             .await
         else {
+            tracing::trace!(
+                connection_id = link.id(),
+                "QUIC downlink report unavailable"
+            );
             return;
         };
         if !authorized() {
@@ -211,19 +271,14 @@ impl Candidate {
             store.changed.notify_one();
             return;
         }
+        let elapsed_ms = report.started.elapsed().as_millis() as u64;
+        tracing::trace!(connection_id=link.id(), elapsed_ms, sample=?report.sample,
+            last=info.last_sequence, observing=observers.len(), "received QUIC downlink report");
         let Some(sample) = report.sample.filter(|s| s.seq > info.last_sequence) else {
             return;
         };
         info.last_sequence = sample.seq;
-        if sample.congested(report.started.elapsed().as_millis() as u64) {
-            let now = store.now();
-            for channel in info.channels.values().filter(|c| c.needs_sample(now)) {
-                channel
-                    .shared
-                    .gate
-                    .lock()
-                    .congestion(now, rand::random_range(0..=3000));
-            }
+        if sample.congested(elapsed_ms) && info.congestion(&observers, store.now()) {
             store.seq.fetch_add(1, Ordering::Release);
             self.recheck.store(true, Ordering::Release);
             store.changed.notify_one();
@@ -309,12 +364,10 @@ impl Job {
         }
     }
 
-    pub(crate) async fn run(self, rules: &SiteRules, policy: ProbePolicy) {
-        let store = &rules.access;
-        let profile = rules.snapshot();
+    pub async fn run(self, store: &Arc<Store>, profile: &impl Routes, policy: ProbePolicy) {
         let current = profile.scheduler();
         if !store.valid(&self.plan)
-            || !self.group.bound(&profile)
+            || !self.group.bound(profile)
             || (self.group.id.is_some() && profile.graphs_paused())
             || current.mode != policy.mode
             || (!current.enabled && !matches!(self.action, Action::Discover { manual: true }))
@@ -348,15 +401,14 @@ impl Job {
     }
 }
 
-impl SiteRules {
+impl Store {
     /// Returns the next bounded job and whether an active path still needs a tick.
-    pub(crate) fn access_job(&self, policy: ProbePolicy) -> (Option<Job>, bool) {
-        let plan = self.access.current();
-        let now = self.access.now();
+    pub fn access_job(&self, profile: &impl Routes, policy: ProbePolicy) -> (Option<Job>, bool) {
+        let plan = self.current();
+        let now = self.now();
         let mut tick = false;
-        let profile = self.snapshot();
         for group in plan.groups() {
-            if !group.bound(&profile) || (group.id.is_some() && profile.graphs_paused()) {
+            if !group.bound(profile) || (group.id.is_some() && profile.graphs_paused()) {
                 continue;
             }
             let paths = group.candidates.read();
@@ -406,13 +458,14 @@ impl SiteRules {
         (None, tick)
     }
 
-    pub(crate) async fn probe_access(
-        &self,
+    pub async fn probe_access<R: Routes + Send>(
+        self: &Arc<Self>,
+        snapshot: impl Fn() -> Arc<R>,
         hop: &Hop,
         policy: ProbePolicy,
     ) -> Option<Result<(), AccessError>> {
-        let plan = self.access.current();
-        let profile = self.snapshot();
+        let plan = self.current();
+        let profile = snapshot();
         if profile.scheduler().mode != policy.mode {
             return Some(Err(AccessError::Stale));
         }
@@ -420,7 +473,7 @@ impl SiteRules {
         // current binding deterministically, never a retired chain or index.
         for settings in &plan.policy.graphs {
             let group = plan.graphs.get(&settings.id)?;
-            if !group.bound(&profile) {
+            if !group.bound(profile.as_ref()) {
                 continue;
             }
             let found = group
@@ -431,13 +484,13 @@ impl SiteRules {
                 .cloned();
             if let Some(path) = found {
                 let result = path
-                    .verify(&self.access, &plan, group, Check::new(policy.mode, true))
+                    .verify(self, &plan, group, Check::new(policy.mode, true))
                     .await;
-                if !self.access.valid(&plan) || !group.bound(&self.snapshot()) {
+                if !self.valid(&plan) || !group.bound(snapshot().as_ref()) {
                     return Some(Err(AccessError::Stale));
                 }
                 if let Err(error) = &result {
-                    path.failed(error, self.access.now());
+                    path.failed(error, self.now());
                 }
                 return Some(result.map(|_| ()));
             }

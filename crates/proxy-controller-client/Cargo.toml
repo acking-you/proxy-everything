@@ -1,0 +1,17 @@
+[package]
+name = "proxy-controller-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+proxy-access-model.workspace = true
+proxy-core.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }

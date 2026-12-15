@@ -61,8 +61,11 @@ pub struct FetchedData {
 /// UI state.
 pub struct AppState {
     pub tab_index: usize,
-    pub access:
-        Option<Result<std::sync::Arc<proxy_controller::AccessStatus>, proxy_controller::ApiError>>,
+    pub access: Option<
+        std::sync::Arc<
+            Result<proxy_controller_client::AccessStatus, proxy_controller_client::ReadError>,
+        >,
+    >,
     pub selected_node: usize,
     pub selected_group: usize,
     pub selected_relay_target: usize,

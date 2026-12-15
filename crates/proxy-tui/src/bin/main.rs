@@ -34,7 +34,7 @@ async fn main() -> std::io::Result<()> {
 
     let access = cli
         .access_controller_port
-        .map(proxy_controller::AccessReader::new)
+        .map(proxy_controller_client::AccessReader::new)
         .transpose()
         .map_err(std::io::Error::other)?;
     let tab_count = TAB_COUNT + usize::from(access.is_some());
@@ -70,7 +70,7 @@ async fn main() -> std::io::Result<()> {
     let access_task = access.map(|reader| {
         tokio::spawn(async move {
             loop {
-                let view = reader.read().await.map(Arc::new);
+                let view = Arc::new(reader.read().await);
                 if access_tx.send(Some(view)).is_err() {
                     break;
                 }

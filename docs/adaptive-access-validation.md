@@ -1,6 +1,6 @@
 # 自动接入协议验证记录
 
-对应[自动接入与链路质量协同设计](adaptive-access.md)。验证日期为 2026-12-15。
+对应[自动接入与链路质量协同设计](adaptive-access.md)。验证日期为 2026-12-15 至 16 日。
 基线为 native 0.12.0（`6d2310d`）及仓库内 Quinn（`8192ed3`，quinn-proto 0.11.19）。
 实验在本地隔离运行，未发布服务。基线数据与新实现的回归测试分开记录，传输模拟不能代替生产测量。
 
@@ -10,7 +10,7 @@
   已授权的旧基线能协商到 v3。在两个回环目标上挂起三条 HTTP 请求，第三条与前两条错开 1.15 秒。
   入口 Ping 继续成功，QUIC 转发状态仍隔离，后续新流选用图内 TCP。旧请求送达一次，放开后仍能收回原响应。
   选路次数、活动流、旧流保留和重启后的版本下限都有断言。该用例在 macOS 默认栈及 1 MiB 测试线程栈上均通过。
-- [旧节点与路由](../crates/proxy-routing/src/access/tests.rs)用只响应 legacy 的回环对端挂起 v3 协商。
+- [接入协调器](../crates/proxy-access/src/tests.rs)和[路由适配](../crates/proxy-routing/src/access.rs)用只响应 legacy 的回环对端挂起 v3 协商。
   并发上限分别为 1 和 4 时，可在同一 600 毫秒预算内使用已登记的旧基线。提高下限后不再发送 legacy。
   还覆盖仅检查承载、被动观察、更新冲突、落盘失败、只读临时配置、探测名额竞争、空闲停止、旧结果失效及精确链重绑。
   跨承载升级用例在 legacy 探测排队期间提高版本下限，确认释放探测名额后没有发出旧版请求。
@@ -29,16 +29,45 @@
   40/248 个数据报，分别用时 6.01、5.01、6.51 秒。六组的入口始终可达，180 个小请求均完成，源站未收到重复请求。
   切换由拥塞降级触发，未达到三次超时隔离条件。原 QUIC 下载保留在原连接，观察结束时尚未完成。
   快照约每 0.5 秒采集一次，TCP 备选没有附加延迟，结果只验证选路行为，不能用于预测公网切换时间。
+- 复测时曾有两组实验在入口正常的情况下错过拥塞切换。对齐控制流日志后发现，调度时刻比共享结果生成时刻略早，
+  下一轮可能读到同一个序号。另一次有效反馈到达前最后一个请求刚好结束，反馈没有接收方。
+  [采样调度](../crates/proxy-access/src/worker.rs)改用[共享窗口](../crates/proxy-access/src/checks.rs)的实际到期时刻，
+  并按发起采样时的服务和连接代次应用结果。合成时钟覆盖提前 100 微秒复用、到期换新、请求完成和连接替换。
+- 修复后再次用实际代理进程运行 12 组 HTTPS 回环实验。下行目标丢包率为 17% 的 8 组（种子 810 重复 4 次，
+  另有 42、113、116、997）首次观察到 TCP 的时间在 4.51–11.52 秒之间。两组零丢包及两组目标丢包率 3% 的
+  对照始终使用 QUIC。每组 30 个小请求，在各自的 19 秒截止前均完整返回，共计 360 个，所有请求在源站各出现一次。
+  其中两组低丢包对照在初始观测结束时仍有 4 个和 6 个小请求在途，后续均完成。
+  同时发起的三个大下载不跨连接迁移。零丢包对照的 6 个下载全部完成，其余 30 个下载在实验截止时超时。
+  该实验只证明这些条件下新流的选择和不重放语义，无法给出公网切换时限或保证既有连接成功。
 - macOS 开发机通过 `make clippy`、`make fmt`、`cargo test --workspace --locked` 和 `cargo build --workspace --locked`。
-  本次工作区共 478 项通过、0 项失败、6 项按原有标记忽略。另通过关闭默认功能的客户端检查和 iOS 原生接口检查。
-  以最新原生库运行 Flutter 分析、243 项测试和 macOS 调试版构建，包含旧操作 ABI、异步回调、图状态和编辑冲突。
+  本次工作区共 483 项通过、0 项失败、6 项按原有标记忽略。另通过关闭默认功能的客户端检查和 iOS 原生接口检查。
+  以最新原生库运行 Flutter 分析、245 项测试和 macOS 调试版构建，包含旧操作 ABI、异步回调、图状态和编辑冲突。
+
+### 分配与依赖范围
+
+在独立的临时源码副本中使用 release 构建和单测试线程。在现有 `proxy-core` 分配器上临时计数
+`alloc`、`alloc_zeroed` 和 `realloc`，对比本次拆分前的 `b03ed25` 和拆分后实现。
+先验证同优先级的 v3 端点并写入版本下限，预热 10 次，再各执行 10,000 次。
+这些数字仅覆盖缓存命中的三个操作。建连、首次持久化、成员变化和状态序列化另有开销。
+
+| 操作 | 2 个端点，拆分前 → 后 | 8 个端点，拆分前 → 后 |
+| --- | --- | --- |
+| 取得候选快照并给 TCP 新流排序 | 20,000 → 0 | 30,000 → 0 |
+| 读取 DNS 共用的 TCP 版本下限 | 20,000 → 0 | 20,000 → 0 |
+| 确认已持久化的 v3 下限 | 20,000 → 0 | 20,000 → 0 |
+
+在同一台 macOS 开发机上，`proxy-tui` 改用[回环读取器](../crates/proxy-controller-client/src/lib.rs)后，
+`cargo tree -p proxy-tui --edges normal --prefix none --format '{p}' --locked` 去除重复标记并对包去重，
+从 275 个降至 242 个。TUI 无需引入图运行时、控制器服务端和 MCP 处理器。
+
+### 复现
 
 主要复现命令如下。集成测试使用回环和临时端口。传输模拟的吞吐与概率不计入这些测试。
 
 ```sh
 cargo test --locked -p proxy-client --test adaptive_access --test local_controller
 cargo test --locked -p proxy-core control::access
-cargo test --locked -p proxy-routing -p proxy-path-quality
+cargo test --locked -p proxy-routing -p proxy-path-quality -p proxy-access -p proxy-controller-client -p proxy-relay-access
 cargo test --locked -p proxy-server --test quic_transport --test relay_integration --test protocol_compatibility
 cargo check --locked -p proxy-client --no-default-features
 cargo check --locked -p proxy-ffi --features network-extension --target aarch64-apple-ios

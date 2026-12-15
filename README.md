@@ -100,6 +100,13 @@ graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
 
+On clients with native website routing, **Website rules → Access** separates
+entry Ping from forwarding quality. Existing graphs initially observe only.
+Enable **Skip isolated paths** on a graph to avoid stalled paths on new
+streams. Group adjacent pins at the same priority to compare their quality.
+[Adaptive access](docs/adaptive-access.md) also supports verified alternatives
+for a single node. Existing streams stay pinned.
+
 Website rules support hostname globs such as `*media*` and subdomain
 rules such as `*.example.org`. Each profile starts with a 1024-rule limit.
 Change it from the rule count in **Website rules** or via `PUT /v1/rules/limit`.
@@ -111,7 +118,7 @@ The app keeps 30 local calendar days of [traffic usage](docs/traffic-usage.md).
 **Agent access** on desktop and `http-proxy-cli --controller-port` expose the
 same opt-in loopback API for nodes, website rules, graphs, usage and health checks.
 See the [local REST controller](docs/local-controller.md) for curl and OpenAPI
-or [MCP](docs/mcp.md) for the 16 tools available to agents.
+or [MCP](docs/mcp.md) for the 19 tools available to agents.
 
 | Tool | Purpose |
 | --- | --- |

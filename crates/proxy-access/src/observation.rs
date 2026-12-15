@@ -32,11 +32,11 @@ pub struct ObservationGuard {
     link: Option<Arc<usize>>,
     class: Class,
     wire: WireProtocol,
-    _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for ObservationGuard {
     fn drop(&mut self) {
+        self.store.slots.add_permits(1);
         if let Some(reservation) = self.reservation.take() {
             self.channel.gate.lock().cancel(reservation);
         }
@@ -64,7 +64,7 @@ impl ObservationGuard {
         if enforce && !gate.eligible(now) {
             return Err(AccessError::Unavailable);
         }
-        let Ok(slot) = store.slots.clone().try_acquire_owned() else {
+        let Ok(slot) = store.slots.try_acquire() else {
             store.skipped.fetch_add(1, Ordering::Relaxed);
             return if enforce && gate.quality(now) == Quality::HalfOpen {
                 Err(AccessError::Unavailable)
@@ -79,7 +79,7 @@ impl ObservationGuard {
         if target.is_some() {
             channel.active.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Some(Self {
+        let guard = Self {
             store: store.clone(),
             path: path.clone(),
             channel,
@@ -88,8 +88,11 @@ impl ObservationGuard {
             link: None,
             class,
             wire,
-            _slot: slot,
-        }))
+        };
+        // The guard already owns the store that holds the semaphore. Transfer
+        // one permit to its Drop only after every fallible reservation succeeds.
+        slot.forget();
+        Ok(Some(guard))
     }
 
     pub(super) fn bind(&mut self, link: Option<ConnectionRef>) {
@@ -112,7 +115,7 @@ impl ObservationGuard {
             }
             info.link = Some(link);
             info.last_sequence = 0;
-            info.next_sample = self.store.now() + super::checks::SAMPLE_MS;
+            info.next_sample = Some(tokio::time::Instant::now() + super::checks::SAMPLE_INTERVAL);
             self.store.changed.notify_one();
         }
         self.link = info.channels.get_mut(&key).map(|c| c.attach(id));

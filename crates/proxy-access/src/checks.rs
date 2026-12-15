@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::discovery::session_key;
 use super::{AccessError, Hop, MAX_GRAPHS, MAX_HOPS, NodeId, Policy};
 
-pub(super) const SAMPLE_MS: u64 = 5000;
+pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 pub(super) struct Report {
@@ -25,16 +25,16 @@ pub(super) struct Report {
     pub started: Instant,
 }
 
-struct Shared {
-    at: Instant,
-    reply: Arc<OnceCell<Option<Report>>>,
+pub(super) struct Window {
+    pub until: Instant,
+    reply: OnceCell<Option<Report>>,
 }
 
 pub(super) struct Checks {
     pub limit: usize,
     all: Semaphore,
     nodes: HashMap<NodeId, Semaphore>,
-    reports: Mutex<HashMap<usize, Shared>>,
+    reports: Mutex<HashMap<usize, Arc<Window>>>,
 }
 
 impl Checks {
@@ -72,31 +72,37 @@ impl Checks {
         .map_err(|_| AccessError::Unavailable)?
     }
 
+    /// Every graph schedules its next lookup at the same physical connection's
+    /// deadline. Computing it at dispatch (before this slot exists) can return
+    /// the old report twice and defer the next measurement by a full interval.
+    pub fn window(&self, connection: usize) -> Option<Arc<Window>> {
+        let mut reports = self.reports.lock();
+        let now = Instant::now();
+        reports.retain(|_, slot| slot.until > now);
+        if let Some(window) = reports.get(&connection) {
+            return Some(window.clone());
+        }
+        if reports.len() >= MAX_HOPS * (MAX_GRAPHS + 1) {
+            return None;
+        }
+        let window = Arc::new(Window {
+            until: now + SAMPLE_INTERVAL,
+            reply: OnceCell::new(),
+        });
+        reports.insert(connection, window.clone());
+        Some(window)
+    }
+
     pub async fn sample(
         &self,
+        window: &Window,
         id: &NodeId,
         link: &ConnectionRef,
         wire: WireProtocol,
         authorized: impl FnOnce() -> bool,
     ) -> Option<Report> {
-        let reply = {
-            let now = Instant::now();
-            let mut reports = self.reports.lock();
-            reports
-                .retain(|_, slot| now.duration_since(slot.at) < Duration::from_millis(SAMPLE_MS));
-            if reports.len() >= MAX_HOPS * (MAX_GRAPHS + 1) && !reports.contains_key(&link.id()) {
-                return None;
-            }
-            reports
-                .entry(link.id())
-                .or_insert_with(|| Shared {
-                    at: now,
-                    reply: Arc::new(OnceCell::new()),
-                })
-                .reply
-                .clone()
-        };
-        *reply
+        *window
+            .reply
             .get_or_init(|| async {
                 let started = Instant::now();
                 timeout(Duration::from_millis(2800), async {

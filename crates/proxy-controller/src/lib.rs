@@ -5,17 +5,16 @@
 //! What depends on the live proxy — its node catalogue, listener state and
 //! upstream switching — belongs to a [`Host`] that the embedding process
 //! implements.
-mod access;
-pub use access::{AccessReader, AccessStatus};
+pub use proxy_controller_client::{AccessReader, AccessStatus, InvalidToken, ReadError, Token};
 mod mcp;
 mod routes;
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{fmt, io};
 
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
@@ -31,7 +30,6 @@ use proxy_routing::{NodeId, Rule, RuleSet, RulesError, Site, SiteRules, Target};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt, Snafu};
-use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -44,40 +42,6 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds slow clients and a host that never answers. A switch the host has
 /// already started still finishes there.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Debug, Snafu)]
-#[snafu(display("A controller token is 32 to 256 printable ASCII characters without spaces"))]
-pub struct InvalidToken;
-
-/// The bearer secret, separate from every proxy and control-plane credential.
-#[derive(Clone)]
-pub struct Token(Arc<str>);
-
-impl TryFrom<String> for Token {
-    type Error = InvalidToken;
-
-    fn try_from(token: String) -> Result<Self, InvalidToken> {
-        if !(32..=256).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(InvalidToken);
-        }
-        Ok(Self(token.into()))
-    }
-}
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(..)")
-    }
-}
-
-impl Token {
-    fn authorizes(&self, header: Option<&HeaderValue>) -> bool {
-        let supplied = header
-            .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .unwrap_or_default();
-        supplied.ct_eq(self.0.as_bytes()).into()
-    }
-}
 
 /// A selectable node and the endpoints it can be reached on, at most one per
 /// carrier.

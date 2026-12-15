@@ -155,6 +155,18 @@ async fn ping(
     Ok((reply, hint))
 }
 
+impl super::Info {
+    fn cached(&self, mode: ProbeMode, now: u64) -> Option<Arc<Proof>> {
+        let proof = self.proof.as_ref()?;
+        (self.unavailable_until == 0
+            && !self.hard_failure
+            && proof.mode == mode
+            && proof.refresh != 0
+            && proof.expires > now)
+            .then(|| Arc::clone(proof))
+    }
+}
+
 impl Candidate {
     fn trust_ports(&self, group: &Group, wire: WireProtocol) -> bool {
         self.hop.endpoint.carrier == Carrier::Quic
@@ -167,7 +179,7 @@ impl Candidate {
         matches!(WireProtocol::configured(), Ok(WireProtocol::Legacy))
             && self.strategy.minimum != Some(WireProtocol::V3)
             && (self.strategy.choice != Some(WireChoice::Auto) || self.strategy.baseline)
-            && !store.journal.requires_v3(&self.hop, class)
+            && !store.journal.requires_v3(self, class)
     }
 
     // A check can queue behind another carrier of the same identity.
@@ -349,7 +361,7 @@ impl Candidate {
                             .is_some_and(|o| o.services.contains(&class.service()))
                 })
             };
-            let baseline = old_verified || store.journal.requires_v3(&self.hop, Class::Control);
+            let baseline = old_verified || store.journal.requires_v3(self, Class::Control);
             let selected = if fixed.is_some() && reply.is_none() || supports(wire) {
                 Some(wire)
             } else if wire == WireProtocol::V3
@@ -380,7 +392,7 @@ impl Candidate {
         }
         if wire == WireProtocol::V3 && fixed.is_none() {
             store
-                .promote(plan, &self.hop, Class::Control)
+                .promote(plan, self, Class::Control)
                 .await
                 .map_err(|source| AccessError::Policy { source })?;
         }
@@ -402,7 +414,15 @@ impl Candidate {
         if !store.valid(plan) {
             return Err(AccessError::Stale);
         }
-        let before = self.info.lock().checked_ms;
+        let before = {
+            let info = self.info.lock();
+            // A slow proactive refresh must not serialize new streams behind
+            // a network round trip while a usable proof is still current.
+            if !force && let Some(proof) = info.cached(mode, store.now()) {
+                return Ok(proof);
+            }
+            info.checked_ms
+        };
         // Waiting on another caller is not a failed network check.
         let _permit = timeout_at(deadline, self.checking.lock())
             .await
@@ -426,14 +446,10 @@ impl Candidate {
                     AccessError::Unavailable
                 });
             }
-            if info.unavailable_until == 0
-                && (!force || before != info.checked_ms)
-                && let Some(proof) = &info.proof
-                && proof.mode == mode
-                && proof.refresh != 0
-                && proof.expires > now
+            if (!force || before != info.checked_ms)
+                && let Some(proof) = info.cached(mode, now)
             {
-                return Ok(proof.clone());
+                return Ok(proof);
             }
             info.rejection
         };

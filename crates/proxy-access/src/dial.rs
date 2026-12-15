@@ -11,15 +11,15 @@ use proxy_core::session::NativeSession;
 use proxy_core::transport::TransportError;
 use proxy_core::upstream::UpstreamAddress;
 use proxy_path_quality::Quality;
-use serde::Serialize;
+use smallvec::SmallVec;
 use snafu::Snafu;
 use tokio::time::{Instant, timeout_at};
 
 use super::discovery::Check;
 use super::{
-    Candidate, Class, Group, ObservationGuard, Plan, PolicyError, ProbeMode, Store, WireChoice,
+    Candidate, Class, GraphRoute, Group, Hop, ObservationGuard, Outcome, Plan, PolicyError,
+    ProbeMode, Reason, Store, WireChoice,
 };
-use crate::{GraphSession, Hop, Outcome, SiteRules};
 
 #[derive(Debug, Snafu)]
 pub enum AccessError {
@@ -111,21 +111,6 @@ pub struct Selected {
     pub observation: Option<ObservationGuard>,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Reason {
-    SavedOrder,
-    HigherVersion,
-    AlternativeIsolated,
-    AlternativeUnavailable,
-    BindingChanged,
-    AlternativeDegraded,
-    FasterResponse,
-    NoCandidate,
-    ManagementBinding,
-}
-
 pub(super) struct Choice {
     pub index: usize,
     pub since: u64,
@@ -134,45 +119,57 @@ pub(super) struct Choice {
     pub compared: u64,
 }
 
+/// Both saved and announced lists are bounded at admission.
+pub type Order = SmallVec<usize, { super::MAX_HOPS }>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Trial,
+    Healthy,
+    Unknown,
+    Degraded,
+    Isolated,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+struct Rank {
+    priority: Priority,
+    v3: bool,
+    identity_failure: bool,
+}
+
 impl Candidate {
-    fn rank(
-        &self,
-        store: &Store,
-        class: Class,
-        now: u64,
-        enforce: bool,
-    ) -> Option<(usize, u8, u8)> {
-        if !self.available(now) {
-            return None;
-        }
+    /// Take one consistent sample per pin. Never build a status report or
+    /// reacquire a quality lock in the sort comparator or reason calculation.
+    fn rank(&self, store: &Store, class: Class, now: u64, enforce: bool) -> Rank {
         let info = self.info.lock();
-        if class == Class::Udp && info.udp_retry > now {
-            return None;
-        }
         let proof = info.proof.as_ref().filter(|p| p.expires > now);
         let wire = proof.and_then(|p| p.wire(class));
-        if (proof.is_some_and(|p| p.refresh != 0) && wire.is_none())
-            || (wire == Some(WireProtocol::Legacy) && !self.legacy_allowed(store, class))
+        let priority = if self.advertised_until.load(Ordering::Acquire) <= now
+            || info.unavailable_until > now
+            || class == Class::Udp && info.udp_retry > now
+            || proof.is_some_and(|p| p.refresh != 0) && wire.is_none()
+            || wire == Some(WireProtocol::Legacy) && !self.legacy_allowed(store, class)
         {
-            return None;
+            Priority::Unavailable
+        } else if enforce && let Some(channel) = wire.and_then(|w| info.channels.get(&(class, w))) {
+            let gate = channel.shared.gate.lock();
+            match gate.quality(now) {
+                Quality::HalfOpen if gate.eligible(now) => Priority::Trial,
+                Quality::HalfOpen | Quality::Isolated => Priority::Isolated,
+                Quality::Healthy => Priority::Healthy,
+                Quality::Unknown => Priority::Unknown,
+                Quality::Degraded => Priority::Degraded,
+            }
+        } else {
+            Priority::Unknown
+        };
+        Rank {
+            priority,
+            v3: wire == Some(WireProtocol::V3),
+            identity_failure: info.hard_failure,
         }
-        let quality =
-            if enforce && let Some(channel) = wire.and_then(|w| info.channels.get(&(class, w))) {
-                let gate = channel.shared.gate.lock();
-                if !gate.eligible(now) {
-                    return None;
-                }
-                match gate.quality(now) {
-                    Quality::HalfOpen => 0,
-                    Quality::Healthy => 1,
-                    Quality::Unknown => 2,
-                    Quality::Degraded => 3,
-                    Quality::Isolated => return None,
-                }
-            } else {
-                2
-            };
-        Some((self.tier, quality, u8::from(wire != Some(WireProtocol::V3))))
     }
 
     pub(super) fn failed(&self, error: &AccessError, now: u64) {
@@ -215,64 +212,51 @@ impl Group {
         paths: &[Arc<Candidate>],
         class: Class,
         now: u64,
-    ) -> (Vec<usize>, Reason) {
+    ) -> (Order, Reason) {
         let current = self
             .chosen
             .lock()
             .get(&class)
             .map(|choice| (choice.index, choice.reason));
-        let mut rejected = [false; crate::MAX_HOPS];
+        let mut rejected = SmallVec::<_, { super::MAX_HOPS }>::new();
+        let mut ranks = SmallVec::<Rank, { super::MAX_HOPS }>::new();
+        let mut order = Order::new();
         for (index, path) in paths.iter().enumerate() {
-            rejected[index] = path.info.lock().hard_failure;
-        }
-        let mut ranks = paths
-            .iter()
-            .enumerate()
-            .filter_map(|(index, p)| {
-                if !rejected[index]
-                    && paths
-                        .iter()
-                        .enumerate()
-                        .any(|(i, other)| rejected[i] && other.hop.node_id == p.hop.node_id)
-                {
-                    return None;
-                }
-                let (tier, quality, version) = p.rank(store, class, now, self.failover)?;
-                let prefer = current.is_some_and(|(i, _)| i == index);
-                Some(((tier, quality, version, !prefer, index), index))
-            })
-            .collect::<Vec<_>>();
-        ranks.sort_unstable();
-        let reason = match ranks.first() {
-            None => Reason::NoCandidate,
-            Some((_, i)) if current.is_some_and(|(n, _)| n == *i) => {
-                current.map_or(Reason::SavedOrder, |(_, r)| r)
+            let rank = path.rank(store, class, now, self.failover);
+            if rank.identity_failure {
+                rejected.push(&path.hop.node_id);
             }
-            Some((_, i)) => {
-                let old = current.map_or(0, |(n, _)| n);
-                match paths
-                    .get(old)
-                    .and_then(|p| p.rank(store, class, now, self.failover))
-                {
-                    None if old != *i => {
-                        if paths.get(old).is_some_and(|p| {
-                            matches!(
-                                p.snapshot(class, now).quality.quality,
-                                Quality::Isolated | Quality::HalfOpen
-                            )
-                        }) {
-                            Reason::AlternativeIsolated
-                        } else {
-                            Reason::AlternativeUnavailable
-                        }
-                    }
-                    Some((_, 3, _)) if old != *i => Reason::AlternativeDegraded,
-                    Some((_, _, 1)) if old != *i && ranks[0].0.2 == 0 => Reason::HigherVersion,
-                    _ => Reason::SavedOrder,
-                }
+            if rank.priority < Priority::Isolated {
+                order.push(index);
+            }
+            ranks.push(rank);
+        }
+        // Only the failed pin itself can re-establish its identity.
+        if !rejected.is_empty() {
+            order.retain(|&i| {
+                ranks[i].identity_failure || !rejected.contains(&&paths[i].hop.node_id)
+            });
+        }
+        order.sort_unstable_by_key(|&i| {
+            let prefer = current.is_some_and(|(n, _)| n == i);
+            (paths[i].tier, ranks[i].priority, !ranks[i].v3, !prefer, i)
+        });
+        let Some(&first) = order.first() else {
+            return (order, Reason::NoCandidate);
+        };
+        let (old, previous) = current.unwrap_or((0, Reason::SavedOrder));
+        let reason = if old == first {
+            previous
+        } else {
+            match ranks.get(old) {
+                Some(rank) if rank.priority == Priority::Isolated => Reason::AlternativeIsolated,
+                Some(_) if !order.contains(&old) => Reason::AlternativeUnavailable,
+                Some(rank) if rank.priority == Priority::Degraded => Reason::AlternativeDegraded,
+                Some(rank) if !rank.v3 && ranks[first].v3 => Reason::HigherVersion,
+                _ => Reason::SavedOrder,
             }
         };
-        (ranks.into_iter().map(|(_, i)| i).collect(), reason)
+        (order, reason)
     }
 
     pub(super) fn management(&self, paths: &[Arc<Candidate>], now: u64) -> Option<usize> {
@@ -335,21 +319,21 @@ struct Request<'a> {
     port: u16,
     class: Class,
     mode: ProbeMode,
-    graph: Option<&'a GraphSession>,
     budget: Duration,
 }
 
-impl SiteRules {
+impl Store {
     /// None means the original fixed policy applies. A selected automatic
     /// policy always returns its own result, including exhaustion.
     pub async fn access_upstream(
-        &self,
+        self: &Arc<Self>,
+        mode: ProbeMode,
         endpoint: &UpstreamAddress,
         host: &str,
         port: u16,
         class: Class,
     ) -> Option<Result<Selected, AccessError>> {
-        let plan = self.access.current();
+        let plan = self.current();
         let group = plan.ordinary.as_ref()?;
         let up = plan.policy.upstream.as_ref()?;
         if class == Class::Control {
@@ -362,20 +346,20 @@ impl SiteRules {
             host,
             port,
             class,
-            mode: self.snapshot().scheduler().mode,
-            graph: None,
+            mode,
             budget: Duration::from_millis(up.setup_budget_ms),
         };
-        Some(self.access.connect(&plan, group, request).await)
+        Some(self.connect(&plan, group, request, |_| Some(|_| {})).await)
     }
 
     pub async fn access_graph(
-        &self,
-        graph: &GraphSession,
+        self: &Arc<Self>,
+        mode: ProbeMode,
+        graph: &impl GraphRoute,
         host: &str,
         port: u16,
     ) -> Option<Result<Selected, AccessError>> {
-        let plan = self.access.current();
+        let plan = self.current();
         let group = plan.graphs.get(graph.id())?;
         if !graph.pins().eq(group.initial.iter()) {
             return Some(Err(AccessError::Stale));
@@ -384,31 +368,37 @@ impl SiteRules {
             host,
             port,
             class: if port == 53 { Class::Dns } else { Class::Tcp },
-            mode: self.snapshot().scheduler().mode,
-            graph: Some(graph),
+            mode,
             budget: graph.timeout(),
         };
-        Some(self.access.connect(&plan, group, request).await)
+        Some(
+            self.connect(&plan, group, request, |index| graph.begin(index))
+                .await,
+        )
     }
 
     pub fn has_access_upstream(&self) -> bool {
-        self.access.plan.load().ordinary.is_some()
+        self.plan.load().ordinary.is_some()
     }
 }
 
 impl Store {
-    async fn connect(
+    async fn connect<Finish: FnOnce(Outcome)>(
         self: &Arc<Self>,
         plan: &Plan,
         group: &Group,
         request: Request<'_>,
+        begin: impl Fn(usize) -> Option<Finish>,
     ) -> Result<Selected, AccessError> {
         let now = self.now();
-        let paths = group.candidates.read().clone();
-        let (order, reason) = group.order(self, &paths, request.class, now);
+        let (paths, order, reason) = {
+            let paths = group.candidates.read();
+            let (order, reason) = group.order(self, &paths, request.class, now);
+            (Arc::clone(&paths), order, reason)
+        };
         let mut wake = false;
-        for path in &paths {
-            let last = path.last_use.swap(now, Ordering::AcqRel);
+        for path in paths.iter() {
+            let last = path.last_use.fetch_max(now, Ordering::AcqRel);
             wake |= last == 0 || now.saturating_sub(last) >= 1000;
         }
         if wake {
@@ -417,16 +407,15 @@ impl Store {
         let mut last = AccessError::Unavailable;
         let mut current_tier = None;
         let mut deadline = Instant::now();
-        let mut rejected = Vec::new();
+        let mut rejected = SmallVec::<_, { super::MAX_HOPS }>::new();
         for (pos, &index) in order.iter().enumerate() {
             let path = &paths[index];
             if rejected.contains(&&path.hop.node_id) || !path.available(self.now()) {
                 continue;
             }
-            let attempt = request.graph.and_then(|g| g.attempt(index));
-            if request.graph.is_some() && attempt.is_none() {
+            let Some(finish) = begin(index) else {
                 continue;
-            }
+            };
             let start = Instant::now();
             if current_tier != Some(path.tier) {
                 deadline = start + request.budget;
@@ -448,9 +437,7 @@ impl Store {
             .unwrap_or(Err(AccessError::Deadline));
             match result {
                 Ok(connected) => {
-                    if let Some(attempt) = attempt {
-                        attempt.finish(Outcome::Reachable);
-                    }
+                    finish(Outcome::Reachable);
                     // A concurrent announcement may have retired or moved a
                     // dynamic candidate while its stream was being opened.
                     let bound = group.candidates.read();
@@ -477,13 +464,11 @@ impl Store {
                     }
                     if !matches!(error, AccessError::Unavailable | AccessError::Minimum) {
                         path.failed(&error, self.now());
-                        if let Some(attempt) = attempt {
-                            attempt.finish(if matches!(error, AccessError::Deadline) {
-                                Outcome::Timeout
-                            } else {
-                                Outcome::ConnectionFailed
-                            });
-                        }
+                        finish(if matches!(error, AccessError::Deadline) {
+                            Outcome::Timeout
+                        } else {
+                            Outcome::ConnectionFailed
+                        });
                     }
                     tracing::debug!(node=%path.hop.node_id, carrier=?path.hop.endpoint.carrier, ?error, "adaptive setup failed");
                     last = error;
@@ -508,7 +493,7 @@ impl Store {
         let class = request.class;
         let wire = proof.wire(class).ok_or(AccessError::Minimum)?;
         if wire == WireProtocol::V3 && path.strategy.choice == Some(WireChoice::Auto) {
-            self.promote(plan, &path.hop, class).await?;
+            self.promote(plan, path, class).await?;
         }
         if wire == WireProtocol::Legacy && !path.legacy_allowed(self, class) {
             return Err(AccessError::Minimum);

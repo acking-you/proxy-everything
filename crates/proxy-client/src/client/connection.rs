@@ -24,7 +24,7 @@ pub struct ServerConnection {
     pub need_proxy: bool,
     /// Optional session encryption key.
     pub msg_key: Option<Cow<'static, str>>,
-    pub(super) observation: Option<Box<proxy_routing::access::ObservationGuard>>,
+    pub(super) observation: Option<proxy_routing::access::ObservationGuard>,
     pub(super) meter: Option<proxy_usage::Meter>,
 }
 
@@ -442,7 +442,7 @@ impl ServerConnection {
             stream: chosen.stream,
             msg_key: chosen.legacy_key,
             need_proxy: true,
-            observation: chosen.observation.map(Box::new),
+            observation: chosen.observation,
             meter: usage.map(|h| h.meter(hop.endpoint, Some(hop.node_id))),
         }
     }

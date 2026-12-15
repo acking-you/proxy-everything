@@ -6,13 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+proxy-access.workspace = true
+proxy-access-model.workspace = true
 proxy-path-quality.workspace = true
-hex.workspace = true
-ring.workspace = true
-rustls.workspace = true
-tokio-rustls.workspace = true
-webpki-roots.workspace = true
-url.workspace = true
 schemars = { workspace = true, optional = true }
 arc-swap.workspace = true
 futures.workspace = true
@@ -36,4 +32,4 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-schema = ["dep:schemars", "proxy-path-quality/schema", "proxy-core/schema", "proxy-route-policy/schema"]
+schema = ["dep:schemars", "proxy-access-model/schema"]

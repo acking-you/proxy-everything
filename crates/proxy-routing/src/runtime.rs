@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
+pub use proxy_access_model::Outcome;
 use serde::Serialize;
 use snafu::Snafu;
 use tokio::sync::Notify;
@@ -122,15 +123,6 @@ impl LiveGraph {
         self.usage.count.load(Ordering::Acquire) != 0
             || (last != 0 && now.saturating_sub(last) < policy.idle_grace_s * 1000)
     }
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Reachable,
-    Timeout,
-    ConnectionFailed,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -671,7 +663,11 @@ impl SiteRules {
             Some(Target::Graph { graph_id }) => {
                 let now = self.runtime.now();
                 if let Some(graph) = profile.graphs.get(graph_id) {
-                    if let Some(order) = self.access_order(graph_id, graph, port) {
+                    if let Some(order) = self.access.access_order(
+                        graph_id,
+                        graph.nodes().map(|node| &node.hop),
+                        port,
+                    ) {
                         let chosen = order
                             .into_iter()
                             .find(|&index| !graph.chain[index].node.blocked(now));

@@ -19,7 +19,7 @@ pub struct ForwardContext {
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) need_proxy: bool,
-    pub(super) observation: Option<Box<proxy_routing::access::ObservationGuard>>,
+    pub(super) observation: Option<proxy_routing::access::ObservationGuard>,
     pub(super) http_request: bool,
     pub(super) meter: Option<Meter>,
     pub(super) msg_key: Option<Cow<'static, str>>,
@@ -100,7 +100,7 @@ impl Forwarder for TcpForwardImpl {
                 || watch.uploaded(),
             );
             tokio::pin!(copy);
-            watch.forward(*guard, copy).await
+            watch.forward(guard, copy).await
         } else {
             transfer.run(client_reader, client_writer, || {}).await
         };

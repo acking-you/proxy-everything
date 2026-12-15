@@ -23,50 +23,34 @@ use arc_swap::ArcSwap;
 pub use dial::{AccessError, Selected};
 pub use observation::ObservationGuard;
 use parking_lot::{Mutex, RwLock};
-pub(crate) use passive::Passive;
-pub use policy::{Apply, GraphPolicy, Mode, Policy, PolicyError, TestSource, UpstreamPolicy};
+pub use passive::Passive;
 use policy::{Journal, Saved};
-use proxy_core::ProxyTransport;
-use proxy_core::control::access::Service;
+pub use policy::{OpenError, PolicyError};
+pub use proxy_access_model::*;
 use proxy_core::quic::ConnectionRef;
 use proxy_core::secure_transport::WireProtocol;
 use proxy_core::upstream::UpstreamAddress;
-use proxy_path_quality::{Gate, Snapshot};
-use serde::{Deserialize, Serialize};
+use proxy_path_quality::Gate;
+use proxy_route_policy::{GraphId, NodeId, ProbeMode, ProbePolicy, WireChoice};
 use tokio::time::Instant;
+pub use worker::{Job, Listener};
 
-use crate::{
-    GraphId, Hop, MAX_GRAPHS, MAX_HOPS, NodeId, ProbeMode, RulesError, SiteRules, WireChoice,
-};
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Class {
-    Control,
-    Tcp,
-    Dns,
-    Udp,
-    Icmp,
+/// An immutable view of the same pins and probe settings used by routing.
+/// Access never owns or edits the graph catalogue.
+pub trait Routes: Sync {
+    /// Look up one chain in the owner's published graph index.
+    fn pins(&self, id: &GraphId) -> Option<impl Iterator<Item = &Hop>>;
+    fn graphs_paused(&self) -> bool;
+    fn scheduler(&self) -> ProbePolicy;
 }
 
-impl Class {
-    fn service(self) -> Service {
-        match self {
-            Self::Control => Service::Control,
-            Self::Tcp | Self::Dns => Service::Tcp,
-            Self::Udp => Service::UdpAssociate,
-            Self::Icmp => Service::IcmpEcho,
-        }
-    }
-
-    fn transport(self) -> ProxyTransport {
-        match self {
-            Self::Control | Self::Tcp | Self::Dns => ProxyTransport::Tcp,
-            Self::Udp => ProxyTransport::UdpAssociate,
-            Self::Icmp => ProxyTransport::IcmpEcho,
-        }
-    }
+/// Only the routing owner can reserve a live pin or account for a stream.
+/// A rejected reservation skips the pin. Dropping a reservation is cancellation.
+pub trait GraphRoute: Sync {
+    fn id(&self) -> &GraphId;
+    fn pins(&self) -> impl Iterator<Item = &Hop>;
+    fn timeout(&self) -> std::time::Duration;
+    fn begin(&self, index: usize) -> Option<impl FnOnce(Outcome) + Send + '_>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -97,7 +81,7 @@ struct Info {
     checked_ms: u64,
     last_sequence: u64,
     link: Option<ConnectionRef>,
-    next_sample: u64,
+    next_sample: Option<Instant>,
     next_test: u64,
     next_check: u64,
     channels: HashMap<(Class, WireProtocol), ChannelState>,
@@ -117,6 +101,7 @@ impl Info {
         self.channels.clear();
         self.udp_retry = 0;
         self.link = None;
+        self.next_sample = None;
         self.last_sequence = 0;
     }
 }
@@ -140,8 +125,8 @@ impl ChannelState {
         self.shared.gate.lock().reset_connection();
     }
 
-    fn needs_sample(&self, now: u64) -> bool {
-        self.link.as_ref().is_some_and(|token| {
+    fn sample_token(&self, now: u64) -> Option<&Arc<usize>> {
+        self.link.as_ref().filter(|token| {
             Arc::strong_count(token) > 1 || self.shared.gate.lock().awaiting_evidence(now)
         })
     }
@@ -156,6 +141,9 @@ struct Channel {
 
 struct Candidate {
     hop: Hop,
+    // Preserve the original pin for reporting and exact binding checks.
+    // The minimum version instead applies to a case-insensitive host identity.
+    canonical_host: Box<str>,
     strategy: Strategy,
     tier: usize,
     advertised_until: AtomicU64,
@@ -170,6 +158,7 @@ struct Candidate {
 impl Candidate {
     fn new(hop: Hop, strategy: Strategy, tier: usize) -> Self {
         Self {
+            canonical_host: policy::normalized(&hop.endpoint).into_boxed_str(),
             hop,
             strategy,
             tier,
@@ -243,7 +232,9 @@ impl Candidate {
 struct Group {
     id: Option<GraphId>,
     initial: Vec<Hop>,
-    candidates: RwLock<Vec<Arc<Candidate>>>,
+    // Dials borrow the current immutable list across awaits. Only authenticated
+    // changes to advertised ports can require copying the list.
+    candidates: RwLock<Arc<Vec<Arc<Candidate>>>>,
     failover: bool,
     advertise: bool,
     dedicated: bool,
@@ -251,7 +242,7 @@ struct Group {
 }
 
 impl Group {
-    fn bound(&self, config: &crate::RuleSet) -> bool {
+    fn bound(&self, config: &impl Routes) -> bool {
         self.id.as_ref().map_or_else(
             || {
                 let selected = proxy_core::config::runtime::server_endpoint();
@@ -259,12 +250,7 @@ impl Group {
                     .ok()
                     .is_some_and(|ep| self.initial.first().is_some_and(|p| p.endpoint == ep))
             },
-            |id| {
-                config
-                    .graphs()
-                    .iter()
-                    .any(|g| &g.id == id && g.chain == self.initial)
-            },
+            |id| config.pins(id).is_some_and(|pins| pins.eq(&self.initial)),
         )
     }
 
@@ -308,7 +294,7 @@ impl Group {
         Self {
             id,
             initial: pins,
-            candidates: RwLock::new(candidates),
+            candidates: RwLock::new(Arc::new(candidates)),
             failover: graph.is_some_and(|g| g.quality_failover)
                 || upstream.is_some_and(|up| up.mode == Mode::Auto),
             advertise: upstream.is_some_and(|up| up.allow_advertised_ports),
@@ -322,28 +308,32 @@ impl Group {
             return;
         }
         let mut candidates = self.candidates.write();
-        let len = candidates.len();
-        candidates.retain(|c| {
+        let retired = |c: &Candidate| {
             let expires = c.advertised_until.load(Ordering::Acquire);
-            let retain = expires == u64::MAX || expires > now && ports.contains(&c.hop.endpoint);
-            if !retain {
-                c.advertised_until.store(0, Ordering::Release);
-            }
-            retain
-        });
-        if candidates.len() != len {
+            expires != u64::MAX && (expires <= now || !ports.contains(&c.hop.endpoint))
+        };
+        if candidates.iter().any(|c| retired(c)) {
+            Arc::make_mut(&mut candidates).retain(|c| {
+                if retired(c) {
+                    // Dials holding an older list also see this revocation.
+                    c.advertised_until.store(0, Ordering::Release);
+                    false
+                } else {
+                    true
+                }
+            });
             self.chosen.lock().clear();
         }
         for endpoint in ports {
-            let hop = Hop {
-                node_id: via.hop.node_id.clone(),
-                endpoint: endpoint.clone(),
-            };
-            if let Some(c) = candidates.iter().find(|c| c.hop.same_endpoint(&hop)) {
+            if let Some(c) = candidates.iter().find(|c| c.hop.same_endpoint(endpoint)) {
                 if c.advertised_until.load(Ordering::Acquire) != u64::MAX {
                     c.advertised_until.store(until, Ordering::Release);
                 }
             } else if candidates.len() < MAX_HOPS {
+                let hop = Hop {
+                    node_id: via.hop.node_id.clone(),
+                    endpoint: endpoint.clone(),
+                };
                 let c = Candidate::new(
                     hop,
                     Strategy {
@@ -355,7 +345,7 @@ impl Group {
                 c.advertised_until.store(until, Ordering::Release);
                 c.last_use
                     .store(via.last_use.load(Ordering::Acquire), Ordering::Release);
-                candidates.push(Arc::new(c));
+                Arc::make_mut(&mut candidates).push(Arc::new(c));
             }
         }
     }
@@ -484,16 +474,17 @@ impl Plan {
     }
 }
 
-pub(crate) struct Store {
+/// Per-listener coordinator. Compiled policy and runtime state are published together.
+pub struct Store {
     journal: Journal,
     plan: ArcSwap<Plan>,
     origin: Instant,
     salt: RandomState,
-    slots: Arc<tokio::sync::Semaphore>,
+    slots: tokio::sync::Semaphore,
     skipped: AtomicU64,
     seq: AtomicU64,
     running: AtomicBool,
-    pub(crate) changed: tokio::sync::Notify,
+    changed: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for Store {
@@ -505,23 +496,23 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
-    pub(crate) fn reset_checks(&self, limit: usize) {
+    pub fn notified(&self) -> impl Future<Output = ()> + Send + '_ {
+        self.changed.notified()
+    }
+
+    pub fn reset_checks(&self, limit: usize) {
         self.plan.rcu(|old| Arc::new(old.cold(limit)));
         self.changed.notify_one();
     }
 
-    pub(crate) fn open(
-        path: &Path,
-        destination: &Path,
-        limit: usize,
-    ) -> Result<Arc<Self>, RulesError> {
+    pub fn open(path: &Path, destination: &Path, limit: usize) -> Result<Arc<Self>, OpenError> {
         let (journal, plan) = Journal::open(path, destination, limit)?;
         Ok(Arc::new(Self {
             journal,
             plan: ArcSwap::from_pointee(plan),
             origin: Instant::now(),
             salt: RandomState::new(),
-            slots: Arc::new(tokio::sync::Semaphore::new(4096)),
+            slots: tokio::sync::Semaphore::new(4096),
             skipped: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             running: AtomicBool::new(false),
@@ -558,82 +549,35 @@ impl Store {
     }
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct CandidateStatus {
-    pub hop: Hop,
-    pub tier: usize,
-    pub wire: Option<WireProtocol>,
-    pub control_wire: Option<WireProtocol>,
-    pub reachable: Option<bool>,
-    pub identity_failure: bool,
-    pub advertised: bool,
-    pub downlink: bool,
-    pub checked_ago_ms: Option<u64>,
-    pub expires_in_ms: Option<u64>,
-    #[serde(flatten)]
-    pub quality: Snapshot,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Selection {
-    pub graph_id: Option<GraphId>,
-    pub service: Class,
-    pub bound: bool,
-    pub selected: Option<usize>,
-    pub reason: dial::Reason,
-    pub candidates: Vec<CandidateStatus>,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Status {
-    pub generation: u64,
-    pub sample_seq: u64,
-    pub running: bool,
-    pub observations_skipped: u64,
-    pub locked_nodes: Vec<NodeId>,
-    pub policy: Policy,
-    pub selections: Vec<Selection>,
-}
-
-impl SiteRules {
-    pub(crate) fn access_order(
+impl Store {
+    pub fn access_order<'a>(
         &self,
         id: &GraphId,
-        graph: &crate::runtime::LiveGraph,
+        pins: impl Iterator<Item = &'a Hop>,
         port: u16,
-    ) -> Option<Vec<usize>> {
-        let plan = self.access.current();
+    ) -> Option<dial::Order> {
+        let plan = self.current();
         let group = plan.graphs.get(id)?;
-        if !graph.nodes().map(|n| &n.hop).eq(&group.initial) {
-            return Some(Vec::new());
+        if !pins.eq(&group.initial) {
+            return Some(dial::Order::new());
         }
         let class = if port == 53 { Class::Dns } else { Class::Tcp };
         Some(
             group
-                .order(
-                    &self.access,
-                    &group.candidates.read(),
-                    class,
-                    self.access.now(),
-                )
+                .order(self, &group.candidates.read(), class, self.now())
                 .0,
         )
     }
 
     pub fn access_policy(&self) -> (u64, Policy) {
-        let plan = self.access.plan.load();
+        let plan = self.plan.load();
         (plan.generation, plan.policy.clone())
     }
 
     /// Pure projection. Reading status does not start probes or extend activity.
-    pub fn access_status(&self) -> Status {
-        let plan = self.access.current();
-        let profile = self.current.load();
-        let config = &profile.config;
-        let now = self.access.now();
+    pub fn access_status(&self, config: &impl Routes, eligible: impl Fn(&Hop) -> bool) -> Status {
+        let plan = self.current();
+        let now = self.now();
         let mut selections = Vec::new();
         for group in plan.groups() {
             let bound = group.bound(config);
@@ -650,25 +594,19 @@ impl SiteRules {
                 }
                 let candidates: Vec<_> = paths.iter().map(|p| p.snapshot(class, now)).collect();
                 let (selected, reason) = if !bound {
-                    (None, dial::Reason::BindingChanged)
+                    (None, Reason::BindingChanged)
                 } else if class == Class::Control {
-                    (
-                        group.management(&paths, now),
-                        dial::Reason::ManagementBinding,
-                    )
+                    (group.management(&paths, now), Reason::ManagementBinding)
                 } else {
-                    let (order, reason) = group.order(&self.access, &paths, class, now);
-                    let selected = order.iter().copied().find(|&i| {
-                        group.id.is_none()
-                            || profile
-                                .endpoints
-                                .get(&paths[i].hop)
-                                .is_some_and(|e| !e.blocked(self.runtime.now()))
-                    });
+                    let (order, reason) = group.order(self, &paths, class, now);
+                    let selected = order
+                        .iter()
+                        .copied()
+                        .find(|&i| group.id.is_none() || eligible(&paths[i].hop));
                     let reason = if selected.is_none() {
-                        dial::Reason::NoCandidate
+                        Reason::NoCandidate
                     } else if order.first().copied() != selected {
-                        dial::Reason::AlternativeUnavailable
+                        Reason::AlternativeUnavailable
                     } else {
                         reason
                     };
@@ -684,39 +622,29 @@ impl SiteRules {
                 });
             }
         }
-        for graph in profile
-            .graphs
-            .values()
-            .filter(|g| !plan.graphs.contains_key(&g.id))
-        {
-            passive::append(&mut selections, graph, &plan, now, self.runtime.now());
-        }
-        selections.sort_by(|a, b| {
-            a.graph_id
-                .as_ref()
-                .map(GraphId::as_str)
-                .cmp(&b.graph_id.as_ref().map(GraphId::as_str))
-        });
         Status {
             generation: plan.generation,
-            sample_seq: self.access.seq.load(Ordering::Acquire),
-            running: self.access.running.load(Ordering::Acquire),
-            observations_skipped: self.access.skipped.load(Ordering::Relaxed),
-            locked_nodes: self.access.journal.locked_nodes(),
+            sample_seq: self.seq.load(Ordering::Acquire),
+            running: self.running.load(Ordering::Acquire),
+            observations_skipped: self.skipped.load(Ordering::Relaxed),
+            locked_nodes: self.journal.locked_nodes(),
             policy: plan.policy.clone(),
             selections,
         }
     }
 
-    pub fn refresh_access(&self, node_id: &NodeId) -> Result<usize, PolicyError> {
-        if !self.access.running.load(Ordering::Acquire) {
+    pub fn refresh_access(
+        &self,
+        config: &impl Routes,
+        node_id: &NodeId,
+    ) -> Result<usize, PolicyError> {
+        if !self.running.load(Ordering::Acquire) {
             return Err(PolicyError::Offline);
         }
         let mut count = 0;
         let mut matched = false;
-        let config = self.snapshot();
-        for group in self.access.current().groups() {
-            if !group.bound(&config) || (group.id.is_some() && config.graphs_paused()) {
+        for group in self.current().groups() {
+            if !group.bound(config) || (group.id.is_some() && config.graphs_paused()) {
                 continue;
             }
             for path in group
@@ -734,7 +662,7 @@ impl SiteRules {
         if !matched {
             return Err(PolicyError::UnknownNode);
         }
-        self.access.changed.notify_one();
+        self.changed.notify_one();
         Ok(count)
     }
 }

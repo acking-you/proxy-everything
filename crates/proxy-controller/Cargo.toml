@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-reqwest.workspace = true
+proxy-controller-client.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -18,7 +18,6 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
-subtle.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "net"] }
 tokio-util.workspace = true
 tracing.workspace = true
