@@ -137,6 +137,7 @@ and [managed SOCKS5](docs/managed-socks5.md).
   [Android VPN](docs/android-vpn.md) · [iOS](docs/ios-development.md) ·
   [Mac App Store edition](docs/mac-app-store.md)
 - **Protocols and design**: [v3 wire protocol](docs/secure-transport-v3.md) ·
+  [adaptive access and forwarding quality](docs/adaptive-access.md) ·
   [network resilience](docs/network-resilience.md) · [endpoint DNS](docs/endpoint-dns.md) ·
   [TUN ICMP echo](docs/tun-icmp-echo.md) ·
   [node probe batching](docs/node-probe-batch.md) · [Rust UI runtime](docs/rust-ui-runtime.md) ·

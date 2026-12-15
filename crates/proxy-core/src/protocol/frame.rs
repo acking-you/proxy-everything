@@ -46,6 +46,11 @@ impl<R: MyAsyncReadExt + Send + Unpin> FrameReader<R> {
 }
 
 impl<R: MyAsyncReadExt + Send + Unpin, D: Decryptor + Send + Unpin> FrameReader<R, D> {
+    /// Continue the same authenticated codec after a bounded discovery frame.
+    pub(crate) fn allow_management_frames(&mut self) {
+        self.limit = super::MAX_DATA_SIZE as usize;
+    }
+
     pub fn with_decryptor(reader: R, decryptor: Option<D>, limit: usize) -> Self {
         Self {
             reader,
@@ -146,6 +151,11 @@ pub struct FrameWriter<W> {
 }
 
 impl<W: MyAsyncWriteExt + Send + Unpin> FrameWriter<W> {
+    /// Continue the same authenticated codec after a bounded discovery frame.
+    pub(crate) fn allow_management_frames(&mut self) {
+        self.limit = super::MAX_DATA_SIZE as usize;
+    }
+
     /// Snapshot the connection checksum and optional legacy payload key.
     /// `limit` bounds the wire body, including any authentication tag.
     pub fn new(writer: W, key: Option<&str>, limit: usize) -> crate::Result<Self> {

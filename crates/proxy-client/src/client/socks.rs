@@ -142,6 +142,7 @@ impl ForwarderProvider for SocksProxierProvider {
                     &host,
                     ipv6,
                     proxy_context.usage,
+                    proxy_context.site_rules,
                 )
                 .await?;
                 Ok(SocksForwarder::Echo(Box::new(forwarder)))
@@ -157,6 +158,7 @@ impl ForwarderProvider for SocksProxierProvider {
                     stream: server_stream,
                     need_proxy,
                     msg_key,
+                    observation,
                     meter,
                 } = match proxy_context.connect(host.as_str(), port).await {
                     Ok(connection) => connection,
@@ -181,6 +183,8 @@ impl ForwarderProvider for SocksProxierProvider {
                         port,
                         need_proxy,
                         msg_key,
+                        observation,
+                        http_request: false,
                         meter,
                     },
                     client_reader,
@@ -221,6 +225,7 @@ impl ForwarderProvider for SocksProxierProvider {
                     client_addr,
                     proxy_context.upstream_proxy,
                     proxy_context.usage,
+                    proxy_context.site_rules,
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                     proxy_context.direct_interface,
                 )

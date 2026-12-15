@@ -9,7 +9,9 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod access;
 mod check;
+mod environment;
 mod flow;
 mod runtime;
 mod scheduler;
@@ -21,8 +23,8 @@ use parking_lot::Mutex;
 use proxy_core::upstream::UpstreamAddress;
 pub use proxy_route_policy::*;
 pub use runtime::{
-    Decision, GraphActivity, GraphSession, Health, Outcome, ProbeError, ProbeEvent, ProbeReceipt,
-    ProbeRequest, Reachability, RoutePreview, SchedulerStatus, Source,
+    Attempt, Decision, GraphActivity, GraphSession, Health, Outcome, ProbeError, ProbeEvent,
+    ProbeReceipt, ProbeRequest, Reachability, RoutePreview, SchedulerStatus, Source,
 };
 use runtime::{Profile, Runtime};
 use serde::{Deserialize, Serialize};
@@ -408,6 +410,7 @@ pub enum RulesError {
 /// published snapshot and replace the file atomically before publishing.
 #[derive(Debug)]
 pub struct SiteRules {
+    access: Arc<access::Store>,
     path: PathBuf,
     current: ArcSwap<Profile>,
     runtime: Arc<Runtime>,
@@ -418,9 +421,17 @@ pub struct SiteRules {
 impl SiteRules {
     /// Load the rules at `path`; a missing file is an empty rule set.
     pub fn open(path: PathBuf) -> Result<Self, RulesError> {
-        let rules = read(&path)?;
+        Self::open_snapshot(&path, &path)
+    }
+
+    /// Read rules, bindings and wire minima from one profile, directing all
+    /// subsequent writes (including automatic promotions) to the session copy.
+    pub fn open_snapshot(source: &Path, destination: &Path) -> Result<Self, RulesError> {
+        let rules = read(source)?;
+        let access = access::Store::open(source, destination, rules.scheduler().max_concurrency)?;
         Ok(Self {
-            path,
+            path: destination.to_owned(),
+            access,
             current: ArcSwap::from_pointee(Profile::new(Arc::new(rules), None, &[])),
             runtime: Arc::default(),
             edits: Mutex::new(()),

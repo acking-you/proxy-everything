@@ -1,0 +1,453 @@
+//! Capabilities for one listener pair. Only relay health workers contact
+//! downstream nodes. Control requests never trigger recursive network I/O.
+use std::collections::HashMap;
+use std::num::NonZeroU16;
+use std::time::Duration;
+
+use proxy_core::ProxyTransport;
+use proxy_core::control::ControlClient;
+use proxy_core::control::access::{Feature, Offer, Query, Reply, Role, Service, Stamp};
+use proxy_core::quic::ConnectionRef;
+use proxy_core::relay::{ExternalProxyKind, RelayRoute, ResolvedTarget};
+use proxy_core::secure_transport::WireProtocol;
+use proxy_core::upstream::{Carrier, UpstreamAddress};
+use tokio::time::Instant;
+
+use super::RelayManager;
+
+const SERVICES: [Service; 3] = [Service::Tcp, Service::UdpAssociate, Service::IcmpEcho];
+const MAX_TARGETS: usize = 64;
+
+pub(super) struct Listeners {
+    ports: [(Carrier, Option<NonZeroU16>); 2],
+}
+
+impl Listeners {
+    pub fn new(tcp: Option<u16>, quic: Option<u16>) -> Self {
+        fn port(name: &str, bound: Option<u16>) -> Option<NonZeroU16> {
+            let port = bound?;
+            match std::env::var(name) {
+                Ok(value) => value.parse().ok(),
+                Err(std::env::VarError::NotPresent) => NonZeroU16::new(port),
+                Err(_) => None,
+            }
+        }
+        Self {
+            ports: [
+                (Carrier::Tcp, port("PROXY_ACCESS_TCP_PORT", tcp)),
+                (Carrier::Quic, port("PROXY_ACCESS_QUIC_PORT", quic)),
+            ],
+        }
+    }
+
+    pub fn answer(
+        &self,
+        query: Query,
+        relay: &RelayManager,
+        require_v3: bool,
+        connection: Option<&ConnectionRef>,
+    ) -> Reply {
+        let snapshot = relay.access_snapshot(query.offers);
+        let mut offers = Vec::new();
+        if query.offers {
+            for (carrier, port) in self.ports {
+                let Some(port) = port else { continue };
+                for wire in [WireProtocol::V3, WireProtocol::Legacy] {
+                    if require_v3 && wire == WireProtocol::Legacy {
+                        continue;
+                    }
+                    let mut features = vec![Feature::GetQuicEndpoint];
+                    if carrier == Carrier::Quic {
+                        features.push(Feature::DownlinkV1);
+                    }
+                    let mut services = vec![Service::Control];
+                    services.extend(SERVICES.into_iter().filter(|&s| snapshot.allows(wire, s)));
+                    offers.push(Offer {
+                        carrier,
+                        port,
+                        wire,
+                        services,
+                        features,
+                    });
+                }
+            }
+        }
+        let sample = if query.downlink {
+            connection.and_then(ConnectionRef::downlink)
+        } else {
+            None
+        };
+        let mut reply = query.answer(snapshot.revision, snapshot.role, offers, sample);
+        reply.ttl_s = snapshot.ttl;
+        reply.path_depth = snapshot.depth;
+        reply
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct Services {
+    legacy: u8,
+    v3: u8,
+}
+
+impl Services {
+    const ALL: Self = Self { legacy: 7, v3: 7 };
+    const UNKNOWN: Self = Self { legacy: 0, v3: 0 };
+
+    fn mask(self, wire: WireProtocol) -> u8 {
+        match wire {
+            WireProtocol::Legacy => self.legacy,
+            WireProtocol::V3 => self.v3,
+        }
+    }
+
+    fn intersect(&mut self, other: Self) {
+        self.legacy &= other.legacy;
+        self.v3 &= other.v3;
+    }
+
+    fn external(kind: ExternalProxyKind) -> Self {
+        let mask = match kind {
+            ExternalProxyKind::Socks5 => 3,
+            ExternalProxyKind::Http => 1,
+        };
+        Self {
+            legacy: mask,
+            v3: mask,
+        }
+    }
+}
+
+fn bit(service: Service) -> u8 {
+    match service {
+        Service::Tcp => 1,
+        Service::UdpAssociate => 2,
+        Service::IcmpEcho => 4,
+        Service::Control => 0,
+    }
+}
+
+pub(super) struct Snapshot {
+    role: Role,
+    revision: Stamp,
+    depth: u8,
+    ttl: u16,
+    services: Services,
+}
+
+impl Snapshot {
+    fn allows(&self, wire: WireProtocol, service: Service) -> bool {
+        self.services.mask(wire) & bit(service) != 0
+    }
+}
+
+pub(super) struct Peer {
+    revision: Stamp,
+    depth: u8,
+    services: Services,
+    until: Instant,
+    role: Role,
+}
+
+pub(super) async fn verify(addr: &str) -> Option<Peer> {
+    let endpoint = UpstreamAddress::parse(addr).ok()?;
+    let start = Instant::now();
+    let key = proxy_core::config::runtime::with_secret_key(|key, _| {
+        std::str::from_utf8(key).ok().map(str::to_owned)
+    })?;
+    let mut client = ControlClient::discover_at(&endpoint, WireProtocol::V3, key)
+        .await
+        .ok()?;
+    let reply = client.access(Query::discover()).await.ok()??;
+    if reply.role == Role::Unknown || reply.path_depth >= 8 {
+        return None;
+    }
+    let mask = |wire| {
+        reply
+            .offer(&endpoint, wire)
+            .map_or(0, |o| o.services.iter().fold(0, |bits, s| bits | bit(*s)))
+    };
+    Some(Peer {
+        revision: reply.revision,
+        role: reply.role,
+        depth: reply.path_depth + 1,
+        services: Services {
+            legacy: mask(WireProtocol::Legacy),
+            v3: mask(WireProtocol::V3),
+        },
+        until: start + Duration::from_secs(reply.ttl_s.into()),
+    })
+}
+
+/// Targets are exactly those configured by the relay operator. Unknown peers
+/// may still carry fixed traffic, but cannot provide an upgrade guarantee.
+pub(super) struct Catalog {
+    pub enabled: bool,
+    revision: Stamp,
+    generation: u64,
+    native: HashMap<String, Option<Peer>>,
+    external: Option<Services>,
+    overflow: bool,
+    requested: Option<Instant>,
+    last_refresh: Option<Instant>,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            revision: Stamp::random(),
+            generation: 0,
+            native: HashMap::new(),
+            external: None,
+            overflow: false,
+            requested: None,
+            last_refresh: None,
+        }
+    }
+}
+
+impl Catalog {
+    pub fn replace(&mut self, enabled: bool, targets: &[ResolvedTarget], reconfigured: bool) {
+        let mut native = HashMap::new();
+        let mut external = None;
+        let overflow = targets.len() > MAX_TARGETS;
+        for target in targets.iter().take(MAX_TARGETS) {
+            match &target.route {
+                RelayRoute::ProxyServer { addr } => {
+                    native.insert(addr.to_owned(), None);
+                }
+                RelayRoute::ExternalProxy(proxy) => {
+                    external
+                        .get_or_insert(Services::ALL)
+                        .intersect(Services::external(proxy.kind));
+                }
+            }
+        }
+        // Operator edits also cover a change to an external proxy's address
+        // or credentials. Do not duplicate those credentials in this catalog.
+        if !reconfigured
+            && self.enabled == enabled
+            && self.overflow == overflow
+            && self.native.len() == native.len()
+            && self.native.keys().all(|k| native.contains_key(k))
+            && self.external == external
+        {
+            return;
+        }
+        self.enabled = enabled;
+        self.overflow = overflow;
+        self.revision = Stamp::random();
+        self.generation = self.generation.wrapping_add(1);
+        self.native = native;
+        self.external = external;
+        self.last_refresh = None;
+    }
+
+    pub fn refresh_due(&self, now: Instant) -> bool {
+        self.enabled
+            && !self.overflow
+            && !self.native.is_empty()
+            && self
+                .requested
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(300))
+            && self
+                .last_refresh
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15))
+    }
+
+    pub fn refresh(&mut self, now: Instant) -> Option<(u64, Vec<String>)> {
+        if !self.refresh_due(now) {
+            return None;
+        }
+        self.last_refresh = Some(now);
+        Some((
+            self.generation,
+            self.native
+                .iter()
+                .filter(|(_, p)| {
+                    p.as_ref()
+                        .is_none_or(|p| p.until <= now + Duration::from_secs(90))
+                })
+                .map(|(id, _)| id.clone())
+                .collect(),
+        ))
+    }
+
+    pub fn current(&self, generation: u64) -> bool {
+        self.generation == generation && self.enabled
+    }
+
+    pub fn record(&mut self, generation: u64, addr: &str, peer: Option<Peer>) {
+        if self.generation != generation {
+            return;
+        }
+        if let Some(prev) = self.native.get_mut(addr) {
+            let capabilities = |p: &Peer| (p.revision, p.role, p.services, p.depth);
+            if prev.as_ref().map(capabilities) != peer.as_ref().map(capabilities) {
+                self.revision = Stamp::random();
+            }
+            *prev = peer;
+        }
+    }
+
+    pub fn snapshot(&mut self, now: Instant, request: bool) -> Snapshot {
+        let mut result = Snapshot {
+            revision: self.revision,
+            role: Role::Exit,
+            ttl: 300,
+            services: Services::ALL,
+            depth: 0,
+        };
+        if !self.enabled {
+            return result;
+        }
+        if request {
+            self.requested = Some(now);
+        }
+        result.role = if self.external.is_some() && self.native.is_empty() {
+            Role::External
+        } else {
+            Role::Relay
+        };
+        if let Some(services) = self.external {
+            result.services.intersect(services);
+        }
+        if self.overflow || (self.native.is_empty() && self.external.is_none()) {
+            result.services = Services::UNKNOWN;
+        }
+        for slot in self.native.values_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|p| p.until <= now + Duration::from_secs(1))
+            {
+                *slot = None;
+                self.revision = Stamp::random();
+                result.revision = self.revision;
+            }
+            let Some(peer) = slot.as_ref() else {
+                result.services = Services::UNKNOWN;
+                result.ttl = result.ttl.min(10);
+                continue;
+            };
+            result.ttl = result
+                .ttl
+                .min(peer.until.duration_since(now).as_secs() as u16);
+            result.depth = result.depth.max(peer.depth);
+            result.services.intersect(peer.services);
+        }
+        result
+    }
+
+    pub fn accepts(
+        &self,
+        target: &ResolvedTarget,
+        wire: WireProtocol,
+        service: Option<ProxyTransport>,
+        now: Instant,
+    ) -> bool {
+        let mask = match &target.route {
+            RelayRoute::ExternalProxy(proxy) => Services::external(proxy.kind).mask(wire),
+            RelayRoute::ProxyServer { addr } => {
+                let Some(peer) = self
+                    .native
+                    .get(addr)
+                    .and_then(Option::as_ref)
+                    .filter(|p| p.until > now)
+                else {
+                    return true;
+                };
+                if peer.role == Role::Relay && peer.services.mask(wire) == 0 {
+                    return true;
+                }
+                peer.services.mask(wire)
+            }
+        };
+        match service {
+            Some(ProxyTransport::Tcp) => mask & bit(Service::Tcp) != 0,
+            Some(ProxyTransport::UdpAssociate) => mask & bit(Service::UdpAssociate) != 0,
+            Some(ProxyTransport::IcmpEcho) => mask & bit(Service::IcmpEcho) != 0,
+            None => mask != 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(route: RelayRoute) -> ResolvedTarget {
+        ResolvedTarget {
+            id: route.stable_id(),
+            addr: route.display_addr(),
+            route,
+            weight: 1,
+            healthy: true,
+        }
+    }
+
+    #[test]
+    fn relay_guarantees_cover_every_target_and_expire_with_the_earliest_peer() {
+        let now = Instant::now();
+        let mut catalog = Catalog::default();
+        let routes = ["one.example:1081", "two.example:1081"]
+            .map(|s| target(RelayRoute::ProxyServer { addr: s.into() }));
+        let peer = |services, seconds| {
+            Some(Peer {
+                revision: Stamp::random(),
+                role: Role::Exit,
+                services,
+                depth: 1,
+                until: now + Duration::from_secs(seconds),
+            })
+        };
+        catalog.replace(true, &routes, true);
+        assert!(catalog.refresh(now).is_none());
+        let unknown = catalog.snapshot(now, true);
+        assert!(!unknown.allows(WireProtocol::V3, Service::Tcp));
+        let (generation, pending) = catalog.refresh(now).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(catalog.refresh(now).is_none());
+        catalog.record(generation, &routes[0].addr, peer(Services::ALL, 60));
+        assert!(
+            !catalog
+                .snapshot(now, false)
+                .allows(WireProtocol::V3, Service::Tcp)
+        );
+        let old = Services { legacy: 1, v3: 0 };
+        catalog.record(generation, &routes[1].addr, peer(old, 27));
+        let mixed = catalog.snapshot(now, false);
+        assert_eq!(mixed.ttl, 27);
+        assert_eq!(mixed.services, old);
+        assert!(!catalog.accepts(&routes[1], WireProtocol::V3, None, now));
+        assert!(catalog.accepts(
+            &routes[1],
+            WireProtocol::Legacy,
+            Some(ProxyTransport::Tcp),
+            now
+        ));
+        let expired = catalog.snapshot(now + Duration::from_secs(28), false);
+        assert_eq!(expired.services, Services::UNKNOWN);
+        assert_ne!(expired.revision, mixed.revision);
+        catalog.replace(true, &routes[..1], false);
+        catalog.record(generation, &routes[0].addr, peer(Services::ALL, 60));
+        assert_eq!(catalog.snapshot(now, false).services, Services::UNKNOWN);
+
+        let external = target(RelayRoute::ExternalProxy(
+            proxy_core::relay::ExternalProxyTarget::parse("http://proxy.example:8080").unwrap(),
+        ));
+        catalog.replace(true, std::slice::from_ref(&external), true);
+        let http = catalog.snapshot(now, true);
+        assert_eq!(http.role, Role::External);
+        assert!(http.allows(WireProtocol::V3, Service::Tcp));
+        assert!(!http.allows(WireProtocol::Legacy, Service::UdpAssociate));
+        assert!(!catalog.accepts(
+            &external,
+            WireProtocol::Legacy,
+            Some(ProxyTransport::IcmpEcho),
+            now
+        ));
+        catalog.replace(true, &[external], true);
+        assert_ne!(catalog.snapshot(now, false).revision, http.revision);
+    }
+}

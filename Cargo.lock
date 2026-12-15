@@ -2918,6 +2918,7 @@ dependencies = [
  "etherparse",
  "futures",
  "hashbrown 0.17.1",
+ "hickory-proto",
  "kanal-plus",
  "libc",
  "libloading 0.8.9",
@@ -2930,6 +2931,7 @@ dependencies = [
  "proxy-routing",
  "proxy-server",
  "proxy-usage",
+ "quinn",
  "reqwest",
  "serde",
  "serde_json",
@@ -2959,6 +2961,7 @@ dependencies = [
  "proxy-core",
  "proxy-routing",
  "proxy-usage",
+ "reqwest",
  "rmcp",
  "schemars",
  "serde",
@@ -2996,6 +2999,7 @@ dependencies = [
  "proxy-crypto",
  "proxy-metrics",
  "proxy-nodes",
+ "proxy-path-quality",
  "proxy-relay",
  "proxy-state",
  "quinn",
@@ -3074,6 +3078,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxy-path-quality"
+version = "0.12.0"
+dependencies = [
+ "schemars",
+ "serde",
+]
+
+[[package]]
 name = "proxy-relay"
 version = "0.12.0"
 dependencies = [
@@ -3103,19 +3115,27 @@ version = "0.12.0"
 dependencies = [
  "arc-swap",
  "futures",
+ "hex",
  "parking_lot",
  "proxy-core",
+ "proxy-path-quality",
  "proxy-route-policy",
  "proxy-state",
  "proxy-timing-wheel",
  "rand 0.10.3",
+ "ring",
+ "rustls",
  "schemars",
  "serde",
  "serde_json",
  "snafu",
+ "sysinfo",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3165,6 +3185,7 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
+ "proxy-controller",
  "proxy-core",
  "ratatui",
  "serde_json",

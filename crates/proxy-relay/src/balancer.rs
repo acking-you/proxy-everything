@@ -158,8 +158,17 @@ impl<A: Copy + Into<LoadBalanceAlgo>> Balancer<A> {
 
     /// Reserve a target without copying addresses or proxy credentials.
     pub fn acquire(&self) -> Option<TargetLease> {
+        self.acquire_if(|_| true)
+    }
+
+    /// Apply service eligibility before advancing any policy cursor or
+    /// reserving a connection. No temporary list of targets is built.
+    pub fn acquire_if(
+        &self,
+        eligible: impl Fn(&ResolvedTarget) -> bool + Copy,
+    ) -> Option<TargetLease> {
         let targets = self.targets.read();
-        let selected = self.choose(&targets)?;
+        let selected = self.choose(&targets, eligible)?;
         if let Some(counter) = &selected.connections {
             counter.fetch_add(1, Ordering::Relaxed);
         }
@@ -169,8 +178,14 @@ impl<A: Copy + Into<LoadBalanceAlgo>> Balancer<A> {
         })
     }
 
-    fn choose<'a>(&self, targets: &'a [Entry]) -> Option<&'a Entry> {
-        let mut candidates = targets.iter().filter(|e| e.target.healthy);
+    fn choose<'a>(
+        &self,
+        targets: &'a [Entry],
+        eligible: impl Fn(&ResolvedTarget) -> bool + Copy,
+    ) -> Option<&'a Entry> {
+        let mut candidates = targets
+            .iter()
+            .filter(|e| e.target.healthy && eligible(&e.target));
         match self.algo.into() {
             LoadBalanceAlgo::RoundRobin => {
                 let n = candidates.clone().count();
@@ -208,7 +223,7 @@ impl<A: Copy + Into<LoadBalanceAlgo>> Balancer<A> {
 
 impl<A: Copy + Into<LoadBalanceAlgo> + Send + Sync> LoadBalancer for Balancer<A> {
     fn select(&self) -> Option<ResolvedTarget> {
-        self.choose(&self.targets.read())
+        self.choose(&self.targets.read(), |_| true)
             .map(|entry| (*entry.target).clone())
     }
 

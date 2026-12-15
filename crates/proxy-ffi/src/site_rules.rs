@@ -177,3 +177,24 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
         "status": status, "events": rules.events(20),
     }))
 }
+
+pub(crate) async fn control_client(
+    rules: Option<&SiteRules>,
+    host: &str,
+    port: u16,
+    key: Option<String>,
+) -> Result<proxy_core::control::ControlClient, proxy_client::site_rules::access::AccessError> {
+    use proxy_client::site_rules::access::AccessError;
+    if let (Some(rules), Some(key)) = (rules, key.as_deref())
+        && rules.has_access_upstream()
+    {
+        let endpoint = proxy_core::upstream::UpstreamAddress::from_host(host, port)
+            .map_err(|source| AccessError::Carrier { source })?;
+        if let Some(result) = rules.management_client(&endpoint, key).await {
+            return result;
+        }
+    }
+    proxy_core::control::ControlClient::connect(host, port, key)
+        .await
+        .map_err(|source| AccessError::Control { source })
+}

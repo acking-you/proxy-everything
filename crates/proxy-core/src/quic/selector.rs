@@ -216,6 +216,7 @@ pub fn configure_standby(rules: impl IntoIterator<Item = StandbyRule>) -> io::Re
             by_node: by_node.clone(),
         }))
     });
+    crate::config::runtime::invalidate_access();
     Ok(())
 }
 

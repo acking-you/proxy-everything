@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hickory-proto.workspace = true
 proxy-usage.workspace = true
 proxy-controller.workspace = true
 proxy-routing.workspace = true
@@ -81,6 +82,7 @@ name = "http-proxy-tun-helper"
 path = "src/bin/tun_helper.rs"
 
 [dev-dependencies]
+quinn.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 etherparse.workspace = true
 proxy-server.workspace = true

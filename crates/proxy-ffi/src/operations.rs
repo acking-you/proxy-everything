@@ -38,24 +38,28 @@ enum Request {
         timeout_ms: u32,
     },
     Nodes {
+        directory: Option<std::path::PathBuf>,
         server_host: String,
         server_port: u16,
         session_key: Option<String>,
         timeout_ms: u32,
     },
     Groups {
+        directory: Option<std::path::PathBuf>,
         server_host: String,
         server_port: u16,
         session_key: Option<String>,
         timeout_ms: u32,
     },
     Socks5Endpoint {
+        directory: Option<std::path::PathBuf>,
         server_host: String,
         server_port: u16,
         session_key: Option<String>,
         timeout_ms: u32,
     },
     QuicEndpoints {
+        directory: Option<std::path::PathBuf>,
         nodes: Vec<NodeAddress>,
         session_key: Option<String>,
         timeout_ms: u32,
@@ -77,6 +81,17 @@ enum Request {
     TrafficUsage {
         directory: std::path::PathBuf,
         known_today: Option<String>,
+    },
+    AccessStatusV1 {
+        directory: std::path::PathBuf,
+    },
+    AccessApplyV1 {
+        directory: std::path::PathBuf,
+        update: proxy_client::site_rules::access::Apply,
+    },
+    AccessRefreshV1 {
+        directory: std::path::PathBuf,
+        node_id: proxy_client::site_rules::NodeId,
     },
     SiteRules {
         directory: std::path::PathBuf,
@@ -207,6 +222,9 @@ impl Request {
                 | Self::ConfigureLogs { .. }
                 | Self::FlushLogs
                 | Self::TrafficUsage { .. }
+                | Self::AccessStatusV1 { .. }
+                | Self::AccessApplyV1 { .. }
+                | Self::AccessRefreshV1 { .. }
                 | Self::SiteRules { .. }
                 | Self::LocalController(_)
                 | Self::StartSubscription { .. }
@@ -452,16 +470,19 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 return Ok(response);
             }
             Request::Nodes {
+                directory,
                 server_host,
                 server_port,
                 session_key,
                 timeout_ms,
             } => {
-                let mut result = crate::proxy_get_server_nodes(
-                    string(server_host)?.as_ptr(),
+                let profile = management_profile(directory)?;
+                let mut result = crate::nodes::fetch(
+                    server_host,
                     server_port,
-                    pointer(&optional(session_key)?),
+                    Some(catalogue_key(session_key)),
                     timeout_ms,
+                    profile.as_deref(),
                 );
                 let nodes = (0..result.count).map(|index| {
                 let node = &*result.nodes.add(index);
@@ -473,16 +494,19 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 return Ok(response);
             }
             Request::Groups {
+                directory,
                 server_host,
                 server_port,
                 session_key,
                 timeout_ms,
             } => {
-                let mut result = crate::proxy_get_server_groups(
-                    string(server_host)?.as_ptr(),
+                let profile = management_profile(directory)?;
+                let mut result = crate::groups::fetch(
+                    server_host,
                     server_port,
-                    pointer(&optional(session_key)?),
+                    Some(catalogue_key(session_key)),
                     timeout_ms,
+                    profile.as_deref(),
                 );
                 let groups = (0..result.count).map(|index| {
                 let group = &*result.groups.add(index);
@@ -494,6 +518,7 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 return Ok(response);
             }
             Request::Socks5Endpoint {
+                directory,
                 server_host,
                 server_port,
                 session_key,
@@ -502,6 +527,7 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 return crate::runtime::control()
                     .ok_or("Native runtime unavailable")?
                     .block_on(socks5_endpoint(
+                        management_profile(directory)?,
                         server_host,
                         server_port,
                         session_key,
@@ -509,6 +535,7 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                     ));
             }
             Request::QuicEndpoints {
+                directory,
                 nodes,
                 session_key,
                 timeout_ms,
@@ -516,7 +543,13 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
             } => {
                 return crate::runtime::control()
                     .ok_or("Native runtime unavailable")?
-                    .block_on(quic_endpoints(nodes, session_key, timeout_ms, concurrency));
+                    .block_on(quic_endpoints(
+                        management_profile(directory)?,
+                        nodes,
+                        session_key,
+                        timeout_ms,
+                        concurrency,
+                    ));
             }
             Request::HttpLatency {
                 proxy_port,
@@ -570,6 +603,28 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 let usage = crate::usage::open(&directory).map_err(|error| error.to_string())?;
                 return serde_json::to_value(usage.snapshot_since(known_today.as_deref()))
                     .map_err(|error| error.to_string());
+            }
+            Request::AccessStatusV1 { ref directory }
+            | Request::AccessApplyV1 { ref directory, .. }
+            | Request::AccessRefreshV1 { ref directory, .. } => {
+                use proxy_client::controller::ApiError;
+                let rules = crate::site_rules::open(directory).map_err(|error| {
+                    tracing::warn!(error=%error_report(&error), "access profile unavailable");
+                    ApiError::RuleStorage.to_string()
+                })?;
+                let result = match request {
+                    Request::AccessApplyV1 { update, .. } => rules
+                        .apply_access(update)
+                        .map(|_| json!(rules.access_status())),
+                    Request::AccessRefreshV1 { node_id, .. } => rules
+                        .refresh_access(&node_id)
+                        .map(|queued| json!({"queued":queued})),
+                    _ => Ok(json!(rules.access_status())),
+                };
+                return Ok(match result {
+                    Ok(state) => json!({"Ok": state}),
+                    Err(error) => json!({"Err": ApiError::from(error)}),
+                });
             }
             Request::SiteRules { directory, change } => {
                 return Ok(match crate::site_rules::apply(&directory, change) {
@@ -640,9 +695,19 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
     Ok(json!({"code": code as i32}))
 }
 
+type ManagementProfile = Option<std::sync::Arc<proxy_client::site_rules::SiteRules>>;
+
+fn management_profile(directory: Option<std::path::PathBuf>) -> Result<ManagementProfile, String> {
+    directory
+        .map(|dir| crate::site_rules::open(&dir))
+        .transpose()
+        .map_err(|error| error_report(&error))
+}
+
 /// A node's SOCKS5 link, read with the same key as its node catalogue.
 /// `available` is false while the node is not serving SOCKS5.
 async fn socks5_endpoint(
+    rules: ManagementProfile,
     host: String,
     port: u16,
     session_key: Option<String>,
@@ -651,8 +716,11 @@ async fn socks5_endpoint(
     let key = catalogue_key(session_key);
     let endpoint = tokio::time::timeout(operation_timeout(timeout_ms), async {
         let mut client =
-            proxy_core::control::ControlClient::connect(&host, port, Some(key)).await?;
-        client.get_socks5_endpoint().await
+            crate::site_rules::control_client(rules.as_deref(), &host, port, Some(key)).await?;
+        client
+            .get_socks5_endpoint()
+            .await
+            .map_err(|source| proxy_client::site_rules::access::AccessError::Control { source })
     })
     .await
     .map_err(|_| "Connection timeout".to_string())?
@@ -679,6 +747,7 @@ const MAX_QUIC_ENDPOINT_NODES: usize = 4096;
 /// `{"available":false}` when the node has none, or `{"available":false,"error"}`
 /// when it could not be asked: unreachable, or older than the operation.
 async fn quic_endpoints(
+    rules: ManagementProfile,
     nodes: Vec<NodeAddress>,
     session_key: Option<String>,
     timeout_ms: u32,
@@ -698,10 +767,10 @@ async fn quic_endpoints(
     let asks = nodes
         .into_iter()
         .map(|node| {
-            let (key, slots) = (key.clone(), slots.clone());
+            let (key, slots, rules) = (key.clone(), slots.clone(), rules.clone());
             tokio::spawn(async move {
                 let _slot = slots.acquire_owned().await;
-                quic_endpoint(&node, &key, timeout).await
+                quic_endpoint(rules, &node, &key, timeout).await
             })
         })
         .collect::<Vec<_>>();
@@ -715,12 +784,24 @@ async fn quic_endpoints(
     Ok(json!({"endpoints": endpoints}))
 }
 
-async fn quic_endpoint(node: &NodeAddress, key: &str, timeout: std::time::Duration) -> Value {
+async fn quic_endpoint(
+    rules: ManagementProfile,
+    node: &NodeAddress,
+    key: &str,
+    timeout: std::time::Duration,
+) -> Value {
     let asked = tokio::time::timeout(timeout, async {
-        let mut client =
-            proxy_core::control::ControlClient::connect(&node.host, node.port, Some(key.into()))
-                .await?;
-        client.get_quic_endpoint().await
+        let mut client = crate::site_rules::control_client(
+            rules.as_deref(),
+            &node.host,
+            node.port,
+            Some(key.into()),
+        )
+        .await?;
+        client
+            .get_quic_endpoint()
+            .await
+            .map_err(|source| proxy_client::site_rules::access::AccessError::Control { source })
     })
     .await
     .map_err(|_| "Connection timeout".to_string())
@@ -1109,7 +1190,7 @@ mod quic_endpoint_tests {
                 port: closed,
             })
             .collect();
-        let result = quic_endpoints(nodes, None, 2000, 2).await.unwrap();
+        let result = quic_endpoints(None, nodes, None, 2000, 2).await.unwrap();
         let endpoints = result["endpoints"].as_array().unwrap();
         assert_eq!(endpoints.len(), 3);
         for endpoint in endpoints {
@@ -1121,7 +1202,7 @@ mod quic_endpoint_tests {
             );
         }
         assert_eq!(
-            quic_endpoints(Vec::new(), None, 0, 0).await.unwrap(),
+            quic_endpoints(None, Vec::new(), None, 0, 0).await.unwrap(),
             json!({"endpoints": []})
         );
         let too_many = (0..=MAX_QUIC_ENDPOINT_NODES)
@@ -1130,6 +1211,59 @@ mod quic_endpoint_tests {
                 port: closed,
             })
             .collect();
-        assert!(quic_endpoints(too_many, None, 0, 0).await.is_err());
+        assert!(quic_endpoints(None, too_many, None, 0, 0).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn access_operations_share_the_profile_and_return_one_owned_response_per_accepted_request() {
+        static REPORT: OnceLock<mpsc::Sender<(u64, Value)>> = OnceLock::new();
+        extern "C" fn callback(id: u64, response: *mut c_char) {
+            // SAFETY: each accepted request delivers exactly one owned C string.
+            let bytes = unsafe { CStr::from_ptr(response) }.to_bytes();
+            let value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+            unsafe { crate::proxy_free_string(response) };
+            if let Some(tx) = REPORT.get() {
+                let _ = tx.send((id, value));
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        REPORT.set(tx).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let rules = crate::site_rules::open(directory.path()).unwrap();
+        let send = |mut request: Value| {
+            request["directory"] = json!(directory.path());
+            let raw = CString::new(request.to_string()).unwrap();
+            // SAFETY: profile operations accept a null handle, and raw is
+            // valid for this call. The callback lives for the entire process.
+            let id = unsafe {
+                proxy_operation_start_v1(std::ptr::null_mut(), raw.as_ptr(), Some(callback))
+            };
+            assert_ne!(id, 0);
+            let (actual, reply) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(actual, id);
+            assert_eq!(reply["type"], "complete");
+            reply["data"].clone()
+        };
+        let view = json!({"operation":"access_status_v1"});
+        assert_eq!(send(view.clone())["Ok"]["generation"], 0);
+        let apply = json!({"operation":"access_apply_v1","update":{"expected_generation":0,"policy":{"version":1}}});
+        assert_eq!(send(apply.clone())["Ok"]["generation"], 1);
+        assert_eq!(rules.access_policy().0, 1);
+        assert_eq!(send(apply)["Err"], "access_conflict");
+        assert_eq!(
+            send(json!({"operation":"access_refresh_v1","node_id":"edge"}))["Err"],
+            "unavailable"
+        );
+        drop(rules);
+        assert_eq!(send(view)["Ok"]["generation"], 1);
+        assert!(rx.try_recv().is_err());
     }
 }

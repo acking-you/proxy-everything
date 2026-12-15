@@ -1,10 +1,12 @@
 //! Canonical website and node identities and the limits of a route policy.
 //! Independent of the proxy transport, runtime, controller and disk format.
+mod access;
 use std::borrow::Cow;
 use std::fmt;
 use std::num::NonZeroU16;
 use std::str::FromStr;
 
+pub use access::{WireChoice, valid_baseline, valid_tiers};
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 

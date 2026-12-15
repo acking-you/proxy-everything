@@ -24,6 +24,12 @@ struct Cli {
     /// Enable the loopback control API on this port (0 picks a free port).
     #[arg(long)]
     controller_port: Option<u16>,
+    /// Read access decisions from a running loopback controller and exit.
+    #[arg(long, value_name = "PORT", conflicts_with = "apply_access")]
+    access_status: Option<u16>,
+    /// Atomically apply a local access policy update (JSON Apply) at startup.
+    #[arg(long, value_name = "FILE", conflicts_with = "local_only")]
+    apply_access: Option<PathBuf>,
     /// Native upstream carrier. Each new session uses the selected carrier.
     #[arg(long, value_parser = ["tcp", "quic"])]
     transport: Option<String>,
@@ -276,6 +282,12 @@ async fn main() -> Result<()> {
                 "No pending system network settings."
             }
         );
+        return Ok(());
+    }
+
+    if let Some(port) = cli.access_status {
+        let reader = proxy_client::controller::AccessReader::new(port)?;
+        println!("{}", serde_json::to_string_pretty(&reader.read().await?)?);
         return Ok(());
     }
 
@@ -687,13 +699,33 @@ async fn main() -> Result<()> {
                 .inspect_err(|error| tracing::warn!(%error, "traffic history unavailable"))
                 .ok()
         });
-        (
-            Some(Arc::new(SiteRules::open(
-                profile.with_added_extension("sites.json"),
-            )?)),
-            usage,
-        )
+        let sites = profile.with_added_extension("sites.json");
+        let rules = match &temporary_cache {
+            Some(cache) => SiteRules::open_snapshot(&sites, &cache.path().join("sites.json"))?,
+            None => SiteRules::open(sites)?,
+        };
+        (Some(Arc::new(rules)), usage)
     };
+    if let Some(file) = cli.apply_access {
+        use std::io::Read;
+        let rules = site_rules
+            .as_ref()
+            .context("--apply-access needs a native profile")?
+            .clone();
+        let generation = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut data = Vec::new();
+            std::fs::File::open(file)?
+                .take(65537)
+                .read_to_end(&mut data)?;
+            if data.len() > 65536 {
+                bail!("Access update exceeds 64 KiB");
+            }
+            let update = serde_json::from_slice(&data).context("Invalid access policy update")?;
+            Ok(rules.apply_access(update)?)
+        })
+        .await??;
+        tracing::info!(generation, "applied local access policy");
+    }
     let client_config = ClientRuntimeConfig {
         client: ClientConfig {
             enable_auto_proxy: effective_auto_proxy,

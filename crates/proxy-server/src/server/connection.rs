@@ -186,7 +186,8 @@ async fn handle_connect_inner(
         source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
     })?;
     let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
-    let relay_target = ctx.relay.acquire();
+    let connection = conn.quic_connection();
+    let mut relay_target = None;
     if let CarrierStream::Tcp(ref tcp) = conn {
         tcp.set_nodelay(true).context(IoSnafu {
             detail: "set client TCP_NODELAY",
@@ -217,8 +218,15 @@ async fn handle_connect_inner(
                 detail: "invalid v3 version or flags".into(),
             });
         }
-        if magic[5] == 0
-            && let Some(target) = relay_target.as_ref()
+        if magic[5] == 0 {
+            relay_target = ctx
+                .relay
+                .acquire_data(proxy_core::secure_transport::WireProtocol::V3, None)
+                .context(IoSnafu {
+                    detail: "no eligible v3 relay target",
+                })?;
+        }
+        if let Some(target) = relay_target.as_ref()
             && let RelayRoute::ProxyServer { addr } = &target.route
         {
             let mut upstream = tokio::time::timeout_at(deadline, async {
@@ -314,16 +322,9 @@ async fn handle_connect_inner(
     })??;
     drop(_header_permit);
 
-    // Only an opaque legacy relay needs the original encrypted bytes after
-    // local decoding. External routes and v3 do not need a header copy.
-    let relay_context = relay_target.map(|target| {
-        let raw_header = if !secure && matches!(target.route, RelayRoute::ProxyServer { .. }) {
-            header_buf.clone()
-        } else {
-            SmallVec::new()
-        };
-        (target, raw_header)
-    });
+    // Decryption mutates the buffer. Retain the original legacy bytes until
+    // a local control stream can be ruled out without consuming a relay turn.
+    let raw_header = (!secure && ctx.relay.is_enabled()).then(|| header_buf.clone());
 
     // Attempt to decode header for control handling.
     let mut header = if secure {
@@ -392,10 +393,29 @@ async fn handle_connect_inner(
                 if secure { None } else { session_key },
             )
             .context(ControlSnafu)?;
-            return handle_control_session(codec, ctx, secure || session_key.is_some()).await;
+            return handle_control_session(codec, ctx, secure || session_key.is_some(), connection)
+                .await;
         }
     }
 
+    if !secure && raw_header.is_some() {
+        relay_target = ctx
+            .relay
+            .acquire_data(
+                proxy_core::secure_transport::WireProtocol::Legacy,
+                header.as_ref().map(|h| h.transport),
+            )
+            .context(IoSnafu {
+                detail: "no eligible legacy relay target",
+            })?;
+        if relay_target.is_none() {
+            return Err(ServerError::Io {
+                detail: "relay disabled while processing the header".into(),
+                source: std::io::ErrorKind::NotConnected.into(),
+            });
+        }
+    }
+    let relay_context = relay_target.map(|target| (target, raw_header.unwrap_or_default()));
     if secure && let Some(header) = header.as_mut() {
         header.key = None;
     }

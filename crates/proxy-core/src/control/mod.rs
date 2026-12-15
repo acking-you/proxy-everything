@@ -55,12 +55,20 @@ use crate::transport::{TransportError, get_tcp_proxy_stream};
 use crate::upstream::{Carrier, UpstreamAddress};
 use crate::{MyAsyncReadExt, MyAsyncWriteExt, ProxyError};
 
+pub mod access;
+
 pub const CONTROL_HOST: &str = "__control__";
 pub const CONTROL_PORT: u16 = 0;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Snafu)]
 pub enum ControlError {
+    #[snafu(display("Invalid capability extension"))]
+    InvalidAccess,
+    #[snafu(display("Discovery was rejected"))]
+    AccessRejected,
+    #[snafu(display("Discovery stream closed before a response"))]
+    AccessClosed,
     #[snafu(display("Control IO error: {detail}"))]
     Io {
         detail: &'static str,
@@ -326,17 +334,22 @@ impl ControlClient {
             .await
             .map_err(|_| ControlError::Timeout)?
             .context(TransportSnafu)?;
-        let session_key = if stream.is_secure() {
-            None
-        } else {
-            session_key
-        };
+        Self::from_stream(stream, session_key.as_deref(), MAX_DATA_SIZE as usize)
+    }
+
+    fn from_stream(
+        stream: crate::secure_transport::ProxyStream,
+        session_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Self> {
+        let key = session_key.filter(|_| !stream.is_secure());
         let (reader, writer) = stream.into_split();
-        let codec = ControlCodec::new(
-            AsyncReader::new(reader),
-            AsyncWriter::new(writer),
-            session_key.as_deref(),
-        )?;
+        let codec = ControlCodec {
+            reader: FrameReader::new(AsyncReader::new(reader), key, limit)
+                .context(ProtocolSnafu)?,
+            writer: FrameWriter::new(AsyncWriter::new(writer), key, limit)
+                .context(ProtocolSnafu)?,
+        };
         Ok(Self { codec })
     }
 

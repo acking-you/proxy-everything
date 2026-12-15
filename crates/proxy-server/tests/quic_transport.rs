@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use proxy_core::config::runtime;
+use proxy_core::control::access::{Feature, Query, Role, Service};
 use proxy_core::control::{ControlClient, ControlOp, ControlRequest, ControlResult, QuicEndpoint};
 use proxy_core::datagram::{DatagramAddress, encode_socks5_udp_packet, parse_socks5_udp_packet};
 use proxy_core::metrics::MetricsStore;
@@ -11,6 +12,7 @@ use proxy_core::quic::{EndpointOwner, configure_trust, server_config};
 use proxy_core::secure_transport::{WireProtocol, set_wire_protocol};
 use proxy_core::session::NativeSession;
 use proxy_core::transport::get_tcp_proxy_stream_with_protocol;
+use proxy_core::upstream::{Carrier, UpstreamAddress};
 use proxy_core::{ProxyTransport, quic};
 use proxy_server::{RelayManager, ServerConfig, run_server_with_listener};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -159,6 +161,7 @@ async fn scenario() {
         assert_eq!(&reply, b"old");
         stream.shutdown().await.unwrap();
     }
+    let link = held.quic_connection().unwrap();
     held.shutdown().await.unwrap();
     let mut end = Vec::new();
     held.read_to_end(&mut end).await.unwrap();
@@ -187,6 +190,80 @@ async fn scenario() {
             Some(QuicEndpoint { port: quic_port })
         );
     }
+    let mut revision = None;
+    for (host, port) in [("127.0.0.1", tcp_port), ("quic://127.0.0.1", quic_port)] {
+        let address = UpstreamAddress::from_host(host, port).unwrap();
+        for wire in [WireProtocol::Legacy, WireProtocol::V3] {
+            let mut client = ControlClient::discover_at(&address, wire, SECRET.into())
+                .await
+                .unwrap();
+            let reply = client.access(Query::discover()).await.unwrap().unwrap();
+            assert_eq!(*revision.get_or_insert(reply.revision), reply.revision);
+            assert_eq!(reply.role, Role::Exit);
+            assert_eq!(reply.offers.as_ref().unwrap().len(), 4);
+            let offer = reply.offer(&address, wire).unwrap();
+            assert!(offer.services.contains(&Service::Tcp));
+            assert!(offer.services.contains(&Service::UdpAssociate));
+            assert_eq!(
+                offer.features.contains(&Feature::DownlinkV1),
+                address.carrier == Carrier::Quic
+            );
+            assert!(
+                client
+                    .access(Query::sample())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .offers
+                    .is_none()
+            );
+            assert!(matches!(
+                client.ping(None).await.unwrap().result,
+                Some(ControlResult::Pong)
+            ));
+        }
+    }
+    let original = UpstreamAddress::from_host("127.0.0.1", tcp_port).unwrap();
+    for wire in [WireProtocol::Legacy, WireProtocol::V3] {
+        let mut authorized = ControlClient::management_at(
+            &probe(quic_port),
+            wire,
+            SECRET.into(),
+            Some((revision.unwrap(), &original)),
+        )
+        .await
+        .unwrap();
+        assert!(authorized.get_quic_endpoint().await.unwrap().is_some());
+        assert!(
+            ControlClient::management_at(
+                &probe(quic_port),
+                wire,
+                SECRET.into(),
+                Some((proxy_core::control::access::Stamp::random(), &original))
+            )
+            .await
+            .is_err()
+        );
+    }
+    let mut sample = ControlClient::observe_quic(&link, WireProtocol::V3, SECRET.into())
+        .await
+        .unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(9), async {
+        loop {
+            let pong = sample.access(Query::sample()).await.unwrap().unwrap();
+            assert!(pong.offers.is_none());
+            if let Some(window) = pong.downlink {
+                break window;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(report.valid());
+    assert!((4000..=6000).contains(&report.window_ms));
+    assert!(report.sent > 0);
+    drop(sample);
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = DatagramAddress::Ip(udp.local_addr().unwrap());
     let udp_task = tokio::spawn(async move {
@@ -293,6 +370,32 @@ async fn scenario() {
     let mut admin = ControlClient::connect("quic://127.0.0.1", relay_quic, None)
         .await
         .unwrap();
+    let capabilities = admin.access(Query::discover()).await.unwrap().unwrap();
+    assert_eq!(capabilities.role, Role::Relay);
+    assert!(
+        capabilities
+            .offers
+            .unwrap()
+            .iter()
+            .all(|o| o.services == [Service::Control])
+    );
+    // A read returns immediately. The bounded health worker then verifies the
+    // configured final server on its own encrypted connection.
+    let verified = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let next = admin.access(Query::discover()).await.unwrap().unwrap();
+            if next.revision != capabilities.revision {
+                break next;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(verified.path_depth, 1);
+    let confirmed = verified.offers.unwrap();
+    assert_eq!(confirmed.len(), 4);
+    assert!(confirmed.iter().all(|o| o.services.contains(&Service::Tcp)));
     // Reading it needs no admin token, which this server requires for management.
     assert_eq!(
         admin.get_quic_endpoint().await.unwrap(),

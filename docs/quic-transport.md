@@ -13,6 +13,23 @@ inside its own QUIC stream, so relays, control requests, SOCKS5 UDP and ICMP
 work unchanged, and nodes and relay routes can mix carriers. There is no TCP
 fallback: a QUIC failure fails that session, and choosing TCP is explicit.
 
+## Adaptive access
+
+[Adaptive access](adaptive-access.md) is opt-in. An explicitly authorized
+TCP endpoint can carry a **new** stream if QUIC forwarding is impaired.
+The server can include a five-second sender sample in an encrypted Pong
+on the same QUIC connection. The client checks the connection, sequence,
+age and traffic volume before using it. A healthy Ping cannot undo forwarding
+isolation. Look for `QUIC send quality changed` and `forwarding quality changed`
+to distinguish a change in the sender window from a routing decision.
+
+The server advertises its bound ports by default. For NAT, configure
+`PROXY_ACCESS_TCP_PORT` and `PROXY_ACCESS_QUIC_PORT` with the actual external
+ports before starting the server. Zero or an invalid value suppresses that
+carrier's offer. These variables leave the listeners and existing
+`get_quic_endpoint` operation unchanged. Never combine independent processes
+into a single management identity based on a shared address.
+
 ## Server
 
 QUIC listens on a UDP port next to the TCP listener. It needs a certificate

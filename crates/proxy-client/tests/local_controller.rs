@@ -130,6 +130,71 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
         .iter()
         .find(|n| n["id"] == "second")
         .unwrap();
+    let access = format!("{base}/v1/access");
+    assert_eq!(
+        http.get(&access).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let view: Value = http
+        .get(&access)
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view["generation"], 0);
+    let apply = |body: &Value| http.put(&access).bearer_auth(token).json(body).send();
+    let mut update = json!({"expected_generation":0, "policy": {"version":1,
+        "upstream":{"mode":"auto","node_id":"second","endpoints":node["endpoints"],
+        "min_wire":"v3","wire":"auto","setup_budget_ms":4000}}});
+    update["policy"]["upstream"]["endpoints"][0]["host"] = json!("outside.example");
+    assert_eq!(
+        apply(&update).await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    update["policy"]["upstream"]["endpoints"] = node["endpoints"].clone();
+    let updated: Value = apply(&update)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["generation"], 1);
+    assert_eq!(updated["selections"][0]["bound"], false);
+    let port = reqwest::Url::parse(&base)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    let status_command = tokio::process::Command::new(env!("CARGO_BIN_EXE_http-proxy-cli"))
+        .args(["--access-status", &port])
+        .env("CIPHERRELAY_CONTROLLER_TOKEN", token)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("PROXY_DATA_DIR", home.path())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(status_command.status.success());
+    let shown: Value = serde_json::from_slice(&status_command.stdout).unwrap();
+    assert_eq!(shown["policy"], updated["policy"]);
+    assert_eq!(shown["selections"], updated["selections"]);
+    assert_eq!(apply(&update).await.unwrap().status(), StatusCode::CONFLICT);
+    let refresh = http
+        .post(format!("{access}/refresh"))
+        .bearer_auth(token)
+        .json(&json!({"node_id":"missing"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), StatusCode::NOT_FOUND);
+    let clear = json!({"expected_generation":1,"policy":{"version":1}});
+    assert!(apply(&clear).await.unwrap().status().is_success());
     let switch = |selection: Value| {
         http.post(format!("{base}/v1/switch"))
             .bearer_auth(token)
@@ -372,6 +437,7 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
         names,
         [
             "delete_route_graph",
+            "get_access_status",
             "get_node_health",
             "get_probe_scheduler",
             "get_proxy_state",
@@ -379,8 +445,10 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
             "list_probe_events",
             "list_route_graphs",
             "promote_route_node",
+            "refresh_access",
             "resolve_route",
             "run_node_probe",
+            "set_access_policy",
             "set_default_route",
             "set_probe_scheduler",
             "set_route_graph",
@@ -390,6 +458,8 @@ second = ["quic://127.0.0.1:{quic_port}"]"#
         ]
     );
 
+    let access = answer(call(91, "get_access_status", json!({})).await.unwrap()).await;
+    assert_eq!(access["structuredContent"]["generation"], 2);
     let report = answer(call(90, "get_traffic_usage", json!({})).await.unwrap()).await;
     assert_eq!(report["structuredContent"]["retained_days"], 30);
     assert_eq!(report["structuredContent"]["days"], json!([]));

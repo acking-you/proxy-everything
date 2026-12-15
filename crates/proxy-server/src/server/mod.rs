@@ -65,6 +65,7 @@
 //! When `TURELY_PROXY_SERVER` is configured or relay is enabled, the server
 //! acts as a transparent relay, forwarding all traffic to another proxy server.
 
+mod access;
 mod advertise;
 mod connection;
 mod control;
@@ -154,6 +155,7 @@ struct ServerContext {
     self_node_id: Option<String>,
     /// The bound QUIC listener's port, reported to clients deciding a carrier.
     quic_port: Option<u16>,
+    access: access::Listeners,
     /// Monotonic trace id seed used to tag logs for each connection.
     trace_id_seed: AtomicU64,
 }
@@ -386,6 +388,13 @@ pub async fn run_server_with_listener(
         require_secure_transport: config.require_secure_transport,
         control_session_key: config.control_session_key,
         self_node_id: config.self_node_id,
+        access: access::Listeners::new(
+            listener.local_addr().ok().map(|a| a.port()),
+            quic_endpoint
+                .as_ref()
+                .and_then(|e| e.0.local_addr().ok())
+                .map(|a| a.port()),
+        ),
         quic_port: quic_endpoint
             .as_ref()
             .and_then(|endpoint| endpoint.0.local_addr().ok())

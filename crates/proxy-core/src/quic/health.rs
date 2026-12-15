@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use proxy_path_quality::Downlink;
 use quinn::{Connection, ConnectionError, ConnectionStats, FrameStats, Side};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -56,7 +57,62 @@ pub(super) struct Health {
     progress: Mutex<Progress>,
 }
 
+#[derive(Default)]
+struct Window {
+    path: Option<SocketAddr>,
+    history: std::collections::VecDeque<(Instant, quinn::PathStats)>,
+    sequence: u64,
+    congested: bool,
+}
+
+impl Window {
+    fn push(&mut self, now: Instant, path: SocketAddr, stats: quinn::PathStats) {
+        if self.path != Some(path)
+            || self.history.back().is_some_and(|(at, prev)| {
+                now.duration_since(*at) > Duration::from_secs(2)
+                    || stats.sent_packets < prev.sent_packets
+                    || stats.lost_packets < prev.lost_packets
+                    || stats.congestion_events < prev.congestion_events
+            })
+        {
+            self.history.clear();
+            self.path = Some(path);
+            self.congested = false;
+        }
+        if self.history.len() == 6 {
+            self.history.pop_front();
+        }
+        self.history.push_back((now, stats));
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    fn sample(&self, now: Instant, path: SocketAddr) -> Option<Downlink> {
+        if self.path != Some(path) || self.history.len() < 6 {
+            return None;
+        }
+        let (start, a) = self.history.front()?;
+        let (end, b) = self.history.back()?;
+        let window_ms = end.duration_since(*start).as_millis().try_into().ok()?;
+        if !(4000..=6000).contains(&window_ms) {
+            return None;
+        }
+        let value = Downlink {
+            seq: self.sequence,
+            window_ms,
+            age_ms: now.duration_since(*end).as_millis().try_into().ok()?,
+            sent: b.sent_packets.checked_sub(a.sent_packets)?,
+            lost: b.lost_packets.checked_sub(a.lost_packets)?,
+            congestion_events: b.congestion_events.checked_sub(a.congestion_events)?,
+            cwnd_bytes: b.cwnd.try_into().ok()?,
+            mtu_bytes: b.current_mtu,
+            rtt_ms: b.rtt.as_millis().try_into().ok()?,
+        };
+        value.valid().then_some(value)
+    }
+}
+
 struct Progress {
+    window: Window,
     previous: ConnectionStats,
     last_rx: Instant,
     last_ack: Instant,
@@ -66,6 +122,7 @@ struct Progress {
 impl Progress {
     fn new(now: Instant, stats: ConnectionStats) -> Self {
         Self {
+            window: Window::default(),
             previous: stats,
             last_rx: now,
             last_ack: now,
@@ -119,6 +176,10 @@ impl Health {
         health
     }
 
+    pub fn downlink(&self, path: SocketAddr) -> Option<Downlink> {
+        self.progress.lock().window.sample(Instant::now(), path)
+    }
+
     async fn monitor(self: Arc<Self>, connection: Connection) {
         let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -143,6 +204,19 @@ impl Health {
                         // Observe ACKs before deciding: a late but valid reply
                         // wins over the sampling timer at the deadline.
                         progress.observe(now, stats);
+                        if self.side == Side::Server {
+                            let path = connection.remote_address();
+                            let window = &mut progress.window;
+                            window.push(now, path, stats.path);
+                            if let Some(sample) = window.sample(now, path) {
+                                let congested = sample.congested(0);
+                                if congested != window.congested {
+                                    window.congested = congested;
+                                    tracing::info!(carrier = "quic", direction = "downlink",
+                                        connection_id = self.id, congested, ?sample, "QUIC send quality changed");
+                                }
+                            }
+                        }
                         progress.stalled(now, &stats)
                     };
                     if self.side == Side::Client && stalled && !self.isolated.is_cancelled() {
@@ -239,6 +313,31 @@ fn close_details(reason: &ConnectionError) -> (&'static str, Option<u64>, bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_samples_are_connection_local_fresh_and_reset_on_migration() {
+        let start = Instant::now();
+        let path = "127.0.0.1:1234".parse().unwrap();
+        let mut window = Window::default();
+        let mut stats = quinn::PathStats::default();
+        stats.cwnd = 4300;
+        stats.current_mtu = 1452;
+        for i in 0..6 {
+            stats.sent_packets += 10;
+            stats.lost_packets += 2;
+            stats.congestion_events += 1;
+            window.push(start + Duration::from_secs(i), path, stats);
+        }
+        let now = start + Duration::from_secs(6);
+        let sample = window.sample(now, path).unwrap();
+        assert_eq!((sample.sent, sample.lost, sample.age_ms), (50, 10, 1000));
+        assert!(sample.congested(2000));
+        assert!(!sample.congested(2001));
+        let new_path = "127.0.0.1:2234".parse().unwrap();
+        assert!(window.sample(now, new_path).is_none());
+        window.push(now, new_path, stats);
+        assert!(window.sample(now, new_path).is_none());
+    }
 
     #[test]
     fn missing_acks_isolate_transmissions_without_treating_udp_or_retries_as_progress() {

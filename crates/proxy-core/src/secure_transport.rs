@@ -16,7 +16,9 @@ fn invalid(message: &'static str) -> io::Error {
 
 /// An explicitly selected connection protocol. Legacy is the compatibility
 /// default; authentication failures never trigger fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WireProtocol {
     Legacy,
     V3,
@@ -34,6 +36,7 @@ pub fn set_wire_protocol(protocol: WireProtocol) {
         },
         std::sync::atomic::Ordering::Release,
     );
+    crate::config::runtime::invalidate_access();
 }
 
 impl WireProtocol {
@@ -85,6 +88,13 @@ impl From<CarrierStream> for ProxyStream {
     }
 }
 impl ProxyStream {
+    pub fn quic_connection(&self) -> Option<crate::quic::ConnectionRef> {
+        match self {
+            Self::Plain { stream, .. } => stream.quic_connection(),
+            Self::Secure(stream) => stream.get_ref().quic_connection(),
+        }
+    }
+
     /// The local endpoint selected by the operating system for the TCP socket.
     pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
         match self {

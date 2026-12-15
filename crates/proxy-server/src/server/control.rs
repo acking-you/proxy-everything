@@ -22,12 +22,19 @@ pub(super) async fn handle_control_session(
     >,
     ctx: Arc<ServerContext>,
     encrypted: bool,
+    connection: Option<proxy_core::quic::ConnectionRef>,
 ) -> Result<()> {
-    loop {
-        let request = match codec.read_request().await.context(ControlSnafu)? {
-            Some(req) => req,
-            None => break,
-        };
+    while let Some((request, query)) = codec.read_access_request().await.context(ControlSnafu)? {
+        if encrypted && let Some(query) = query {
+            let answer = ctx.access.answer(
+                query,
+                &ctx.relay,
+                ctx.require_secure_transport,
+                connection.as_ref(),
+            );
+            codec.write_pong(&answer).await.context(ControlSnafu)?;
+            continue;
+        }
         let response = handle_control_request(request, ctx.clone(), encrypted).await;
         codec
             .write_response(&response)

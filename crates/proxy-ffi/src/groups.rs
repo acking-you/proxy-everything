@@ -5,7 +5,6 @@ use std::ptr;
 use std::time::Duration;
 
 use proxy_core::config::DEFAULT_SECRET_KEY;
-use proxy_core::control::ControlClient;
 use proxy_core::util::error_report;
 
 use crate::latency::DEFAULT_TIMEOUT_MS;
@@ -60,6 +59,16 @@ pub unsafe extern "C" fn proxy_get_server_groups(
         }
     };
 
+    fetch(host, server_port, key, timeout_ms, None)
+}
+
+pub(crate) fn fetch(
+    host: String,
+    server_port: u16,
+    key: Option<String>,
+    timeout_ms: u32,
+    rules: Option<&proxy_client::site_rules::SiteRules>,
+) -> GroupsResult {
     let timeout = Duration::from_millis(if timeout_ms == 0 {
         DEFAULT_TIMEOUT_MS
     } else {
@@ -79,9 +88,10 @@ pub unsafe extern "C" fn proxy_get_server_groups(
 
     runtime.block_on(async {
         // Connect to server with timeout
-        let connect_result = tokio::time::timeout(
-            timeout,
-            ControlClient::connect(&host, server_port, key.clone()),
+        let deadline = tokio::time::Instant::now() + timeout;
+        let connect_result = tokio::time::timeout_at(
+            deadline,
+            crate::site_rules::control_client(rules, &host, server_port, key.clone()),
         )
         .await;
 
@@ -119,7 +129,10 @@ pub unsafe extern "C" fn proxy_get_server_groups(
         };
 
         // Get groups list
-        let groups = match client.list_groups(key.clone()).await {
+        let groups = match tokio::time::timeout_at(deadline, client.list_groups(key))
+            .await
+            .unwrap_or(Err(proxy_core::control::ControlError::Timeout))
+        {
             Ok(g) => g,
             Err(e) => {
                 tracing::error!(

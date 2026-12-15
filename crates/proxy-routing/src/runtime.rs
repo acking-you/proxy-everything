@@ -173,6 +173,7 @@ pub(crate) struct Endpoint {
     pub hop: Hop,
     blocked_until: AtomicU64,
     pub verification: super::check::Verification,
+    pub passive: super::access::Passive,
     pub status: Mutex<Status>,
 }
 
@@ -184,6 +185,7 @@ impl Endpoint {
             hop,
             blocked_until: AtomicU64::new(0),
             verification: Default::default(),
+            passive: Default::default(),
             status: Mutex::default(),
         }
     }
@@ -200,9 +202,10 @@ impl Endpoint {
         };
         self.blocked_until.store(0, Ordering::Release);
         self.verification.invalidate();
+        self.passive.clear();
     }
 
-    fn health(&self, now: u64) -> Health {
+    pub(crate) fn health(&self, now: u64) -> Health {
         let status = self.status.lock();
         Health {
             hop: self.hop.clone(),
@@ -398,6 +401,20 @@ impl GraphSession {
         self.graph.timeout
     }
 
+    pub(crate) fn pins(&self) -> impl Iterator<Item = &Hop> {
+        self.graph.nodes().map(|node| &node.hop)
+    }
+
+    pub(crate) fn attempt(&self, index: usize) -> Option<Attempt<'_>> {
+        let node = &self.graph.chain.get(index)?.node;
+        (!node.blocked(self.runtime.now())).then(|| Attempt {
+            session: self,
+            node,
+            index,
+            measurement: self.runtime.begin(Source::Connection),
+        })
+    }
+
     /// Health is checked lazily before each dial, including after a timeout.
     pub fn candidates(&self) -> impl Iterator<Item = Attempt<'_>> {
         self.graph
@@ -428,6 +445,10 @@ impl Attempt<'_> {
         self.node
             .verify(&self.session.runtime, self.session.policy, false)
             .await
+    }
+
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        self.node
     }
 
     pub fn hop(&self) -> &Hop {
@@ -546,8 +567,13 @@ impl SiteRules {
     pub(crate) fn publish(&self, config: Arc<RuleSet>, previous: &Profile) {
         let mut control = self.runtime.control.lock();
         let Control { extra, manual, .. } = &mut *control;
-        if previous.config.scheduler().mode != config.scheduler().mode {
+        let old = previous.config.scheduler();
+        let new = config.scheduler();
+        if old.mode != new.mode {
             extra.clear();
+        }
+        if old.mode != new.mode || old.max_concurrency != new.max_concurrency {
+            self.access.reset_checks(new.max_concurrency);
         }
         let profile = Profile::new(config, Some(previous), extra.make_contiguous());
         extra.retain(|node| !profile.endpoints.contains_key(&node.hop));
@@ -645,12 +671,25 @@ impl SiteRules {
             Some(Target::Graph { graph_id }) => {
                 let now = self.runtime.now();
                 if let Some(graph) = profile.graphs.get(graph_id) {
-                    for node in graph.nodes() {
-                        if node.blocked(now) {
+                    if let Some(order) = self.access_order(graph_id, graph, port) {
+                        let chosen = order
+                            .into_iter()
+                            .find(|&index| !graph.chain[index].node.blocked(now));
+                        for (i, node) in graph.nodes().enumerate() {
+                            if Some(i) == chosen {
+                                preview.chosen = Some(node.hop.clone());
+                                break;
+                            }
                             preview.skipped.push(node.hop.clone());
-                        } else {
-                            preview.chosen = Some(node.hop.clone());
-                            break;
+                        }
+                    } else {
+                        for node in graph.nodes() {
+                            if node.blocked(now) {
+                                preview.skipped.push(node.hop.clone());
+                            } else {
+                                preview.chosen = Some(node.hop.clone());
+                                break;
+                            }
                         }
                     }
                 }

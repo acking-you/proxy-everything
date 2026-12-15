@@ -32,7 +32,11 @@ pub fn draw_ui(f: &mut Frame, state: &mut AppState) {
 
     // Tabs
     let title = format!("Proxy TUI [{}]", state.current_server);
-    let tabs = Tabs::new(TAB_TITLES.to_vec())
+    let mut titles = TAB_TITLES.to_vec();
+    if state.access.is_some() {
+        titles.push("Local access");
+    }
+    let tabs = Tabs::new(titles)
         .block(Block::default().borders(Borders::ALL).title(title))
         .select(state.tab_index)
         .style(Style::default().fg(Color::White))
@@ -44,7 +48,9 @@ pub fn draw_ui(f: &mut Frame, state: &mut AppState) {
     f.render_widget(tabs, chunks[0]);
 
     // Content
-    if state.loading && state.data.is_none() {
+    if state.tab_index == super::types::TAB_COUNT {
+        draw_access(f, chunks[1], state);
+    } else if state.loading && state.data.is_none() {
         draw_loading(f, chunks[1], state.anim_frame);
     } else if let Some(data) = &state.data {
         match state.tab_index {
@@ -69,7 +75,9 @@ pub fn draw_ui(f: &mut Frame, state: &mut AppState) {
 
     // Status bar
     let loading_indicator = if state.loading { " ⟳" } else { "" };
-    let status = if let Some(err) = &state.error {
+    let status = if state.tab_index == super::types::TAB_COUNT {
+        Span::raw("Local listener   PgUp/PgDn for more paths   ← → to switch tabs")
+    } else if let Some(err) = &state.error {
         Span::styled(
             format!("Error: {}{}", err, loading_indicator),
             Style::default().fg(Color::Red),
@@ -749,4 +757,100 @@ fn draw_topn_tab(f: &mut Frame, area: Rect, data: &FetchedData, state: &AppState
         List::new(ip_items).block(Block::default().borders(Borders::ALL).title(ip_title)),
         chunks[1],
     );
+}
+
+fn draw_access(f: &mut Frame, area: Rect, state: &mut AppState) {
+    let Some(Ok(view)) = &state.access else {
+        f.render_widget(
+            Paragraph::new("Local access unavailable. Check the listener and controller token."),
+            area,
+        );
+        return;
+    };
+    if view.selections.is_empty() {
+        f.render_widget(
+            Paragraph::new("No access policies enabled on this local listener."),
+            area,
+        );
+        return;
+    }
+    let rows = view.selections.iter().flat_map(|selection| {
+        let graph = selection
+            .graph_id
+            .as_ref()
+            .map_or("upstream", |id| id.as_str());
+        selection
+            .candidates
+            .iter()
+            .enumerate()
+            .map(move |(index, candidate)| {
+                let mark = if selection.selected == Some(index) {
+                    "→"
+                } else {
+                    " "
+                };
+                let endpoint = &candidate.hop.endpoint;
+                let wire = candidate
+                    .wire
+                    .map_or_else(|| "–".to_owned(), |wire| format!("{wire:?}"));
+                let reach = match candidate.reachable {
+                    _ if !selection.bound => "unbound",
+                    _ if candidate.identity_failure => "identity",
+                    Some(true) => "up",
+                    Some(false) => "down",
+                    None => "–",
+                };
+                let q = candidate.quality;
+                Row::new([
+                    format!("{mark} {graph}"),
+                    format!("{:?}", selection.service),
+                    format!(
+                        "{} {:?}/{}",
+                        candidate.hop.node_id, endpoint.carrier, endpoint.port
+                    ),
+                    wire,
+                    reach.to_owned(),
+                    format!("{:?}", q.quality),
+                    q.failures.to_string(),
+                    q.retry_in_ms
+                        .map_or_else(|| "–".to_owned(), |ms| format!("{}s", ms.div_ceil(1000))),
+                ])
+            })
+    });
+    state.page_size = usize::from(area.height.saturating_sub(3)).max(1);
+    let count: usize = view.selections.iter().map(|s| s.candidates.len()).sum();
+    state.page_offset = state
+        .page_offset
+        .min(count.saturating_sub(1) / state.page_size * state.page_size);
+    let table = Table::new(
+        rows.skip(state.page_offset).take(state.page_size),
+        [
+            Constraint::Length(14),
+            Constraint::Length(8),
+            Constraint::Fill(1),
+            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(11),
+            Constraint::Length(5),
+            Constraint::Length(6),
+        ],
+    )
+    .header(
+        Row::new([
+            "Policy",
+            "Service",
+            "Node / carrier",
+            "Wire",
+            "Check",
+            "Quality",
+            "Fails",
+            "Retry",
+        ])
+        .style(Style::default().fg(Color::Cyan)),
+    )
+    .block(Block::default().borders(Borders::ALL).title(format!(
+        "Local access • generation {} • {} paths",
+        view.generation, count
+    )));
+    f.render_widget(table, area);
 }

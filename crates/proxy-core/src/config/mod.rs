@@ -97,6 +97,19 @@ pub mod runtime {
     static NONPROXY_KEYWORDS_RT: Lazy<ArcSwap<Vec<String>>> =
         Lazy::new(|| ArcSwap::from_pointee(Vec::new()));
 
+    // Configuration generation, not a key fingerprint. Higher layers can reject
+    // stale capability/quality observations without retaining trust material.
+    static ACCESS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    pub fn access_epoch() -> u64 {
+        ACCESS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Network, credentials or trust changed. Existing sessions keep their bindings.
+    pub fn invalidate_access() {
+        ACCESS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     // ===== Setters (for FFI direct use) =====
 
     pub fn set_server_host(host: String) {
@@ -113,7 +126,10 @@ pub mod runtime {
     /// sessions. Established sessions keep their existing socket until their
     /// owner explicitly drains them.
     pub fn set_server_endpoint(host: String, port: u16) {
-        SERVER_ENDPOINT_RT.store(Arc::new(ServerEndpoint { host, port }));
+        let next = Arc::new(ServerEndpoint { host, port });
+        if SERVER_ENDPOINT_RT.swap(next.clone()) != next {
+            invalidate_access();
+        }
     }
 
     #[cfg(feature = "auto-proxy")]
@@ -137,6 +153,7 @@ pub mod runtime {
             Some((bytes.to_vec(), hash))
         });
         SECRET_KEY_RT.store(Arc::new(key_data));
+        invalidate_access();
     }
 
     #[cfg(feature = "auto-proxy")]

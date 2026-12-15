@@ -215,6 +215,7 @@ pub fn set_endpoint_dns(policy: EndpointDnsPolicy) {
     }
     announce_endpoint_dns(&policy, "configuration");
     ENDPOINT_DNS.store(Some(Arc::new(ActiveEndpointDns::new(Ok(policy)))));
+    runtime::invalidate_access();
 }
 
 /// Applies the policy a configuration carries. Without one, lookups go back
@@ -229,7 +230,10 @@ pub fn apply_endpoint_dns(
 ) -> std::result::Result<(), ParsePolicyError> {
     match spec {
         Some(spec) => set_endpoint_dns(spec.parse()?),
-        None => ENDPOINT_DNS.store(None),
+        None => {
+            ENDPOINT_DNS.store(None);
+            runtime::invalidate_access();
+        }
     }
     Ok(())
 }
@@ -394,13 +398,23 @@ async fn cached_lookup<'a>(
     let work = async {
         let gate = DNS_LOOKUPS.get_with(key.clone(), || Arc::new(Mutex::new(())));
         let _guard = gate.lock().await;
-        if let Some(cached) = DNS_CACHE.get(&key)
+        let previous = DNS_CACHE.get(&key);
+        if let Some(cached) = &previous
             && cached.serves(generation, refresh)
         {
             return cached.addresses();
         }
         let entry = Arc::new(lookup(deadline).await?);
         tracing::debug!(host, purpose = ?key.0, addresses = ?entry.addresses, "DNS resolved and cached");
+        if matches!(key.0, Purpose::Endpoint)
+            && previous.is_some_and(|old| {
+                old.addresses != entry.addresses
+                    && (old.addresses.len() != entry.addresses.len()
+                        || !old.addresses.iter().all(|ip| entry.addresses.contains(ip)))
+            })
+        {
+            runtime::invalidate_access();
+        }
         DNS_CACHE.insert(key, Arc::clone(&entry));
         entry.addresses()
     };
@@ -1022,7 +1036,7 @@ pub async fn read_http_header(
     header: &mut Vec<u8>,
     limit: usize,
 ) -> std::io::Result<()> {
-    let mut chunk = [0; 4096];
+    let mut chunk = [0; 4096 + 3];
     while !header.ends_with(b"\r\n\r\n") {
         if header.len() >= limit {
             return Err(std::io::Error::new(
@@ -1030,21 +1044,19 @@ pub async fn read_http_header(
                 "HTTP proxy header exceeds its size limit",
             ));
         }
-        let capacity = chunk.len().min(limit - header.len());
-        let n = stream.peek(&mut chunk[..capacity]).await?;
+        // Include the last three bytes in the same search buffer in case
+        // the terminator straddles reads. Do not consume a tunnel greeting.
+        let prefix = header.len().min(3);
+        chunk[..prefix].copy_from_slice(&header[header.len() - prefix..]);
+        let capacity = 4096.min(limit - header.len());
+        let n = stream.peek(&mut chunk[prefix..prefix + capacity]).await?;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "incomplete HTTP proxy header",
             ));
         }
-        // A header can share a packet with a request body or a tunnel greeting.
-        // Inspect the previous three bytes too, in case CRLF straddles reads.
-        let prefix = header.len().min(3);
-        let mut boundary = [0; 4099];
-        boundary[..prefix].copy_from_slice(&header[header.len() - prefix..]);
-        boundary[prefix..prefix + n].copy_from_slice(&chunk[..n]);
-        let consume = boundary[..prefix + n]
+        let consume = chunk[..prefix + n]
             .windows(4)
             .position(|bytes| bytes == b"\r\n\r\n")
             .map_or(n, |end| end + 4 - prefix);

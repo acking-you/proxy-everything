@@ -25,6 +25,7 @@ proxy-controller = { path = "crates/proxy-controller" }
 proxy-core = { path = "crates/proxy-core" }
 proxy-crypto = { path = "crates/proxy-crypto" }
 proxy-metrics = { path = "crates/proxy-metrics" }
+proxy-path-quality = { path = "crates/proxy-path-quality" }
 proxy-nodes = { path = "crates/proxy-nodes" }
 proxy-relay = { path = "crates/proxy-relay" }
 proxy-route-policy = { path = "crates/proxy-route-policy" }
@@ -109,6 +110,7 @@ flate2 = "1.1"
 
 # Encoding
 base64 = "0.23"
+hex = "0.4"
 
 # CLI
 clap = { version = "4.6.7", features = ["derive", "env"] }

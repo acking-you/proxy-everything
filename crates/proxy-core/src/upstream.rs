@@ -205,6 +205,14 @@ impl From<TcpStream> for CarrierStream {
 }
 
 impl CarrierStream {
+    pub fn quic_connection(&self) -> Option<crate::quic::ConnectionRef> {
+        if let Self::Quic(link) = self {
+            Some(link.connection_ref())
+        } else {
+            None
+        }
+    }
+
     pub fn carrier(&self) -> Carrier {
         match self {
             Self::Tcp(_) => Carrier::Tcp,

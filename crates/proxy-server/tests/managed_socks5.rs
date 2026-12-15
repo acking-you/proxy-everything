@@ -1125,6 +1125,23 @@ async fn relay_routes_carry_socks5_tcp_and_udp() {
         Some(b"relayed datagram".to_vec())
     );
     drop(control);
+    // Exhaustion of an enabled relay cannot confer permission for local
+    // egress, even when the destination would be directly reachable.
+    entry
+        .admin(ControlOp::SetRelayConfig {
+            config: proxy_core::relay::RelayConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        })
+        .await;
+    let mut client = authenticated(&status.config).await;
+    assert_ne!(
+        request(&mut client, 1, DatagramAddress::Ip(echo.address))
+            .await
+            .0,
+        0
+    );
     entry.stop().await;
     upstream.stop().await;
 }
