@@ -61,6 +61,27 @@ impl Proof {
         }
     }
 
+    /// A concurrent upgrade on another carrier may supersede only one part
+    /// of a proof. TCP and protected DNS deliberately share a wire version.
+    pub(super) fn restrict(&mut self, path: &Candidate, store: &Store) {
+        if self.control == Some(WireProtocol::Legacy) && !path.legacy_allowed(store, Class::Control)
+        {
+            self.control = None;
+            self.downlink = false;
+            self.management.clear();
+            self.advertised.clear();
+        }
+        for (wire, class) in self
+            .data
+            .iter_mut()
+            .zip([Class::Tcp, Class::Udp, Class::Icmp])
+        {
+            if *wire == Some(WireProtocol::Legacy) && !path.legacy_allowed(store, class) {
+                *wire = None;
+            }
+        }
+    }
+
     pub(super) fn base(now: u64, mode: ProbeMode) -> Self {
         Self {
             expires: now + 60_000,
@@ -89,8 +110,10 @@ async fn ping(
     wire: WireProtocol,
     hints: bool,
     deadline: Instant,
+    authorize: impl Fn() -> Result<(), AccessError>,
 ) -> Result<(Option<Reply>, Option<u16>), AccessError> {
     let connect = || async {
+        authorize()?;
         ControlClient::discover_at(endpoint, wire, session_key()?)
             .await
             .map_err(|source| AccessError::Control { source })
@@ -147,6 +170,24 @@ impl Candidate {
             && !store.journal.requires_v3(&self.hop, class)
     }
 
+    // A check can queue behind another carrier of the same identity.
+    // Re-read the durable minimum after waiting for its permit.
+    pub(super) fn authorize_probe(
+        &self,
+        store: &Store,
+        plan: &Plan,
+        class: Class,
+        wire: WireProtocol,
+    ) -> Result<(), AccessError> {
+        if !store.valid(plan) || self.advertised_until.load(Ordering::Acquire) <= store.now() {
+            return Err(AccessError::Stale);
+        }
+        if wire == WireProtocol::Legacy && !self.legacy_allowed(store, class) {
+            return Err(AccessError::Minimum);
+        }
+        Ok(())
+    }
+
     async fn discover(
         &self,
         store: &Arc<Store>,
@@ -184,7 +225,7 @@ impl Candidate {
                 } else if fixed.is_none()
                     && class == Class::Tcp
                     && let Some(source) = &plan.source
-                    && source.validate(endpoint, WireProtocol::V3).await
+                    && source.validate(self, WireProtocol::V3, store, plan).await
                 {
                     proof.data[idx] = Some(WireProtocol::V3);
                 }
@@ -212,6 +253,7 @@ impl Candidate {
                     wire,
                     group.advertise && self.trust_ports(group, wire),
                     limit,
+                    || self.authorize_probe(store, plan, Class::Control, wire),
                 ),
             )
             .await
@@ -315,7 +357,7 @@ impl Candidate {
                 && reply.is_none()
                 && let Some(source) = &plan.source
                 && let Ok(_permit) = plan.checks.enter(&self.hop.node_id, probe_deadline).await
-                && timeout_at(probe_deadline, source.validate(endpoint, wire))
+                && timeout_at(probe_deadline, source.validate(self, wire, store, plan))
                     .await
                     .unwrap_or(false)
             {
@@ -388,6 +430,7 @@ impl Candidate {
                 && (!force || before != info.checked_ms)
                 && let Some(proof) = &info.proof
                 && proof.mode == mode
+                && proof.refresh != 0
                 && proof.expires > now
             {
                 return Ok(proof.clone());
@@ -398,7 +441,7 @@ impl Candidate {
         // optional TLS exchange. Keep its buffers off every forwarding task's
         // stack. A cache hit above allocates no discovery future.
         let discover = Box::pin(self.discover(store, plan, group, check));
-        let proof = timeout_at(deadline, discover)
+        let mut proof = timeout_at(deadline, discover)
             .await
             .map_err(|_| AccessError::Deadline)??;
         if !store.valid(plan) || store.now() >= proof.expires {
@@ -415,6 +458,7 @@ impl Candidate {
         {
             info.invalidate();
         }
+        proof.restrict(self, store);
         let proof = Arc::new(proof);
         info.proof = Some(proof.clone());
         info.checked_ms = store.now();

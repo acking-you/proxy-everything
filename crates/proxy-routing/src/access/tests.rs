@@ -40,7 +40,7 @@ fn observe(rules: &SiteRules, path: &Arc<Candidate>, target: u64) -> Observation
         path,
         Class::Tcp,
         WireProtocol::V3,
-        target,
+        Some(target),
         true,
     )
     .unwrap()
@@ -102,11 +102,59 @@ async fn ping_and_late_success_cannot_rescue_an_isolated_graph_pin() {
     // Saturation skips observations, never blocks a normal stream.
     let _all = rules.access.slots.try_acquire_many(4096).unwrap();
     assert!(
-        ObservationGuard::reserve(&rules.access, first, Class::Tcp, WireProtocol::V3, 0, true)
-            .unwrap()
-            .is_none()
+        ObservationGuard::reserve(
+            &rules.access,
+            first,
+            Class::Tcp,
+            WireProtocol::V3,
+            Some(0),
+            true
+        )
+        .unwrap()
+        .is_none()
     );
     assert_eq!(rules.access_status().observations_skipped, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn controlled_validation_never_extends_the_traffic_idle_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut graph = graph();
+    graph.chain[1].endpoint =
+        UpstreamAddress::from_host("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    rules.set_graph(graph.clone(), true).unwrap();
+    let mut input = update();
+    input.policy.test_source = Some(TestSource {
+        url: "https://test.example/check".into(),
+        sha256: "00".repeat(32),
+    });
+    rules.apply_access(input).unwrap();
+    let plan = rules.access.current();
+    let path = plan.graphs[&graph.id].candidates.read()[1].clone();
+    verified(&rules, &path);
+    let mut policy = rules.snapshot().scheduler();
+    policy.idle_grace_s = 12;
+    assert!(matches!(rules.access_job(policy), (None, false)));
+    observe(&rules, &path, 0).success(10);
+    advance(Duration::from_secs(10)).await;
+    let capacity = rules.access.slots.available_permits();
+    {
+        let job = rules.access_job(policy).0.unwrap();
+        let mut validation = std::pin::pin!(job.run(&rules, policy));
+        // Poll through reservation without racing the paused clock against
+        // the OS scheduling the local TCP handshake.
+        assert!(futures::poll!(validation.as_mut()).is_pending());
+        assert_eq!(rules.access.slots.available_permits(), capacity - 1);
+        advance(Duration::from_secs(2)).await;
+        assert!(matches!(rules.access_job(policy), (None, false)));
+    }
+    // Cancelling a pending test and completing one use the same drop guard.
+    assert!(matches!(rules.access_job(policy), (None, false)));
+    advance(Duration::from_secs(10)).await;
+    assert!(matches!(rules.access_job(policy), (None, false)));
+    assert_eq!(rules.access.slots.available_permits(), capacity);
 }
 
 #[tokio::test(start_paused = true)]
@@ -181,7 +229,23 @@ async fn local_contention_and_stale_results_cannot_disqualify_a_current_pin() {
         Some(true)
     );
     let old = observe(&rules, &pin, 5);
-    pin.info.lock().invalidate();
+    {
+        // The old stream remains alive while the replacement connection
+        // finishes its last transfer. Only its own traffic warrants a sample.
+        let mut info = pin.info.lock();
+        let channel = info
+            .channels
+            .get_mut(&(Class::Tcp, WireProtocol::V3))
+            .unwrap();
+        let old_link = channel.attach(1);
+        channel.detach();
+        let current = channel.attach(2);
+        assert!(channel.needs_sample(rules.access.now()));
+        drop(current);
+        assert!(!channel.needs_sample(rules.access.now()));
+        drop(old_link);
+        info.invalidate();
+    }
     verified(&rules, &pin);
     old.invalid_record();
     assert!(pin.available(rules.access.now()));
@@ -282,6 +346,75 @@ async fn edits_bind_exact_chains_and_failed_persistence_does_not_adopt_v3() {
             .await,
         Err(PolicyError::Conflict)
     ));
+}
+
+#[tokio::test]
+async fn a_sibling_upgrade_retires_cached_offers_and_queued_legacy_checks() {
+    use tokio::time::{Instant, timeout};
+    let dir = tempfile::tempdir().unwrap();
+    let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut graph = graph();
+    graph.chain[0].endpoint.host = "127.0.0.1".into();
+    graph.chain[1].endpoint =
+        UpstreamAddress::from_host("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    rules.set_graph(graph.clone(), true).unwrap();
+    let mut input = update();
+    input.policy.graphs[0].min_wire = Some(WireProtocol::Legacy);
+    input.policy.graphs[0].wire = Some(WireChoice::Legacy);
+    rules.apply_access(input).unwrap();
+    let store = &rules.access;
+    let plan = store.current();
+    let group = &plan.graphs[&graph.id];
+    let pin = group.candidates.read()[1].clone();
+    let mut proof = discovery::Proof::base(store.now(), ProbeMode::Native);
+    proof.control = Some(WireProtocol::Legacy);
+    proof.data.fill(Some(WireProtocol::Legacy));
+    pin.info.lock().proof = Some(Arc::new(proof));
+
+    // A different graph or the ordinary upstream adopted v3 on this identity.
+    // An already issued snapshot stays immutable for an existing session.
+    let before = pin.info.lock().proof.clone().unwrap();
+    store
+        .promote(&plan, &graph.chain[0], Class::Dns)
+        .await
+        .unwrap();
+    assert_eq!(before.wire(Class::Tcp), Some(WireProtocol::Legacy));
+    assert_eq!(pin.observed_wire(Class::Tcp, store.now()), None);
+    assert_eq!(pin.observed_wire(Class::Dns, store.now()), None);
+    assert_eq!(
+        pin.observed_wire(Class::Udp, store.now()),
+        Some(WireProtocol::Legacy)
+    );
+    assert_eq!(
+        pin.observed_wire(Class::Control, store.now()),
+        Some(WireProtocol::Legacy)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let permits = [
+        plan.checks.enter(&pin.hop.node_id, deadline).await.unwrap(),
+        plan.checks.enter(&pin.hop.node_id, deadline).await.unwrap(),
+    ];
+    let mut pending = std::pin::pin!(pin.verify(
+        store,
+        &plan,
+        group,
+        discovery::Check::new(ProbeMode::Native, true)
+    ));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    store
+        .promote(&plan, &graph.chain[0], Class::Control)
+        .await
+        .unwrap();
+    drop(permits);
+    assert!(matches!(pending.await, Err(AccessError::Minimum)));
+    assert_eq!(pin.observed_wire(Class::Control, store.now()), None);
+    assert!(
+        timeout(Duration::from_millis(50), peer.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

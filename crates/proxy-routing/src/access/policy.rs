@@ -465,9 +465,30 @@ impl Store {
                 return Ok(());
             }
             let mut next = saved.clone();
-            next.floors.insert(floor);
+            next.floors.insert(floor.clone());
             store.journal.persist(&next)?;
             *saved = next;
+            // Retire stale offers on sibling pins immediately. Preserve the
+            // history and isolation of every service, including other wires.
+            for group in current.groups() {
+                for path in group.candidates.read().iter() {
+                    if path.hop.node_id != floor.node_id
+                        || normalized(&path.hop.endpoint) != floor.host
+                    {
+                        continue;
+                    }
+                    if let Some(proof) = &mut path.info.lock().proof
+                        && proof.wire(class) == Some(WireProtocol::Legacy)
+                    {
+                        let proof = Arc::make_mut(proof);
+                        proof.restrict(path, &store);
+                        // Bypass the discovery cache on the next dial, even
+                        // when the background scheduler is disabled.
+                        proof.refresh = 0;
+                    }
+                }
+            }
+            store.changed.notify_one();
             Ok(())
         })
         .await

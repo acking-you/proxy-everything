@@ -26,9 +26,12 @@ pub struct ObservationGuard {
     path: Arc<Candidate>,
     channel: Arc<Channel>,
     reservation: Option<Reservation>,
-    target: u64,
-    link_id: Option<usize>,
+    // Only user traffic has a target. A controlled test can prove recovery
+    // but must never keep the idle scheduler alive.
+    target: Option<u64>,
+    link: Option<Arc<usize>>,
     class: Class,
+    wire: WireProtocol,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -37,10 +40,12 @@ impl Drop for ObservationGuard {
         if let Some(reservation) = self.reservation.take() {
             self.channel.gate.lock().cancel(reservation);
         }
-        self.channel.active.fetch_sub(1, Ordering::Relaxed);
-        self.path
-            .last_use
-            .fetch_max(self.store.now(), Ordering::Release);
+        if self.target.is_some() {
+            self.path
+                .last_use
+                .fetch_max(self.store.now(), Ordering::Release);
+            self.channel.active.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -50,7 +55,7 @@ impl ObservationGuard {
         path: &Arc<Candidate>,
         class: Class,
         wire: WireProtocol,
-        target: u64,
+        target: Option<u64>,
         enforce: bool,
     ) -> Result<Option<Self>, AccessError> {
         let channel = path.channel(class, wire);
@@ -71,15 +76,18 @@ impl ObservationGuard {
             return Ok(None);
         };
         drop(gate);
-        channel.active.fetch_add(1, Ordering::Relaxed);
+        if target.is_some() {
+            channel.active.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Some(Self {
             store: store.clone(),
             path: path.clone(),
             channel,
             reservation: Some(reservation),
             target,
-            link_id: None,
+            link: None,
             class,
+            wire,
             _slot: slot,
         }))
     }
@@ -89,16 +97,25 @@ impl ObservationGuard {
             return;
         };
         let mut info = self.path.info.lock();
-        self.link_id = Some(link.id());
-        if info.link.as_ref().map(ConnectionRef::id) != self.link_id {
-            for channel in info.channels.values() {
-                channel.gate.lock().reset_connection();
+        let key = (self.class, self.wire);
+        if !info
+            .channels
+            .get(&key)
+            .is_some_and(|c| Arc::ptr_eq(&c.shared, &self.channel))
+        {
+            return;
+        }
+        let id = link.id();
+        if info.link.as_ref().map(ConnectionRef::id) != Some(id) {
+            for channel in info.channels.values_mut() {
+                channel.detach();
             }
             info.link = Some(link);
             info.last_sequence = 0;
             info.next_sample = self.store.now() + super::checks::SAMPLE_MS;
             self.store.changed.notify_one();
         }
+        self.link = info.channels.get_mut(&key).map(|c| c.attach(id));
     }
 
     pub fn class(&self) -> Class {
@@ -110,9 +127,12 @@ impl ObservationGuard {
     }
 
     pub fn timeout(self, connection_closed: bool) {
+        let Some(target) = self.target else {
+            return;
+        };
         let event = Observation::Timeout {
-            target: self.target,
-            connection_close: self.link_id.filter(|_| connection_closed),
+            target,
+            connection_close: self.link.as_deref().copied().filter(|_| connection_closed),
         };
         self.finish(event);
     }
@@ -123,8 +143,8 @@ impl ObservationGuard {
         let mut info = self.path.info.lock();
         if info
             .channels
-            .values()
-            .any(|c| Arc::ptr_eq(c, &self.channel))
+            .get(&(self.class, self.wire))
+            .is_some_and(|c| Arc::ptr_eq(&c.shared, &self.channel))
         {
             info.reject_identity(self.store.now());
             self.store.seq.fetch_add(1, Ordering::Release);
@@ -134,19 +154,22 @@ impl ObservationGuard {
     }
 
     pub fn stalled(self) {
-        let event = Observation::Stalled {
-            target: self.target,
-        };
-        self.finish(event);
+        if let Some(target) = self.target {
+            self.finish(Observation::Stalled { target });
+        }
     }
 
     pub(super) fn finish(mut self, event: Observation) {
         // Serialize a weak event with connection replacement. Checking before
         // taking the gate would let an old connection vote on the new link.
         let info = matches!(event, Observation::Stalled { .. }).then(|| self.path.info.lock());
-        if let Some(info) = &info
-            && self.link_id.is_some()
-            && self.link_id != info.link.as_ref().map(ConnectionRef::id)
+        if let (Some(info), Some(token)) = (&info, &self.link)
+            && (info.link.as_ref().map(ConnectionRef::id) != Some(**token)
+                || !info
+                    .channels
+                    .get(&(self.class, self.wire))
+                    .and_then(|c| c.link.as_ref())
+                    .is_some_and(|current| Arc::ptr_eq(current, token)))
         {
             return;
         }

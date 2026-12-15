@@ -83,7 +83,8 @@ impl SiteRules {
         };
         let target = self.access.target(host, port);
         let mut guard =
-            ObservationGuard::reserve(&self.access, &path, class, wire, target, false).ok()??;
+            ObservationGuard::reserve(&self.access, &path, class, wire, Some(target), false)
+                .ok()??;
         guard.bind(stream.quic_connection());
         Some(guard)
     }
@@ -105,7 +106,7 @@ pub(super) fn append(
             let history = slot.as_ref().filter(|h| h.valid(plan))?;
             let info = history.path.info.lock();
             let channel = info.channels.get(&(class, wire))?;
-            Some(channel.gate.lock().snapshot(now))
+            Some(channel.shared.gate.lock().snapshot(now))
         };
         if !graph.nodes().any(|node| history(node).is_some()) {
             continue;

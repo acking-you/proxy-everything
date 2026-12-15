@@ -77,6 +77,7 @@ impl Checks {
         id: &NodeId,
         link: &ConnectionRef,
         wire: WireProtocol,
+        authorized: impl FnOnce() -> bool,
     ) -> Option<Report> {
         let reply = {
             let now = Instant::now();
@@ -103,6 +104,9 @@ impl Checks {
                         .enter(id, started + Duration::from_secs(1))
                         .await
                         .ok()?;
+                    if !authorized() {
+                        return None;
+                    }
                     let mut client = ControlClient::observe_quic(link, wire, session_key().ok()?)
                         .await
                         .ok()?;

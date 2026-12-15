@@ -100,7 +100,7 @@ struct Info {
     next_sample: u64,
     next_test: u64,
     next_check: u64,
-    channels: HashMap<(Class, WireProtocol), Arc<Channel>>,
+    channels: HashMap<(Class, WireProtocol), ChannelState>,
 }
 
 impl Info {
@@ -118,6 +118,32 @@ impl Info {
         self.udp_retry = 0;
         self.link = None;
         self.last_sequence = 0;
+    }
+}
+
+#[derive(Default)]
+struct ChannelState {
+    shared: Arc<Channel>,
+    // One reference here, one per observation on the current physical
+    // connection. Replacing the token detaches old streams without revoking
+    // their service-level history or retaining the connection itself.
+    link: Option<Arc<usize>>,
+}
+
+impl ChannelState {
+    fn attach(&mut self, id: usize) -> Arc<usize> {
+        self.link.get_or_insert_with(|| Arc::new(id)).clone()
+    }
+
+    fn detach(&mut self) {
+        self.link = None;
+        self.shared.gate.lock().reset_connection();
+    }
+
+    fn needs_sample(&self, now: u64) -> bool {
+        self.link.as_ref().is_some_and(|token| {
+            Arc::strong_count(token) > 1 || self.shared.gate.lock().awaiting_evidence(now)
+        })
     }
 }
 
@@ -163,6 +189,7 @@ impl Candidate {
             .channels
             .entry((class, wire))
             .or_default()
+            .shared
             .clone()
     }
 
@@ -188,7 +215,7 @@ impl Candidate {
             .and_then(|w| info.channels.get(&(class, w)))
             .map_or_else(
                 || Gate::default().snapshot(now),
-                |c| c.gate.lock().snapshot(now),
+                |c| c.shared.gate.lock().snapshot(now),
             );
         if class == Class::Udp && info.udp_retry > now {
             quality.retry_in_ms = Some(info.udp_retry - now);
@@ -326,7 +353,8 @@ impl Group {
                     0,
                 );
                 c.advertised_until.store(until, Ordering::Release);
-                c.last_use.store(now, Ordering::Release);
+                c.last_use
+                    .store(via.last_use.load(Ordering::Acquire), Ordering::Release);
                 candidates.push(Arc::new(c));
             }
         }

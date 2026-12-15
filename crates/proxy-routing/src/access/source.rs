@@ -8,13 +8,12 @@ use hex::FromHex;
 use proxy_core::codec::{AsyncReader, AsyncWriter};
 use proxy_core::secure_transport::WireProtocol;
 use proxy_core::session::NativeSession;
-use proxy_core::upstream::UpstreamAddress;
 use ring::digest;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
-use super::{PolicyError, TestSource};
+use super::{Candidate, Class, Plan, PolicyError, Store, TestSource};
 
 const HEADER: usize = 8192;
 const SIZE: usize = 4096;
@@ -89,15 +88,34 @@ impl Source {
         })
     }
 
-    pub async fn validate(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> bool {
+    pub async fn validate(
+        &self,
+        path: &Candidate,
+        wire: WireProtocol,
+        store: &Store,
+        plan: &Plan,
+    ) -> bool {
         // Only the optional validation path needs TLS and legacy bridge buffers.
-        Box::pin(self.validate_inner(endpoint, wire)).await
+        Box::pin(self.validate_inner(path, wire, store, plan)).await
     }
 
-    async fn validate_inner(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> bool {
-        let Ok(stream) = endpoint.connect().await else {
+    async fn validate_inner(
+        &self,
+        path: &Candidate,
+        wire: WireProtocol,
+        store: &Store,
+        plan: &Plan,
+    ) -> bool {
+        let allowed = || path.authorize_probe(store, plan, Class::Tcp, wire).is_ok();
+        if !allowed() {
+            return false;
+        }
+        let Ok(stream) = path.hop.endpoint.connect().await else {
             return false;
         };
+        if !allowed() {
+            return false;
+        }
         let Ok(session) = NativeSession::from_stream_with_protocol(
             &self.host,
             self.port,

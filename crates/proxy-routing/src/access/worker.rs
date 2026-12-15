@@ -109,12 +109,12 @@ impl Group {
 
 impl Candidate {
     fn job(&self, now: u64, policy: ProbePolicy, controlled: bool) -> (Option<Action>, bool) {
-        let last = self.last_use.load(Ordering::Acquire);
         let mut info = self.info.lock();
-        let active_flows = info
-            .channels
-            .values()
-            .any(|c| c.active.load(Ordering::Relaxed) > 0 || c.gate.lock().awaiting_evidence(now));
+        let active_flows = info.channels.values().any(|c| {
+            c.shared.active.load(Ordering::Acquire) > 0
+                || c.shared.gate.lock().awaiting_evidence(now)
+        });
+        let last = self.last_use.load(Ordering::Acquire);
         let active = policy.enabled
             && (active_flows || last != 0 && now.saturating_sub(last) < policy.idle_grace_s * 1000);
         if self.busy.load(Ordering::Acquire) || self.advertised_until.load(Ordering::Acquire) <= now
@@ -149,6 +149,7 @@ impl Candidate {
         if active_flows
             && now >= info.next_sample
             && info.link.is_some()
+            && info.channels.values().any(|c| c.needs_sample(now))
             && info
                 .proof
                 .as_ref()
@@ -182,10 +183,18 @@ impl Candidate {
             };
             (link.clone(), wire, proof.revision)
         };
-        let Some(report) = plan.checks.sample(&self.hop.node_id, &link, wire).await else {
+        let authorized = || {
+            self.authorize_probe(store, plan, Class::Control, wire)
+                .is_ok()
+        };
+        let Some(report) = plan
+            .checks
+            .sample(&self.hop.node_id, &link, wire, authorized)
+            .await
+        else {
             return;
         };
-        if !store.valid(plan) {
+        if !authorized() {
             return;
         }
         let mut info = self.info.lock();
@@ -208,10 +217,9 @@ impl Candidate {
         info.last_sequence = sample.seq;
         if sample.congested(report.started.elapsed().as_millis() as u64) {
             let now = store.now();
-            for channel in info.channels.values().filter(|c| {
-                c.active.load(Ordering::Relaxed) > 0 || c.gate.lock().awaiting_evidence(now)
-            }) {
+            for channel in info.channels.values().filter(|c| c.needs_sample(now)) {
                 channel
+                    .shared
                     .gate
                     .lock()
                     .congestion(now, rand::random_range(0..=3000));
@@ -244,31 +252,46 @@ impl Job {
         let Some(wire) = self.path.observed_wire(Class::Tcp, now) else {
             return;
         };
+        if !self.path.available(now)
+            || self
+                .path
+                .authorize_probe(store, &self.plan, Class::Tcp, wire)
+                .is_err()
+        {
+            return;
+        }
         let channel = self.path.channel(Class::Tcp, wire);
         let trial = channel.gate.lock().quality(now) == Quality::HalfOpen;
         let Ok(Some(guard)) =
-            ObservationGuard::reserve(store, &self.path, Class::Tcp, wire, 0, true)
+            ObservationGuard::reserve(store, &self.path, Class::Tcp, wire, None, true)
         else {
             return;
         };
         let ok = timeout(
             Duration::from_secs(3),
-            source.validate(&self.path.hop.endpoint, wire),
+            source.validate(&self.path, wire, store, &self.plan),
         )
         .await
         .unwrap_or(false);
+        if self
+            .path
+            .authorize_probe(store, &self.plan, Class::Tcp, wire)
+            .is_err()
+        {
+            return;
+        }
         let elapsed_ms = store.now().saturating_sub(now);
         let mut checks = channel.checks.lock();
         let now = store.now();
+        let event = if ok {
+            Observation::Success { elapsed_ms }
+        } else {
+            Observation::Timeout {
+                target: 0,
+                connection_close: None,
+            }
+        };
         if let Some(ticket) = checks.reserve(now) {
-            let event = if ok {
-                Observation::Success { elapsed_ms }
-            } else {
-                Observation::Timeout {
-                    target: 0,
-                    connection_close: None,
-                }
-            };
             checks.finish(ticket, now, event, 0);
         }
         drop(checks);
@@ -278,7 +301,7 @@ impl Job {
                 self.path.info.lock().next_test = now + 2000;
             }
         } else if trial {
-            guard.timeout(false);
+            guard.finish(event);
         } else {
             channel.gate.lock().corroborate(now, 0);
             self.path.recheck.store(true, Ordering::Release);

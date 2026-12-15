@@ -151,14 +151,14 @@ impl Candidate {
         }
         let proof = info.proof.as_ref().filter(|p| p.expires > now);
         let wire = proof.and_then(|p| p.wire(class));
-        if (proof.is_some() && wire.is_none())
+        if (proof.is_some_and(|p| p.refresh != 0) && wire.is_none())
             || (wire == Some(WireProtocol::Legacy) && !self.legacy_allowed(store, class))
         {
             return None;
         }
         let quality =
             if enforce && let Some(channel) = wire.and_then(|w| info.channels.get(&(class, w))) {
-                let gate = channel.gate.lock();
+                let gate = channel.shared.gate.lock();
                 if !gate.eligible(now) {
                     return None;
                 }
@@ -518,7 +518,7 @@ impl Store {
         }
         let target = self.target(request.host, request.port);
         let mut observation =
-            ObservationGuard::reserve(self, path, class, wire, target, group.failover)?;
+            ObservationGuard::reserve(self, path, class, wire, Some(target), group.failover)?;
         let carrier = path
             .hop
             .endpoint
