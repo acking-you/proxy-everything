@@ -9,6 +9,10 @@ Traffic does not pass through all three proxies.
 
 A healthy Ping measures the entry path. It can still succeed during severe
 download loss. **Website rules → Access** shows forwarding quality separately.
+You can open a route graph while access status loads or without an access
+policy. The client checks the endpoints and their order before displaying
+forwarding quality so an old reading cannot move to another pin.
+
 Existing ordered graphs only observe traffic. Enable **Skip isolated paths**
 on a graph to exclude an isolated pin on new streams. Group adjacent pins at
 the same priority if a degraded path should yield to a healthier peer in
