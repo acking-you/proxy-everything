@@ -13,6 +13,15 @@ You can open a route graph while access status loads or without an access
 policy. The client checks the endpoints and their order before displaying
 forwarding quality so an old reading cannot move to another pin.
 
+For graphs with same-priority alternatives, the dashboard and node map
+show the carrier and port the client would try for a new TCP stream. Open
+the graph to compare paths by priority, inspect the selection reason and
+see open connections per endpoint. A connection can stay on an older path
+after the next choice changes. Saved order means the client followed the
+configured preference. It does not imply every path has a latency sample.
+The graph editor retains the exact pins, including separate ports on one
+host. Only a bound access policy can group them.
+
 Existing ordered graphs only observe traffic. Enable **Skip isolated paths**
 on a graph to exclude an isolated pin on new streams. Group adjacent pins at
 the same priority if a degraded path should yield to a healthier peer in
