@@ -101,7 +101,8 @@ graph routing restores the saved website and default choices. See
 a complete example.
 
 On clients with native website routing, **Website rules → Access** separates
-entry Ping from forwarding quality. Existing graphs initially observe only.
+entry Ping from forwarding quality. You can view route graphs while these
+readings load. Existing graphs initially observe only.
 Enable **Skip isolated paths** on a graph to avoid stalled paths on new
 streams. Group adjacent pins at the same priority to compare their quality.
 [Adaptive access](docs/adaptive-access.md) also supports verified alternatives
