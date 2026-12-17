@@ -26,6 +26,20 @@ returns 409, an invalid policy 400, an unrecognized node 404, an unsupported
 carrier or a version below the minimum 422, and an unavailable listener 503.
 Samples can change without changing the policy generation.
 
+Since 0.13.3 a candidate can include `v3_supported` for the requested
+service, `service_unavailable` when verification found no permitted wire
+version, and `legacy_locked` for a learned service minimum. A missing
+`v3_supported` means unconfirmed. Check `control_wire` separately.
+When present on an ordinary TCP or DNS candidate, `active` gives separate
+`v3` and `legacy` counts for actual open streams on the current binding.
+For fixed ordinary connections, `fixed_streams` lists the exact `endpoint`
+and `active` counts for each open address. Empty rows are omitted. These
+counts exclude graph streams, explicit site overrides and probes.
+An automatic upstream can set `pinned_endpoint` to a zero-based index in
+`endpoints` to use only that address. Configure the matching ordinary
+endpoint. Omit the index and return to the first address to resume
+automatic selection. Older clients ignore this field.
+
 An ordinary upstream must match authorized catalogue endpoints. The controller
 can preserve or remove local grants. Adding an HTTPS test source, trusting a
 dedicated key or enabling server-advertised ports requires local configuration.
@@ -235,9 +249,12 @@ returns the same data under `graphs[].flows`. Each row includes the exact
 pin and its successful selections in the last minute (`routes_60s`) and open
 selected streams (`active_connections`). Since 0.9.0, `recent_selection` indicates
 a successful selection in the current or preceding two one-second buckets.
+From 0.13.3, `active_v3` and `active_legacy` count the open streams by
+actual session version. A missing counter means the version breakdown
+is unavailable.
 
 ```json
-{"node_id":"west","host":"192.0.2.8","port":1081,"transport":"tcp","routes_60s":27,"active_connections":2,"recent_selection":true}
+{"node_id":"west","host":"192.0.2.8","port":1081,"transport":"tcp","routes_60s":27,"active_connections":2,"active_v3":1,"active_legacy":1,"recent_selection":true}
 ```
 
 Pins with both counts zero are omitted. An empty array means no observed

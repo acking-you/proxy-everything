@@ -4,7 +4,7 @@ use std::time::Duration;
 
 pub use proxy_access::{
     AccessError, Apply, CandidateStatus, Class, GraphPolicy, Mode, ObservationGuard, Policy,
-    PolicyError, Reason, Selected, Selection, Status, TestSource, UpstreamPolicy,
+    PolicyError, Reason, Selected, Selection, Status, TestSource, UpstreamPolicy, UpstreamSession,
 };
 use proxy_access::{GraphRoute, Job, OpenError, Routes};
 pub(crate) use proxy_access::{Passive, Store};
@@ -14,9 +14,26 @@ use proxy_core::upstream::UpstreamAddress;
 
 use super::runtime::{Endpoint, LiveGraph, Profile};
 use super::{
-    Attempt, GraphId, GraphSession, Hop, NodeId, Outcome, ProbePolicy, Reachability, RulesError,
-    SiteRules,
+    Attempt, GraphId, GraphSession, Hop, NodeId, Outcome, ProbePolicy, Reachability, RuleSet,
+    RulesError, SiteRules,
 };
+
+impl Routes for RuleSet {
+    fn pins(&self, id: &GraphId) -> Option<impl Iterator<Item = &Hop>> {
+        self.graphs()
+            .iter()
+            .find(|g| &g.id == id)
+            .map(|g| g.chain.iter())
+    }
+
+    fn graphs_paused(&self) -> bool {
+        self.graphs_paused()
+    }
+
+    fn scheduler(&self) -> ProbePolicy {
+        self.scheduler()
+    }
+}
 
 impl From<OpenError> for RulesError {
     fn from(value: OpenError) -> Self {
@@ -57,13 +74,26 @@ impl GraphRoute for GraphSession {
         self.timeout()
     }
 
-    fn begin(&self, index: usize) -> Option<impl FnOnce(Outcome) + Send + '_> {
+    fn begin(
+        &self,
+        index: usize,
+    ) -> Option<impl FnOnce(Outcome, Option<WireProtocol>) + Send + '_> {
         let attempt = self.attempt(index)?;
-        Some(move |outcome| attempt.finish(outcome))
+        Some(move |outcome, wire| attempt.finish_with_wire(outcome, wire))
     }
 }
 
 impl SiteRules {
+    /// A fixed ordinary connection has no graph lease or adaptive candidate.
+    pub fn fixed_session(
+        &self,
+        host: &str,
+        port: u16,
+        wire: WireProtocol,
+    ) -> Option<UpstreamSession> {
+        self.access.fixed_session(host, port, wire)
+    }
+
     pub fn access_policy(&self) -> (u64, Policy) {
         self.access.access_policy()
     }
@@ -203,6 +233,10 @@ fn append_passive(
                     tier,
                     wire: quality.is_some().then_some(wire),
                     control_wire: None,
+                    v3_supported: None,
+                    service_unavailable: false,
+                    legacy_locked: false,
+                    active: None,
                     reachable: match health.state {
                         Reachability::Reachable => Some(true),
                         Reachability::Unreachable => Some(false),
@@ -242,7 +276,7 @@ mod tests {
     use tokio::time::advance;
 
     use super::*;
-    use crate::Graph;
+    use crate::{Graph, GraphEdit};
 
     fn graph() -> Graph {
         serde_json::from_value(json!({
@@ -334,5 +368,125 @@ mod tests {
         );
         assert!(rules.activity()[0].flows.is_empty());
         assert_eq!(rules.activity()[0].connections, 0);
+    }
+
+    #[tokio::test]
+    async fn reviewed_graph_edits_commit_together_and_recover_at_the_rules_file_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("rules.json");
+        let access = file.with_extension("access.json");
+        let rules = SiteRules::open(file.clone()).unwrap();
+        let old = graph();
+        let policy = |tiers| {
+            serde_json::from_value::<GraphPolicy>(json!({
+                "id":old.id, "wire":"auto", "min_wire":"legacy", "quality_failover":true,
+                "legacy_baseline":[0,1], "tiers":tiers
+            }))
+            .unwrap()
+        };
+        let first = GraphEdit {
+            expected_generation: 0,
+            previous: None,
+            policy: Some(policy(json!([[0, 1]]))),
+            make_default: true,
+            resume: false,
+        };
+        rules.save_graph(old.clone(), first).unwrap();
+        let mut next = old.clone();
+        next.chain.reverse();
+        let edit = || GraphEdit {
+            expected_generation: 1,
+            previous: Some(old.clone()),
+            policy: Some(policy(json!([]))),
+            make_default: false,
+            resume: false,
+        };
+        let before = std::fs::read(&file).unwrap();
+        // Simulate a process stopping on either side of the atomic rules rename.
+        let mut draft = (*rules.snapshot()).clone();
+        draft.set_graph(next.clone(), false);
+        let staged = rules
+            .access
+            .prepare_graph(&draft, &old.id, 1, edit().policy)
+            .unwrap()
+            .unwrap();
+        draft
+            .extra
+            .insert(crate::GRAPH_COMMIT.into(), staged.token().into());
+        drop(staged);
+        let reloaded = SiteRules::open(file.clone()).unwrap();
+        assert_eq!(reloaded.access_status().generation, 1);
+        assert!(reloaded.access_status().selections[0].bound);
+        assert_eq!(reloaded.snapshot().graphs(), std::slice::from_ref(&old));
+        crate::write(&file, &draft).unwrap();
+        let reloaded = SiteRules::open(file.clone()).unwrap();
+        let status = reloaded.access_status();
+        assert!(status.selections[0].bound);
+        assert_eq!(status.generation, 2);
+        assert!(status.policy.graphs[0].tiers.is_empty());
+        assert_eq!(status.selections[0].candidates[0].hop, next.chain[0]);
+        // A failed rules write leaves the live view and the durable pins intact.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(matches!(
+            rules.save_graph(next.clone(), edit()),
+            Err(RulesError::Write { .. })
+        ));
+        assert_eq!(rules.access_status().generation, 1);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &before).unwrap();
+        assert!(
+            SiteRules::open(file.clone())
+                .unwrap()
+                .access_status()
+                .selections[0]
+                .bound
+        );
+        let invalid = GraphEdit {
+            policy: Some(policy(json!([[1], [0]]))),
+            ..edit()
+        };
+        assert!(
+            rules
+                .save_graph(
+                    next.clone(),
+                    GraphEdit {
+                        policy: None,
+                        ..edit()
+                    }
+                )
+                .is_err()
+        );
+        assert!(rules.save_graph(next.clone(), invalid).is_err());
+        assert_eq!(before, std::fs::read(&file).unwrap());
+        let crate::Decision::Graph(held) = rules.decide("example.org", 443) else {
+            panic!("graph")
+        };
+        held.candidates()
+            .next()
+            .unwrap()
+            .connected(WireProtocol::Legacy);
+        rules.save_graph(next.clone(), edit()).unwrap();
+        assert_eq!(rules.activity()[0].flows[0].active_legacy, 1);
+        assert_eq!(rules.activity()[0].flows[0].hop, old.chain[0]);
+        assert!(rules.save_graph(next.clone(), edit()).is_err());
+        assert!(rules.delete_reviewed_graph(next.clone(), 2).is_err());
+        assert!(rules.access_status().selections[0].bound);
+        rules.set_default(None).unwrap();
+        rules.delete_reviewed_graph(next, 2).unwrap();
+        assert!(rules.access_policy().1.graphs.is_empty());
+        assert!(rules.snapshot().graphs().is_empty());
+        assert!(
+            !std::fs::read_to_string(access)
+                .unwrap()
+                .contains("pending_graph")
+        );
+        assert!(
+            SiteRules::open(file)
+                .unwrap()
+                .access_status()
+                .selections
+                .is_empty()
+        );
     }
 }

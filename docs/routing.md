@@ -7,25 +7,22 @@ Traffic does not pass through all three proxies.
 
 ## Forwarding quality and automatic access
 
-A healthy Ping measures the entry path. It can still succeed during severe
-download loss. **Website rules → Access** shows forwarding quality separately.
-You can open a route graph while access status loads or without an access
-policy. The client checks the endpoints and their order before displaying
-forwarding quality so an old reading cannot move to another pin.
+Open **Website rules → Route graphs**. **Open connections** counts open connections
+on each carrier and session version. **Next connection** is the current
+prediction for a new stream. The two can differ while existing connections
+finish. Open **Route details** to see the selection reason, forwarding
+quality, the entry check, DNS choice and per-endpoint counts.
 
-For graphs with same-priority alternatives, the dashboard and node map
-show the carrier and port the client would try for a new TCP stream. Open
-the graph to compare paths by priority, inspect the selection reason and
-see open connections per endpoint. A connection can stay on an older path
-after the next choice changes. Saved order means the client followed the
-configured preference. It does not imply every path has a latency sample.
-The graph editor retains the exact pins, including separate ports on one
-host. Only a bound access policy can group them.
+A reply to a management Ping proves only that the entry answered. A relay
+can manage its entry using v3 and still use the older encrypted session
+format to forward traffic. A verified legacy-only forwarding offer is
+shown as v3 unsupported. A timeout, a plain Pong or a relay awaiting
+downstream verification leaves support unconfirmed.
 
-Existing ordered graphs only observe traffic. Enable **Skip isolated paths**
-on a graph to exclude an isolated pin on new streams. Group adjacent pins at
-the same priority if a degraded path should yield to a healthier peer in
-that group. A single endpoint outside the graph cannot join it automatically.
+New graphs avoid isolated alternatives. Existing ungrouped chains keep
+their saved order. A classic graph retains its original forwarding behavior
+when renamed, reordered or given a different timeout. A catalogue refresh
+never inserts new endpoints into a saved graph.
 
 Two attributable timeouts in 15 seconds degrade a path. Three across at least
 two destinations and two one-second intervals can isolate it for 30 seconds.
@@ -35,18 +32,37 @@ Recovery needs two forwarding successes at least two seconds apart.
 New requests may use a different authorized pin. Existing streams keep their
 session and no application bytes are replayed.
 
-Graph policies retain the complete chain they were approved for. After an
-edit, review the new order and save it in **Access**. Until then a stale
-binding fails closed. See the [protocol and policy examples](adaptive-access.md)
-and the [controller operations](local-controller.md#adaptive-access).
+## Recover after editing in 2.8.0
+
+Choosing **Prefer v3** in the former Access editor with no legacy endpoints
+checked could save a v3 requirement. On a relay that only confirmed v3
+management, this could block both web requests and protected DNS.
+
+1. In **Website rules → Route graphs**, choose the affected graph. If you
+   changed the ordinary upstream, look under the graph heading while that
+   upstream is in use.
+2. If these endpoints previously forwarded traffic using the older encrypted
+   format, select **Restore automatic selection** and confirm the listed
+   addresses. Keep the restriction if v3 is mandatory. Recovery never resets
+   a learned minimum or authorizes addresses advertised at runtime.
+3. If the saved node order has changed elsewhere, open **Edit graph**, check
+   the current nodes and save. A mismatched binding cannot select a path.
+   Test a new connection and check its **Open connections** label.
+
+The app saves the reviewed graph and its exact endpoint permissions in one
+operation. Older controller clients that change the chain separately must
+still rebind it. See the [protocol examples](adaptive-access.md) and
+[local controller](local-controller.md#adaptive-access).
 
 ## Set up a graph in CipherRelay
 
 1. Load the **Nodes** catalogue. In **Website rules → Route graphs**, choose
-   **New graph**, add one to eight endpoints and order them by priority.
-   Choose the exact TCP or QUIC endpoint for each entry. Use **Set priority**
-   to move a node directly to its new position.
-2. Set a per-node connection timeout. Enable **Use as default** to apply it
+   **New graph**, then **Add node**. Tap the node to put its known TCP and
+   QUIC endpoints at one priority. Expand it to add one carrier at a time.
+   For example, add QUIC, then TCP, then a different backup node. **Set
+   priority** moves a row. **Add at this priority** lets another node compete
+   in that row. A graph holds up to eight exact endpoints.
+2. Set a connection timeout per priority. Alternatives on one row share it. Enable **Use as default** to apply it
    to unmatched sites. **Restore normal routing** clears this choice without
    deleting the graph.
 3. Add a website rule when a host needs a different graph, a fixed node or

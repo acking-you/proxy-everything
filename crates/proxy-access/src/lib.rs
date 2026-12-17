@@ -8,6 +8,7 @@ mod management;
 mod observation;
 mod passive;
 mod policy;
+mod session;
 mod source;
 mod worker;
 
@@ -24,14 +25,15 @@ pub use dial::{AccessError, Selected};
 pub use observation::ObservationGuard;
 use parking_lot::{Mutex, RwLock};
 pub use passive::Passive;
+pub use policy::{GraphWrite, OpenError, PolicyError};
 use policy::{Journal, Saved};
-pub use policy::{OpenError, PolicyError};
 pub use proxy_access_model::*;
 use proxy_core::quic::ConnectionRef;
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::upstream::UpstreamAddress;
 use proxy_path_quality::Gate;
 use proxy_route_policy::{GraphId, NodeId, ProbeMode, ProbePolicy, WireChoice};
+pub use session::UpstreamSession;
 use tokio::time::Instant;
 pub use worker::{Job, Listener};
 
@@ -50,7 +52,8 @@ pub trait GraphRoute: Sync {
     fn id(&self) -> &GraphId;
     fn pins(&self) -> impl Iterator<Item = &Hop>;
     fn timeout(&self) -> std::time::Duration;
-    fn begin(&self, index: usize) -> Option<impl FnOnce(Outcome) + Send + '_>;
+    fn begin(&self, index: usize)
+    -> Option<impl FnOnce(Outcome, Option<WireProtocol>) + Send + '_>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -141,6 +144,7 @@ struct Channel {
 
 struct Candidate {
     hop: Hop,
+    streams: [std::sync::OnceLock<Arc<session::StreamCounts>>; 2],
     // Preserve the original pin for reporting and exact binding checks.
     // The minimum version instead applies to a case-insensitive host identity.
     canonical_host: Box<str>,
@@ -159,6 +163,7 @@ impl Candidate {
     fn new(hop: Hop, strategy: Strategy, tier: usize) -> Self {
         Self {
             canonical_host: policy::normalized(&hop.endpoint).into_boxed_str(),
+            streams: Default::default(),
             hop,
             strategy,
             tier,
@@ -209,6 +214,14 @@ impl Candidate {
         if class == Class::Udp && info.udp_retry > now {
             quality.retry_in_ms = Some(info.udp_retry - now);
         }
+        if info.unavailable_until > now {
+            quality.retry_in_ms = Some(
+                quality
+                    .retry_in_ms
+                    .unwrap_or(0)
+                    .max(info.unavailable_until - now),
+            );
+        }
         CandidateStatus {
             hop: self.hop.clone(),
             wire,
@@ -221,6 +234,10 @@ impl Candidate {
             checked_ago_ms: (info.checked_ms > 0).then(|| now.saturating_sub(info.checked_ms)),
             expires_in_ms: proof.map(|p| p.expires.min(until) - now),
             control_wire: proof.and_then(|p| p.control),
+            v3_supported: proof.and_then(|p| p.v3_supported(class)),
+            service_unavailable: proof.is_some_and(|p| p.unavailable(class)),
+            legacy_locked: false,
+            active: self.active(class),
             downlink: proof.is_some_and(|p| p.downlink),
             advertised: until != u64::MAX,
             identity_failure: info.hard_failure,
@@ -282,8 +299,10 @@ impl Group {
                         Strategy {
                             choice: upstream.map(|up| up.wire),
                             minimum: upstream.map(|up| up.min_wire),
-                            baseline: upstream
-                                .is_some_and(|up| up.legacy_baseline.contains(&index)),
+                            baseline: upstream.is_some_and(|up| {
+                                up.legacy_baseline
+                                    .contains(&up.pinned_endpoint.unwrap_or(index))
+                            }),
                         },
                         0,
                     )
@@ -297,7 +316,8 @@ impl Group {
             candidates: RwLock::new(Arc::new(candidates)),
             failover: graph.is_some_and(|g| g.quality_failover)
                 || upstream.is_some_and(|up| up.mode == Mode::Auto),
-            advertise: upstream.is_some_and(|up| up.allow_advertised_ports),
+            advertise: upstream
+                .is_some_and(|up| up.pinned_endpoint.is_none() && up.allow_advertised_ports),
             dedicated: upstream.is_some_and(|up| up.dedicated_key),
             chosen: Mutex::default(),
         }
@@ -389,7 +409,9 @@ impl Plan {
             let pins = up
                 .endpoints
                 .iter()
-                .map(|ep| Hop {
+                .enumerate()
+                .filter(|(i, _)| up.pinned_endpoint.is_none_or(|pin| *i == pin))
+                .map(|(_, ep)| Hop {
                     node_id: up.node_id.clone(),
                     endpoint: ep.clone(),
                 })
@@ -477,6 +499,7 @@ impl Plan {
 /// Per-listener coordinator. Compiled policy and runtime state are published together.
 pub struct Store {
     journal: Journal,
+    fixed: session::FixedSessions,
     plan: ArcSwap<Plan>,
     origin: Instant,
     salt: RandomState,
@@ -506,9 +529,19 @@ impl Store {
     }
 
     pub fn open(path: &Path, destination: &Path, limit: usize) -> Result<Arc<Self>, OpenError> {
-        let (journal, plan) = Journal::open(path, destination, limit)?;
+        Self::open_profile(path, destination, limit, None)
+    }
+
+    pub fn open_profile(
+        path: &Path,
+        destination: &Path,
+        limit: usize,
+        committed: Option<&str>,
+    ) -> Result<Arc<Self>, OpenError> {
+        let (journal, plan) = Journal::open(path, destination, limit, committed)?;
         Ok(Arc::new(Self {
             journal,
+            fixed: session::FixedSessions::default(),
             plan: ArcSwap::from_pointee(plan),
             origin: Instant::now(),
             salt: RandomState::new(),
@@ -592,7 +625,14 @@ impl Store {
                 if group.id.is_some() && !matches!(class, Class::Tcp | Class::Dns) {
                     continue;
                 }
-                let candidates: Vec<_> = paths.iter().map(|p| p.snapshot(class, now)).collect();
+                let candidates: Vec<_> = paths
+                    .iter()
+                    .map(|p| {
+                        let mut status = p.snapshot(class, now);
+                        status.legacy_locked = self.journal.requires_v3(p, class);
+                        status
+                    })
+                    .collect();
                 let (selected, reason) = if !bound {
                     (None, Reason::BindingChanged)
                 } else if class == Class::Control {
@@ -628,6 +668,7 @@ impl Store {
             running: self.running.load(Ordering::Acquire),
             observations_skipped: self.skipped.load(Ordering::Relaxed),
             locked_nodes: self.journal.locked_nodes(),
+            fixed_streams: self.fixed_streams(),
             policy: plan.policy.clone(),
             selections,
         }

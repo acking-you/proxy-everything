@@ -82,6 +82,10 @@ pub struct UpstreamPolicy {
     pub mode: Mode,
     pub node_id: NodeId,
     pub endpoints: Vec<UpstreamAddress>,
+    /// Select just this saved endpoint for a manual connection. The other
+    /// addresses, compatibility grants and discovery settings stay intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_endpoint: Option<usize>,
     #[serde(default)]
     pub allow_advertised_ports: bool,
     /// Explicit operator assertion for v3/TCP discovery. The built-in key
@@ -171,12 +175,38 @@ pub enum Reason {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct ActiveStreams {
+    pub v3: u64,
+    pub legacy: u64,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FixedStreams {
+    pub endpoint: UpstreamAddress,
+    pub active: ActiveStreams,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CandidateStatus {
     pub hop: Hop,
     pub tier: usize,
     pub wire: Option<WireProtocol>,
     pub control_wire: Option<WireProtocol>,
+    /// The advertised data service, independent of the active session.
+    /// Unknown while the downstream or its capabilities are unverified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v3_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub service_unavailable: bool,
+    /// This service has already used v3 and cannot be downgraded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_locked: bool,
+    /// Open ordinary TCP or DNS streams. Graphs report their own HopFlow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ActiveStreams>,
     pub reachable: Option<bool>,
     pub identity_failure: bool,
     pub advertised: bool,
@@ -206,6 +236,9 @@ pub struct Status {
     pub running: bool,
     pub observations_skipped: u64,
     pub locked_nodes: Vec<NodeId>,
+    /// Open ordinary streams without an adaptive policy, by exact endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed_streams: Vec<FixedStreams>,
     pub policy: Policy,
     pub selections: Vec<Selection>,
 }

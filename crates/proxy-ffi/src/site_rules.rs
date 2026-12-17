@@ -9,7 +9,8 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use proxy_client::controller::ApiError;
 use proxy_client::site_rules::{
-    Graph, GraphId, Hop, ProbePolicy, ProbeRequest, Rule, RulesError, Site, SiteRules, Target,
+    Graph, GraphEdit, GraphId, Hop, ProbePolicy, ProbeRequest, Rule, RulesError, Site, SiteRules,
+    Target,
 };
 use proxy_core::util::error_report;
 use serde::Deserialize;
@@ -54,6 +55,14 @@ pub(crate) enum Change {
         graph: Graph,
         #[serde(default)]
         make_default: bool,
+    },
+    SaveGraphV2 {
+        graph: Graph,
+        edit: Box<GraphEdit>,
+    },
+    DeleteGraphV2 {
+        previous: Graph,
+        expected_generation: u64,
     },
     DeleteGraph {
         id: GraphId,
@@ -131,6 +140,17 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
         } => {
             rules.set_graph(graph, make_default).map_err(storage)?;
         }
+        Change::SaveGraphV2 { graph, edit } => {
+            rules.save_graph(graph, *edit).map_err(storage)?;
+        }
+        Change::DeleteGraphV2 {
+            previous,
+            expected_generation,
+        } => {
+            rules
+                .delete_reviewed_graph(previous, expected_generation)
+                .map_err(storage)?;
+        }
         Change::DeleteGraph { id } => {
             rules.delete_graph(&id).map_err(storage)?;
         }
@@ -171,6 +191,7 @@ pub(crate) fn apply(directory: &Path, change: Change) -> Result<Value, ApiError>
     }
     let (config, status) = rules.inspect();
     Ok(json!({
+        "graph_editor_version": 2,
         "rules": config.rules(), "rule_limit": config.rule_limit(), "graphs": config.graphs(),
         "default_graph": config.default_graph(), "scheduler": config.scheduler(),
         "graphs_paused": config.graphs_paused(),

@@ -205,6 +205,7 @@ impl From<RulesError> for ApiError {
     fn from(error: RulesError) -> Self {
         use proxy_routing::InvalidRuleSet;
         match error {
+            RulesError::Access { source } => Self::from(source),
             RulesError::Invalid {
                 source: InvalidRuleSet::InvalidGraph,
             } => Self::InvalidGraph,

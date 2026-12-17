@@ -22,7 +22,7 @@ impl Store {
         let group = plan.ordinary.as_ref()?;
         let first = group.candidates.read().first()?.clone();
         if &first.hop.endpoint != endpoint {
-            return None;
+            return self.unbound_error(&plan, endpoint, Class::Control).map(Err);
         }
         Some(
             async {

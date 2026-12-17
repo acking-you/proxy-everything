@@ -12,8 +12,8 @@ use proxy_core::nodes::NodeStore;
 use proxy_core::quic::{EndpointOwner, configure_trust, server_config};
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol, set_wire_protocol};
 use proxy_core::upstream::UpstreamAddress;
-use proxy_routing::access::{Apply, Class, PolicyError};
-use proxy_routing::{Graph, SiteRules};
+use proxy_routing::access::{AccessError, Apply, Class, PolicyError};
+use proxy_routing::{Decision, Graph, GraphEdit, SiteRules};
 use proxy_server::{RelayManager, ServerConfig, run_server_with_listener};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -107,7 +107,6 @@ async fn scenario() {
             "endpoints":[anchor],"setup_budget_ms":4000}}
     }))
     .unwrap();
-    update.expected_generation = rules.apply_access(update.clone()).unwrap();
     let client = tracker.spawn(run_client_with_listener_runtime_config(
         local,
         cancel.clone(),
@@ -121,10 +120,22 @@ async fn scenario() {
             ..Default::default()
         }),
     ));
+    let mut fixed = connect(proxy, target).await;
+    let (mut fixed_peer, _) = echo.accept().await.unwrap();
+    exchange(&mut fixed, &mut fixed_peer, b"manual").await;
+    let view = rules.access_status();
+    assert_eq!(view.fixed_streams.len(), 1);
+    let live = &view.fixed_streams[0];
+    assert_eq!(live.endpoint, anchor);
+    assert_eq!((live.active.legacy, live.active.v3), (1, 0));
+    update.expected_generation = rules.apply_access(update.clone()).unwrap();
     let mut first = connect(proxy, target).await;
     let (mut first_peer, _) = echo.accept().await.unwrap();
     exchange(&mut first, &mut first_peer, b"first").await;
+    exchange(&mut fixed, &mut fixed_peer, b"still manual").await;
     let view = rules.access_status();
+    assert_eq!(view.fixed_streams[0].active.legacy, 1);
+    drop((fixed, fixed_peer));
     let selection = view
         .selections
         .iter()
@@ -132,6 +143,9 @@ async fn scenario() {
         .unwrap();
     assert_eq!(selection.candidates.len(), 2);
     assert_eq!(selection.candidates[0].wire, Some(WireProtocol::V3));
+    assert_eq!(selection.candidates[0].v3_supported, Some(true));
+    assert_eq!(selection.candidates[0].active.unwrap().v3, 1);
+    assert!(selection.candidates[1].active.is_none());
     assert!(selection.candidates[0].downlink);
     assert!(selection.candidates[1].advertised);
     assert_eq!(selection.candidates[1].hop.endpoint.port, tcp_port);
@@ -171,12 +185,33 @@ async fn scenario() {
     };
     assert_eq!(flow.hop, graph.chain[1]);
     assert_eq!((flow.active_connections, flow.routes_60s), (1, 1));
+    assert_eq!((flow.active_v3, flow.active_legacy), (1, 0));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), echo.accept())
             .await
             .is_err()
     );
     drop((first, first_peer, next, next_peer, stuck));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let view = rules.access_status();
+            let ordinary = view
+                .selections
+                .iter()
+                .find(|s| s.graph_id.is_none() && s.service == Class::Tcp)
+                .unwrap();
+            if view.fixed_streams.is_empty()
+                && ordinary.candidates.iter().all(|path| path.active.is_none())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    control_only_relay(&rules, proxy, tcp_port, &tracker, &cancel).await;
+    update.expected_generation = rules.access_policy().0;
     cancel.cancel();
     tracker.close();
     tracker.wait().await;
@@ -196,6 +231,145 @@ async fn scenario() {
         .reset_minimum
         .push(serde_json::from_str("\"dual\"").unwrap());
     assert!(rules.apply_access(update).is_ok());
+}
+
+// An upgraded relay can authenticate management while its original exit
+// cannot advertise v3. Reproduce the saved 2.8.0 defaults before repairing
+// the exact graph. No user bytes may reach the exit during discovery.
+async fn control_only_relay(
+    rules: &SiteRules,
+    proxy: SocketAddr,
+    exit: u16,
+    tasks: &TaskTracker,
+    cancel: &CancellationToken,
+) {
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let stop = cancel.clone();
+    let copies = tasks.clone();
+    tasks.spawn(async move {
+        loop {
+            let incoming = tokio::select! {
+                () = stop.cancelled() => break,
+                result = old.accept() => result,
+            };
+            let (mut client, _) = incoming.unwrap();
+            let stop = stop.clone();
+            copies.spawn(async move {
+                tokio::select! {
+                    () = stop.cancelled() => (),
+                    () = async {
+                        let mut prefix = [0; 4];
+                        if client.read_exact(&mut prefix).await.is_err() || prefix == proxy_core::secure_transport::MAGIC {
+                            return;
+                        }
+                        let mut server = TcpStream::connect(("127.0.0.1", exit)).await.unwrap();
+                        server.write_all(&prefix).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    } => (),
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = Arc::new(NodeStore::new(dir.path().join("nodes.json")));
+    let relay = Arc::new(RelayManager::new(nodes.clone(), dir.path()));
+    relay.set_config(proxy_core::relay::RelayConfig {
+        enabled: true,
+        targets: vec![proxy_core::relay::UpstreamTarget::node(
+            old_addr.to_string(),
+        )],
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tasks.spawn(run_server_with_listener(
+        listener,
+        ServerConfig {
+            nodes,
+            relay,
+            ..Default::default()
+        },
+        cancel.clone(),
+        None,
+    ));
+    let mut graph: Graph = serde_json::from_value(json!({
+        "id":"compat", "name":"Home", "connect_timeout_ms":3000,
+        "chain":[{"node_id":"relay","host":"127.0.0.1","port":port}]
+    }))
+    .unwrap();
+    let mut edit: GraphEdit = serde_json::from_value(json!({
+        "expected_generation": rules.access_policy().0, "make_default":true,
+        "policy":{"id":"compat","quality_failover":true,"wire":"auto","min_wire":"v3"}
+    }))
+    .unwrap();
+    rules.save_graph(graph.clone(), edit).unwrap();
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = echo.local_addr().unwrap();
+    for port in [address.port(), address.port(), 53] {
+        let Decision::Graph(session) = rules.decide("127.0.0.1", port) else {
+            panic!("default graph")
+        };
+        assert!(matches!(
+            rules.access_graph(&session, "127.0.0.1", port).await,
+            Some(Err(AccessError::Minimum))
+        ));
+    }
+    let view = rules.access_status();
+    for service in [Class::Tcp, Class::Dns] {
+        let status = view
+            .selections
+            .iter()
+            .find(|s| s.graph_id.as_ref() == Some(&graph.id) && s.service == service)
+            .unwrap();
+        assert_eq!(status.selected, None);
+        let pin = &status.candidates[0];
+        assert!(pin.service_unavailable);
+        assert_eq!(pin.control_wire, Some(WireProtocol::V3));
+        assert_eq!(pin.v3_supported, None);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), echo.accept())
+            .await
+            .is_err()
+    );
+    edit = serde_json::from_value(json!({
+        "expected_generation": view.generation, "previous":graph,
+        "policy":{"id":"compat","quality_failover":true,"wire":"auto",
+        "min_wire":"legacy","legacy_baseline":[0]}
+    }))
+    .unwrap();
+    graph.name = "Repaired".into();
+    rules.save_graph(graph.clone(), edit).unwrap();
+    let mut stream = connect(proxy, address).await;
+    let (mut peer, _) = echo.accept().await.unwrap();
+    exchange(&mut stream, &mut peer, b"first and only payload").await;
+    let current = rules.access_status();
+    let pin = &current
+        .selections
+        .iter()
+        .find(|s| s.graph_id.as_ref() == Some(&graph.id) && s.service == Class::Dns)
+        .unwrap()
+        .candidates[0];
+    assert_eq!(pin.control_wire, Some(WireProtocol::V3));
+    assert_eq!(pin.wire, Some(WireProtocol::Legacy));
+    assert!(!pin.service_unavailable);
+    assert_eq!(current.locked_nodes, view.locked_nodes);
+    let activity = rules.activity();
+    let flow = &activity
+        .iter()
+        .find(|g| g.graph_id == graph.id)
+        .unwrap()
+        .flows[0];
+    assert_eq!(
+        (flow.active_legacy, flow.active_v3, flow.routes_60s),
+        (1, 0, 1)
+    );
+    drop((stream, peer));
+    rules.set_default(None).unwrap();
+    rules
+        .delete_reviewed_graph(graph, current.generation)
+        .unwrap();
 }
 
 async fn stalled_http(

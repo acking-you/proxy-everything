@@ -164,7 +164,7 @@ pub struct HttpProxierProvider {
 }
 
 impl ForwarderProvider for HttpProxierProvider {
-    type Item = TcpForwardImpl;
+    type Item = TcpForwardImpl<super::HttpClientReader>;
 
     fn try_new(header: HeaderContext) -> super::Result<Self>
     where
@@ -215,6 +215,7 @@ impl ForwarderProvider for HttpProxierProvider {
             msg_key,
             mut meter,
             observation,
+            session,
         } = self.get_server_stream(&mut context).await?;
         // Legacy headers are prepended below and pass through the copy observer.
         // CONNECT itself is local proxy negotiation, not a payload.
@@ -235,7 +236,6 @@ impl ForwarderProvider for HttpProxierProvider {
         let (server_reader, server_writer) = split_and_wrap(server_stream);
 
         Ok(TcpForwardImpl {
-            initial_request,
             context: ForwardContext {
                 need_proxy,
                 host: self.host,
@@ -243,9 +243,10 @@ impl ForwarderProvider for HttpProxierProvider {
                 http_request: !self.has_ssl,
                 msg_key,
                 observation,
+                session,
                 meter,
             },
-            client_reader,
+            client_reader: client_reader.prepend(initial_request),
             client_writer,
             server_reader,
             server_writer,
@@ -302,6 +303,7 @@ impl HttpProxierProvider {
                     need_proxy: false,
                     msg_key: None,
                     observation: None,
+                    session: None,
                     meter: None,
                 });
             }
@@ -371,6 +373,7 @@ impl HttpProxierProvider {
                     need_proxy: true,
                     msg_key: None,
                     observation: None,
+                    session: None,
                     meter: super::usage::meter(
                         context.usage,
                         &upstream_proxy.host,
@@ -425,6 +428,7 @@ impl HttpProxierProvider {
                         need_proxy: false,
                         msg_key: None,
                         observation: None,
+                        session: None,
                         meter: None,
                     },
                 }

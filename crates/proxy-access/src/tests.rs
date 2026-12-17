@@ -502,6 +502,7 @@ async fn a_sibling_upgrade_retires_cached_offers_and_queued_legacy_checks() {
 #[tokio::test]
 async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_budget() {
     use proxy_core::codec::{AsyncReader, AsyncWriter};
+    use proxy_core::control::access::{Offer, Role, Service};
     use proxy_core::control::{
         CONTROL_HOST, ControlCodec, ControlOp, ControlResponse, ControlResult,
     };
@@ -523,56 +524,79 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
         }}
     }))
     .unwrap();
-    let old_peer = || async {
-        let mut stalled = None;
-        let mut headers = Vec::new();
-        for _ in 0..3 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut magic = [0; 4];
-            stream.read_exact(&mut magic).await.unwrap();
-            if magic == MAGIC {
-                assert!(stalled.replace(stream).is_none());
-                continue;
-            }
-            let size = stream.read_u32().await.unwrap();
-            assert_eq!(
-                u32::from_be_bytes(magic),
-                proxy_core::protocol::get_check_sum(size)
-            );
-            assert!(size <= 1024);
-            let mut bytes = vec![0; size as usize];
-            stream.read_exact(&mut bytes).await.unwrap();
-            let header: proxy_core::ProxyHeader = serde_json::from_slice(
-                proxy_core::crypto::configured_cryption()
-                    .unwrap()
-                    .decrypt_with_tag(&mut bytes)
-                    .unwrap(),
-            )
-            .unwrap();
-            if header.host == CONTROL_HOST {
-                let (r, w) = stream.into_split();
-                let mut codec = ControlCodec::new(
-                    AsyncReader::new(r),
-                    AsyncWriter::new(w),
-                    header.key.as_deref(),
+    let old_peer = |advertise| {
+        let listener = &listener;
+        let endpoint = &endpoint;
+        async move {
+            let mut stalled = None;
+            let mut headers = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut magic = [0; 4];
+                stream.read_exact(&mut magic).await.unwrap();
+                if magic == MAGIC {
+                    assert!(stalled.replace(stream).is_none());
+                    continue;
+                }
+                let size = stream.read_u32().await.unwrap();
+                assert_eq!(
+                    u32::from_be_bytes(magic),
+                    proxy_core::protocol::get_check_sum(size)
+                );
+                assert!(size <= 1024);
+                let mut bytes = vec![0; size as usize];
+                stream.read_exact(&mut bytes).await.unwrap();
+                let header: proxy_core::ProxyHeader = serde_json::from_slice(
+                    proxy_core::crypto::configured_cryption()
+                        .unwrap()
+                        .decrypt_with_tag(&mut bytes)
+                        .unwrap(),
                 )
                 .unwrap();
-                let ping = codec.read_request().await.unwrap().unwrap();
-                assert!(matches!(ping.op, ControlOp::Ping));
-                assert!(ping.token.is_none());
-                codec
-                    .write_response(&ControlResponse {
-                        ok: true,
-                        error: None,
-                        result: Some(ControlResult::Pong),
-                    })
-                    .await
+                if header.host == CONTROL_HOST {
+                    let (r, w) = stream.into_split();
+                    let mut codec = ControlCodec::new(
+                        AsyncReader::new(r),
+                        AsyncWriter::new(w),
+                        header.key.as_deref(),
+                    )
                     .unwrap();
+                    let (ping, query) = codec.read_access_request().await.unwrap().unwrap();
+                    assert!(matches!(ping.op, ControlOp::Ping));
+                    assert!(ping.token.is_none());
+                    if advertise {
+                        let offer = Offer {
+                            carrier: endpoint.carrier,
+                            port: endpoint.port.try_into().unwrap(),
+                            wire: WireProtocol::Legacy,
+                            services: vec![Service::Control, Service::Tcp],
+                            features: Vec::new(),
+                        };
+                        codec
+                            .write_pong(&query.unwrap().answer(
+                                Stamp::random(),
+                                Role::Exit,
+                                vec![offer],
+                                None,
+                            ))
+                            .await
+                            .unwrap();
+                    } else {
+                        codec
+                            .write_response(&ControlResponse {
+                                ok: true,
+                                error: None,
+                                result: Some(ControlResult::Pong),
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
+                headers.push(header.host.to_string());
             }
-            headers.push(header.host.to_string());
+            assert!(stalled.is_some());
+            assert_eq!(headers, [CONTROL_HOST, "site.example"]);
         }
-        assert!(stalled.is_some());
-        assert_eq!(headers, [CONTROL_HOST, "site.example"]);
     };
     let dial = || async {
         rules
@@ -589,19 +613,60 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
     for limit in [4, 1] {
         profile.policy.max_concurrency = limit;
         rules.reset_checks(limit);
+        let manual = limit == 1;
+        if manual {
+            let up = update.policy.upstream.as_mut().unwrap();
+            up.pinned_endpoint = Some(1);
+            assert!(rules.apply_access(&profile, update.clone()).is_err());
+            let up = update.policy.upstream.as_mut().unwrap();
+            let mut alternative = endpoint.clone();
+            alternative.carrier = proxy_core::upstream::Carrier::Quic;
+            up.endpoints.insert(0, alternative);
+            up.legacy_baseline = vec![1];
+            up.allow_advertised_ports = true;
+        }
         update.expected_generation = rules.apply_access(&profile, update.clone()).unwrap();
+        if manual {
+            // Simulate a manual switch before the second write reaches disk.
+            let other = &update.policy.upstream.as_ref().unwrap().endpoints[0];
+            assert!(matches!(
+                rules
+                    .access_upstream(ProbeMode::Native, other, "site.example", 443, Class::Tcp)
+                    .await,
+                Some(Err(AccessError::Minimum))
+            ));
+            assert!(matches!(
+                rules
+                    .management_client(ProbeMode::Native, other, "test")
+                    .await,
+                Some(Err(AccessError::Minimum))
+            ));
+        }
         let (selected, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(dial(), old_peer())
+            tokio::join!(dial(), old_peer(manual))
         })
         .await
         .unwrap();
         assert_eq!(selected.unwrap().wire, WireProtocol::Legacy);
+        let view = rules.access_status(&profile, |_| true);
+        for selection in view
+            .selections
+            .iter()
+            .filter(|s| matches!(s.service, Class::Tcp | Class::Dns))
+        {
+            let [pin] = selection.candidates.as_slice() else {
+                panic!("manual pin escaped")
+            };
+            assert_eq!(pin.hop.endpoint, endpoint);
+            // An ordinary legacy Pong, even after a v3 timeout, is inconclusive.
+            assert_eq!(pin.v3_supported, manual.then_some(false));
+        }
     }
 
     let up = update.policy.upstream.as_mut().unwrap();
     up.min_wire = WireProtocol::V3;
     up.legacy_baseline.clear();
-    rules.apply_access(&profile, update).unwrap();
+    update.expected_generation = rules.apply_access(&profile, update.clone()).unwrap();
     let strict_peer = async {
         let (mut v3, _) = listener.accept().await.unwrap();
         let mut magic = [0; 4];
@@ -636,6 +701,14 @@ async fn stalled_upgrade_keeps_only_an_explicit_old_baseline_within_the_dial_bud
         .unwrap();
     let (mut bare, _) = listener.accept().await.unwrap();
     assert_eq!(bare.read(&mut [0; 1]).await.unwrap(), 0);
+    update.policy.upstream.as_mut().unwrap().pinned_endpoint = None;
+    rules.apply_access(&profile, update).unwrap();
+    assert_eq!(
+        rules.access_status(&profile, |_| true).selections[0]
+            .candidates
+            .len(),
+        2
+    );
 }
 
 #[tokio::test(start_paused = true)]

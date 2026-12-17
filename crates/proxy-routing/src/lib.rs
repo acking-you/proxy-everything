@@ -37,6 +37,7 @@ pub const DEFAULT_RULE_LIMIT: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 // Allow space for graphs and older file metadata, plus escaped JSON for every
 // configured slot. Large profiles can grow by raising their own limit.
 const PROFILE_OVERHEAD: u64 = 4 * 1024 * 1024;
+const GRAPH_COMMIT: &str = "graph_commit_v1";
 
 fn profile_budget(limit: NonZeroU32) -> u64 {
     PROFILE_OVERHEAD + u64::from(limit.get()) * 4096
@@ -370,6 +371,29 @@ pub enum RulesError {
     Write { path: PathBuf, source: io::Error },
     #[snafu(transparent)]
     Invalid { source: InvalidRuleSet },
+    #[snafu(transparent)]
+    Access { source: access::PolicyError },
+}
+
+/// The graph editor reviewed both the original graph and the generation
+/// containing its transport choices. A missing previous graph means create.
+#[derive(Debug, Deserialize)]
+pub struct GraphEdit {
+    pub expected_generation: u64,
+    pub previous: Option<Graph>,
+    /// Keep a classic graph on its original path when only its order,
+    /// timeout or name changes. An existing policy may not be dropped.
+    pub policy: Option<access::GraphPolicy>,
+    #[serde(default)]
+    pub make_default: bool,
+    #[serde(default)]
+    pub resume: bool,
+}
+
+struct Binding {
+    generation: u64,
+    id: GraphId,
+    policy: Option<access::GraphPolicy>,
 }
 
 /// A profile's rules file and the snapshot that new connections match.
@@ -396,7 +420,16 @@ impl SiteRules {
     /// subsequent writes (including automatic promotions) to the session copy.
     pub fn open_snapshot(source: &Path, destination: &Path) -> Result<Self, RulesError> {
         let rules = read(source)?;
-        let access = access::Store::open(source, destination, rules.scheduler().max_concurrency)?;
+        let committed = rules
+            .extra
+            .get(GRAPH_COMMIT)
+            .and_then(serde_json::Value::as_str);
+        let access = access::Store::open_profile(
+            source,
+            destination,
+            rules.scheduler().max_concurrency,
+            committed,
+        )?;
         Ok(Self {
             path: destination.to_owned(),
             access,
@@ -454,13 +487,24 @@ impl SiteRules {
 
     pub fn set_graph(&self, graph: Graph, make_default: bool) -> Result<Arc<RuleSet>, RulesError> {
         self.edit(|config| {
-            if make_default {
-                config.default_graph = Some(graph.id.clone());
+            config.set_graph(graph, make_default);
+            Ok(())
+        })
+    }
+
+    pub fn save_graph(&self, graph: Graph, edit: GraphEdit) -> Result<Arc<RuleSet>, RulesError> {
+        let binding = Binding {
+            generation: edit.expected_generation,
+            id: graph.id.clone(),
+            policy: edit.policy,
+        };
+        self.edit_graph(Some(binding), |config| {
+            if config.graphs.iter().find(|g| g.id == graph.id) != edit.previous.as_ref() {
+                return Err(access::PolicyError::Conflict.into());
             }
-            if let Some(previous) = config.graphs.iter_mut().find(|g| g.id == graph.id) {
-                *previous = graph;
-            } else {
-                config.graphs.push(graph);
+            config.set_graph(graph, edit.make_default);
+            if edit.resume {
+                config.graphs_paused = false;
             }
             Ok(())
         })
@@ -505,22 +549,24 @@ impl SiteRules {
     }
 
     pub fn delete_graph(&self, id: &GraphId) -> Result<Arc<RuleSet>, RulesError> {
-        self.edit(|config| {
-            if config.default_graph.as_ref() == Some(id)
-                || config
-                    .rules
-                    .iter()
-                    .any(|r| matches!(&r.target, Target::Graph { graph_id } if graph_id == id))
-            {
-                return RouteInUseSnafu.fail();
+        self.edit(|config| config.delete_graph(id))
+    }
+
+    pub fn delete_reviewed_graph(
+        &self,
+        previous: Graph,
+        generation: u64,
+    ) -> Result<Arc<RuleSet>, RulesError> {
+        let binding = Binding {
+            id: previous.id.clone(),
+            generation,
+            policy: None,
+        };
+        self.edit_graph(Some(binding), |config| {
+            if !config.graphs.contains(&previous) {
+                return Err(access::PolicyError::Conflict.into());
             }
-            let index = config
-                .graphs
-                .iter()
-                .position(|g| &g.id == id)
-                .ok_or(InvalidRuleSet::UnknownGraph)?;
-            config.graphs.remove(index);
-            Ok(())
+            Ok(config.delete_graph(&previous.id)?)
         })
     }
 
@@ -539,6 +585,14 @@ impl SiteRules {
         &self,
         change: impl FnOnce(&mut RuleSet) -> Result<(), InvalidRuleSet>,
     ) -> Result<Arc<RuleSet>, RulesError> {
+        self.edit_graph(None, |rules| Ok(change(rules)?))
+    }
+
+    fn edit_graph(
+        &self,
+        binding: Option<Binding>,
+        change: impl FnOnce(&mut RuleSet) -> Result<(), RulesError>,
+    ) -> Result<Arc<RuleSet>, RulesError> {
         let _edit = self.edits.lock();
         let previous = self.current.load_full();
         let mut rules = (*previous.config).clone();
@@ -553,14 +607,57 @@ impl SiteRules {
         {
             rules.graphs_paused = false;
         }
-        if rules == *previous.config {
+        if binding.is_none() && rules == *previous.config {
             return Ok(previous.config.clone());
         }
         rules.validate()?;
+        let staged = match binding {
+            Some(b) => self
+                .access
+                .prepare_graph(&rules, &b.id, b.generation, b.policy)?,
+            None => None,
+        };
+        if let Some(edit) = &staged {
+            rules.extra.insert(GRAPH_COMMIT.into(), edit.token().into());
+        }
         write(&self.path, &rules)?;
+        if let Some(edit) = staged {
+            edit.commit();
+        }
         let rules = Arc::new(rules);
         self.publish(rules.clone(), &previous);
         Ok(rules)
+    }
+}
+
+impl RuleSet {
+    fn set_graph(&mut self, graph: Graph, make_default: bool) {
+        if make_default {
+            self.default_graph = Some(graph.id.clone());
+        }
+        if let Some(previous) = self.graphs.iter_mut().find(|g| g.id == graph.id) {
+            *previous = graph;
+        } else {
+            self.graphs.push(graph);
+        }
+    }
+
+    fn delete_graph(&mut self, id: &GraphId) -> Result<(), InvalidRuleSet> {
+        if self.default_graph.as_ref() == Some(id)
+            || self
+                .rules
+                .iter()
+                .any(|r| matches!(&r.target, Target::Graph { graph_id } if graph_id == id))
+        {
+            return RouteInUseSnafu.fail();
+        }
+        let index = self
+            .graphs
+            .iter()
+            .position(|g| &g.id == id)
+            .ok_or(InvalidRuleSet::UnknownGraph)?;
+        self.graphs.remove(index);
+        Ok(())
     }
 }
 

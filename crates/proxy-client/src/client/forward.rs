@@ -13,6 +13,8 @@ use tokio::io::{ReadHalf, WriteHalf};
 use super::{Forwarder, ProxySnafu, Result, get_uri};
 
 pub type TcpAsyncReader<T = ReadHalf<ProxyStream>> = AsyncReader<T>;
+pub type HttpClientReader =
+    TcpAsyncReader<tokio::io::Chain<std::io::Cursor<Vec<u8>>, ReadHalf<ProxyStream>>>;
 pub type TcpAsyncWriter<T = WriteHalf<ProxyStream>> = AsyncWriter<T>;
 
 pub struct ForwardContext {
@@ -20,15 +22,15 @@ pub struct ForwardContext {
     pub(super) port: u16,
     pub(super) need_proxy: bool,
     pub(super) observation: Option<proxy_routing::access::ObservationGuard>,
+    pub(super) session: Option<proxy_routing::access::UpstreamSession>,
     pub(super) http_request: bool,
     pub(super) meter: Option<Meter>,
     pub(super) msg_key: Option<Cow<'static, str>>,
 }
 
-pub struct TcpForwardImpl {
+pub struct TcpForwardImpl<R = TcpAsyncReader> {
     pub(super) context: ForwardContext,
-    pub(super) initial_request: Vec<u8>,
-    pub(super) client_reader: TcpAsyncReader,
+    pub(super) client_reader: R,
     pub(super) client_writer: TcpAsyncWriter,
     pub(super) server_reader: TcpAsyncReader,
     pub(super) server_writer: TcpAsyncWriter,
@@ -48,7 +50,7 @@ pub fn split_and_wrap(stream: impl Into<ProxyStream>) -> (TcpAsyncReader, TcpAsy
     (AsyncReader::new(r), AsyncWriter::new(w))
 }
 
-impl Forwarder for TcpForwardImpl {
+impl<R: MyAsyncReadExt + Send + Unpin> Forwarder for TcpForwardImpl<R> {
     #[tracing::instrument(skip_all, fields(
         host = %self.context.host,
         port = self.context.port,
@@ -57,19 +59,18 @@ impl Forwarder for TcpForwardImpl {
     async fn forward(self) -> Result<()> {
         let TcpForwardImpl {
             context,
-            initial_request,
             client_reader,
             client_writer,
             server_reader,
             server_writer,
         } = self;
-        let client_reader = client_reader.prepend(initial_request);
         let ForwardContext {
             need_proxy,
             host,
             port,
             msg_key,
             observation,
+            session: _session,
             http_request,
             meter,
         } = context;

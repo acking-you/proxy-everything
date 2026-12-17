@@ -49,9 +49,23 @@ pub(super) struct Proof {
     pub advertised: Vec<UpstreamAddress>,
     pub management: Vec<UpstreamAddress>,
     pub(super) data: [Option<WireProtocol>; 3],
+    v3: [Option<bool>; 3],
 }
 
 impl Proof {
+    pub fn v3_supported(&self, class: Class) -> Option<bool> {
+        match class {
+            Class::Control => (self.control == Some(WireProtocol::V3)).then_some(true),
+            Class::Tcp | Class::Dns => self.v3[0],
+            Class::Udp => self.v3[1],
+            Class::Icmp => self.v3[2],
+        }
+    }
+
+    pub fn unavailable(&self, class: Class) -> bool {
+        self.refresh != 0 && self.wire(class).is_none()
+    }
+
     pub fn wire(&self, class: Class) -> Option<WireProtocol> {
         match class {
             Class::Control => self.control,
@@ -93,6 +107,7 @@ impl Proof {
             advertised: Vec::new(),
             management: Vec::new(),
             data: [None; 3],
+            v3: [None; 3],
         }
     }
 }
@@ -240,6 +255,7 @@ impl Candidate {
                     && source.validate(self, WireProtocol::V3, store, plan).await
                 {
                     proof.data[idx] = Some(WireProtocol::V3);
+                    proof.v3[idx] = Some(true);
                 }
             }
             return Ok(proof);
@@ -361,6 +377,11 @@ impl Candidate {
                             .is_some_and(|o| o.services.contains(&class.service()))
                 })
             };
+            // A relay initially advertises control only while its own worker
+            // verifies the exit. That is not evidence against either wire.
+            let v3 = supports(WireProtocol::V3);
+            let old = supports(WireProtocol::Legacy);
+            proof.v3[idx] = (v3 || old).then_some(v3);
             let baseline = old_verified || store.journal.requires_v3(self, Class::Control);
             let selected = if fixed.is_some() && reply.is_none() || supports(wire) {
                 Some(wire)
@@ -374,10 +395,10 @@ impl Candidate {
                     .unwrap_or(false)
             {
                 Some(wire)
-            } else if fixed.is_none()
+            } else if fixed != Some(WireProtocol::V3)
                 && self.legacy_allowed(store, class)
                 && baseline
-                && (supports(WireProtocol::Legacy)
+                && (old
                     || reply.as_ref().is_none_or(|r| {
                         r.role == Role::Relay
                             && r.offer(endpoint, WireProtocol::Legacy)
@@ -389,6 +410,9 @@ impl Candidate {
                 None
             };
             proof.data[idx] = selected;
+            if selected == Some(WireProtocol::V3) && fixed.is_none() {
+                proof.v3[idx] = Some(true);
+            }
         }
         if wire == WireProtocol::V3 && fixed.is_none() {
             store
