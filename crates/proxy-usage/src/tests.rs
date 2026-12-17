@@ -84,6 +84,15 @@ fn invalid_files_stay_intact_and_failed_checkpoints_retry_without_losing_bytes()
     assert!(!snapshot.save_failed);
     let row = &snapshot.days[0].nodes[0];
     assert_eq!((row.upload, row.download), (5, 10));
+    // Only the last committed name is authoritative, even if an abandoned
+    // temporary file contains a parseable checkpoint from the same day.
+    fs::copy(&path, folder.join(".tmp-checkpoint")).unwrap();
+    meter.record(3, 6);
+    history.flush().unwrap();
+    drop((history, meter));
+    let reopened = History::open(directory.path()).unwrap().snapshot();
+    let row = &reopened.days[0].nodes[0];
+    assert_eq!((row.upload, row.download), (8, 16));
 }
 
 #[test]

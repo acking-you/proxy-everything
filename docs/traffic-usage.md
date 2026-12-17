@@ -45,8 +45,11 @@ list, credentials, session keys or payloads.
 
 Normal transfers update memory. The listener checks for changes every 30
 seconds and flushes again after sessions drain. Only dates with new traffic
-are written. A forced exit may lose the
-most recent unflushed bytes. Atomic replacement preserves the previous file
+are written. On Unix, including Android, the writer syncs the temporary file
+before replacing the dated file, then syncs its parent directory. A directory
+sync failure is logged because the rename is already visible. Only the dated
+filename is read on restart. A forced exit may lose the most recent
+unflushed bytes. Atomic replacement preserves the previous file
 on write failure. A warning on the dashboard indicates that the writer will
 retry. An unreadable or malformed file is left intact and never blocks the
 proxy from starting. If recovery is needed, stop the listener, move the

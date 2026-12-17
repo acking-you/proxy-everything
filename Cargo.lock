@@ -3243,6 +3243,7 @@ version = "0.13.3"
 dependencies = [
  "dirs",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
