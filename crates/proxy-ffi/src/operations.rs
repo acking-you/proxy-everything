@@ -139,6 +139,8 @@ struct StartConfig {
     tun_bypass_processes: Vec<String>,
     reverse_geo: bool,
     secure_transport: bool,
+    #[serde(default)]
+    negotiate_upstream: bool,
     set_system_proxy: bool,
     allow_lan: bool,
     #[serde(default)]
@@ -416,7 +418,12 @@ fn execute(handle: *mut ProxyHandle, request: Request) -> Result<Value, String> 
                 // Once nothing above can refuse the request, and before the
                 // proxy can dial the node.
                 apply_start_endpoint_dns(endpoint_dns);
-                crate::handle::start_v8(handle, &ffi, config.local_only)
+                crate::handle::start_v8(
+                    handle,
+                    &ffi,
+                    config.local_only,
+                    config.negotiate_upstream && !config.secure_transport,
+                )
             }
             Request::SwitchUpstream {
                 server_host,

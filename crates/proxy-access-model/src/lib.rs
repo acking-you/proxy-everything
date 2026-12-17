@@ -128,6 +128,10 @@ pub struct Policy {
     pub version: u16,
     #[serde(default)]
     pub upstream: Option<UpstreamPolicy>,
+    /// Exact, locally approved catalogue nodes. Only the node bound to the
+    /// configured endpoint is active. A manual upstream keeps its own pins.
+    #[serde(default)]
+    pub auto_nodes: Vec<UpstreamPolicy>,
     #[serde(default)]
     pub graphs: Vec<GraphPolicy>,
     #[serde(default)]
@@ -139,6 +143,7 @@ impl Default for Policy {
         Self {
             version: 1,
             upstream: None,
+            auto_nodes: Vec::new(),
             graphs: Vec::new(),
             test_source: None,
         }
@@ -165,6 +170,7 @@ pub struct Apply {
 pub enum Reason {
     SavedOrder,
     HigherVersion,
+    PreferredQuic,
     AlternativeIsolated,
     AlternativeUnavailable,
     BindingChanged,

@@ -39,6 +39,7 @@ pub enum OpenError {
 
 const FILE_LIMIT: usize = 2 * 1024 * 1024;
 const FLOOR_LIMIT: usize = 4096;
+const MAX_AUTO_NODES: usize = 256;
 
 #[derive(Debug, Snafu)]
 pub enum PolicyError {
@@ -126,6 +127,7 @@ impl Saved {
         let policy = &self.policy;
         if policy.version != 1
             || policy.graphs.len() > MAX_GRAPHS
+            || policy.auto_nodes.len() > MAX_AUTO_NODES
             || policy.graphs.len() != self.bindings.len()
             || self.floors.len() > FLOOR_LIMIT
         {
@@ -134,8 +136,21 @@ impl Saved {
             }
             .fail();
         }
-        if let Some(up) = &policy.upstream {
+        let mut nodes = HashSet::new();
+        let mut sockets = HashSet::new();
+        for up in policy.upstream.iter().chain(&policy.auto_nodes) {
             let count = up.endpoints.len();
+            if !nodes.insert(&up.node_id)
+                || up
+                    .endpoints
+                    .iter()
+                    .any(|ep| !sockets.insert((normalized(ep), ep.port, ep.carrier)))
+            {
+                return InvalidSnafu {
+                    reason: "overlapping ordinary upstream identities or endpoints",
+                }
+                .fail();
+            }
             if !(1..=MAX_HOPS).contains(&count)
                 || !(100..=10_000).contains(&up.setup_budget_ms)
                 || up
@@ -158,19 +173,27 @@ impl Saved {
             let host = normalized(&up.endpoints[0]);
             if host.is_empty()
                 || host.len() > 253
-                || up.endpoints.iter().enumerate().any(|(i, e)| {
-                    normalized(e) != host
-                        || e.port == 0
-                        || up.endpoints[..i]
-                            .iter()
-                            .any(|old| old.port == e.port && old.carrier == e.carrier)
-                })
+                || up
+                    .endpoints
+                    .iter()
+                    .any(|e| normalized(e) != host || e.port == 0)
             {
                 return InvalidSnafu {
                     reason: "endpoints must be unique and share a host",
                 }
                 .fail();
             }
+        }
+        if policy.auto_nodes.iter().any(|up| {
+            up.mode != Mode::Auto
+                || up.wire != WireChoice::Auto
+                || up.allow_advertised_ports
+                || up.dedicated_key
+        }) {
+            return InvalidSnafu {
+                reason: "catalogue entries require auto wire and exact local endpoints",
+            }
+            .fail();
         }
         let mut ids = HashSet::new();
         for (graph, pins) in policy.graphs.iter().zip(&self.bindings) {
@@ -200,6 +223,7 @@ impl Saved {
             return Err(PolicyError::Conflict);
         }
         if update.policy.graphs.len() > MAX_GRAPHS
+            || update.policy.auto_nodes.len() > MAX_AUTO_NODES
             || update.reset_minimum.len() > MAX_GRAPHS * MAX_HOPS + 1
         {
             return InvalidSnafu {
@@ -279,18 +303,24 @@ impl Saved {
         // Removing adaptive access must not silently re-enable the legacy
         // process default on a previously upgraded identity.
         if configured == WireProtocol::Legacy {
-            if let Some(previous) = &self.policy.upstream
-                && let Some(first) = previous.endpoints.first()
-                && locked(&previous.node_id, first)
-                && !update.policy.upstream.as_ref().is_some_and(|up| {
-                    up.node_id == previous.node_id
-                        && up
-                            .endpoints
-                            .first()
-                            .is_some_and(|ep| normalized(ep) == normalized(first))
-                })
-            {
-                return Err(PolicyError::Minimum);
+            for previous in self.policy.upstream.iter().chain(&self.policy.auto_nodes) {
+                if let Some(first) = previous.endpoints.first()
+                    && locked(&previous.node_id, first)
+                    && !update
+                        .policy
+                        .upstream
+                        .iter()
+                        .chain(&update.policy.auto_nodes)
+                        .any(|up| {
+                            up.node_id == previous.node_id
+                                && up
+                                    .endpoints
+                                    .first()
+                                    .is_some_and(|ep| normalized(ep) == normalized(first))
+                        })
+                {
+                    return Err(PolicyError::Minimum);
+                }
             }
             for previous in &self.policy.graphs {
                 if !update.policy.graphs.iter().any(|g| g.id == previous.id)
@@ -357,7 +387,7 @@ impl Journal {
         let plan = saved
             .recover_graph(committed)
             .and_then(|()| saved.validate())
-            .and_then(|()| Plan::compile(&saved, limit))
+            .and_then(|()| Plan::compile(&saved, limit, false))
             .map_err(|e| OpenError::Read {
                 path: path.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
@@ -476,7 +506,11 @@ impl Store {
         let mut next = saved.clone();
         let resets = update.reset_minimum.clone();
         next.bind(update, config)?;
-        let mut plan = Plan::compile(&next, config.scheduler().max_concurrency)?;
+        let mut plan = Plan::compile(
+            &next,
+            config.scheduler().max_concurrency,
+            self.plan.load().auto_default,
+        )?;
         self.journal.persist(&next)?;
         *saved = next;
         plan.keep_unchanged(&self.plan.load(), &resets);

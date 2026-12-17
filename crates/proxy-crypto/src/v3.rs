@@ -15,6 +15,23 @@ const RECORD_LIMIT: usize = 16 * 1024;
 const TAG_LEN: usize = 16;
 const HELLO_LEN: usize = 40;
 
+/// The peer closed before sending any response salt. A truncated salt or
+/// record still reports its original error and must not be mistaken for this.
+#[derive(Debug)]
+pub struct NoResponse(io::Error);
+
+impl std::fmt::Display for NoResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "v3 stream closed before a response: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoResponse {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -320,8 +337,21 @@ impl<T: AsyncRead + Unpin> AsyncRead for SecureStream<T> {
             this.plaintext_position += n;
             Poll::Ready(Ok(()))
         })();
-        if matches!(result, Poll::Ready(Err(_))) {
+        if let Poll::Ready(Err(error)) = result {
             this.failed = true;
+            let kind = error.kind();
+            if this.response.as_ref().is_some_and(|r| r.position == 0)
+                && matches!(
+                    kind,
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                )
+            {
+                return Poll::Ready(Err(io::Error::new(kind, NoResponse(error))));
+            }
+            return Poll::Ready(Err(error));
         }
         result
     }
@@ -525,6 +555,16 @@ mod tests {
     }
     #[tokio::test]
     async fn tampering_truncation_reordering_and_duplicate_records_fail() {
+        for len in [0, 1, 31, 32, 33] {
+            let mut reader = connect_v3(&[0; 33][..len], &KEY, true).unwrap();
+            let err = reader.read_u8().await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(
+                err.get_ref().is_some_and(|e| e.is::<NoResponse>()),
+                len == 0
+            );
+            assert!(reader.read_u8().await.is_err());
+        }
         let bytes = wire(b"secret", true).await;
         let first_length = 4 + 6 + TAG_LEN;
         let mut corrupt = bytes.clone();

@@ -2,8 +2,9 @@
 
 V3 adds **zero proxy-handshake round trips** beyond the underlying TCP setup.
 The client sends its hello, encrypted destination header, and application data
-without waiting for the server. Legacy remains the default on the CLI and UI,
-and upgraded servers accept legacy clients unless explicitly configured otherwise.
+without waiting for the server. The separate read-only capability check on a
+cold automatic route can add latency. Upgraded servers accept legacy clients
+unless explicitly configured otherwise.
 The unused challenge-based transport was removed, including its wire selector.
 
 ## Wire contract
@@ -85,7 +86,8 @@ Keep the compatibility mode when an older server/relay remains in a path:
 | Client | Server/path | Outcome |
 | --- | --- | --- |
 | Old client | New default server | Original legacy wire format works |
-| New default client | Old server or relay | Original legacy wire format works |
+| Automatic client | Old server or relay | Encrypted legacy when the endpoint is approved and no v3 minimum applies |
+| Automatic client | Verified v3 path | v3 for each confirmed forwarding service |
 | New v3 client | All-v3-capable path | Encrypted with zero extra handshake RTT |
 | New v3 client | Old server or relay | Fails; never retries as legacy |
 | Old client | New server explicitly requiring v3 | Rejected intentionally |
@@ -99,9 +101,13 @@ accepted proxy sockets and relay hops to avoid small-write delays.
 
 1. Install native **0.4.33** or later on servers and relays, retaining the existing
    secret and default legacy acceptance during mixed-version operation.
-2. Leave **Low-latency encrypted transport (v3)** off for default compatibility.
-   Enable it explicitly when the whole path supports v3, or select
-   `PROXY_WIRE_PROTOCOL=v3` in a CLI process. `legacy` remains the default.
+2. With native 0.13.4 and app 2.8.2, leave **Require v3** off for automatic
+   selection. A normal CLI startup with no `PROXY_WIRE_PROTOCOL` also checks
+   the exact configured socket. A successful management Ping alone cannot
+   upgrade forwarding through a relay. Use **Require v3** or set
+   `PROXY_WIRE_PROTOCOL=v3` when legacy must be rejected. Explicit saved
+   policies and version floors remain in effect. Local-only runs and older
+   FFI entry points keep their original defaults.
 3. Optionally set `PROXY_REQUIRE_V3=1` on upgraded servers to reject legacy.
    This does not change server-originated control/discovery connections; select
    their wire version separately when migrating them.

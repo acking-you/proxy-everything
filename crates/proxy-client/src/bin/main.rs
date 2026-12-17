@@ -726,6 +726,12 @@ async fn main() -> Result<()> {
         .await??;
         tracing::info!(generation, "applied local access policy");
     }
+    if !cli.local_only
+        && std::env::var_os("PROXY_WIRE_PROTOCOL").is_none()
+        && let Some(rules) = &site_rules
+    {
+        rules.set_default_negotiation(true);
+    }
     let client_config = ClientRuntimeConfig {
         client: ClientConfig {
             enable_auto_proxy: effective_auto_proxy,

@@ -198,6 +198,7 @@ pub unsafe extern "C" fn proxy_start(
         handle,
         config,
         StartOptions {
+            negotiate_upstream: false,
             local_only: false,
             enable_udp: false,
             enable_tun: false,
@@ -244,6 +245,7 @@ pub unsafe extern "C" fn proxy_start_v2(
         handle,
         &legacy_config,
         StartOptions {
+            negotiate_upstream: false,
             local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: false,
@@ -296,6 +298,7 @@ pub unsafe extern "C" fn proxy_start_v3(
         handle,
         &legacy_config,
         StartOptions {
+            negotiate_upstream: false,
             local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
@@ -346,6 +349,7 @@ pub unsafe extern "C" fn proxy_start_v4(
         handle,
         &legacy_config,
         StartOptions {
+            negotiate_upstream: false,
             local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
@@ -396,6 +400,7 @@ pub unsafe extern "C" fn proxy_start_v5(
         handle,
         &legacy_config,
         StartOptions {
+            negotiate_upstream: false,
             local_only: false,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
@@ -426,7 +431,7 @@ pub unsafe extern "C" fn proxy_start_v7(
     else {
         return ProxyResult::InvalidParam;
     };
-    start_with_protocol(handle, &config.base, protocol, true, false)
+    start_with_protocol(handle, &config.base, protocol, true, false, false)
 }
 
 /// Start with an explicit TUN DNS policy. V1-V7 keep their historical Fake-IP behavior.
@@ -441,13 +446,14 @@ pub unsafe extern "C" fn proxy_start_v8(
     if handle.is_null() || config.is_null() {
         return ProxyResult::InvalidParam;
     }
-    start_v8(handle, unsafe { &*config }, false)
+    start_v8(handle, unsafe { &*config }, false, false)
 }
 
 pub(crate) fn start_v8(
     handle: *mut ProxyHandle,
     config: &ProxyConfigV8,
     local_only: bool,
+    negotiate_upstream: bool,
 ) -> ProxyResult {
     let Ok(protocol) =
         proxy_core::secure_transport::WireProtocol::from_version(config.base.wire_protocol)
@@ -463,6 +469,7 @@ pub(crate) fn start_v8(
         protocol,
         config.tun_fake_ip != 0,
         local_only,
+        negotiate_upstream,
     )
 }
 
@@ -525,6 +532,7 @@ fn start_with_protocol(
     protocol: proxy_core::secure_transport::WireProtocol,
     tun_fake_ip: bool,
     local_only: bool,
+    negotiate_upstream: bool,
 ) -> ProxyResult {
     let legacy_config = ProxyConfig {
         server_host: config.server_host,
@@ -546,6 +554,7 @@ fn start_with_protocol(
         handle,
         &legacy_config,
         StartOptions {
+            negotiate_upstream,
             local_only,
             enable_udp: config.enable_udp != 0,
             enable_tun: config.enable_tun != 0,
@@ -583,6 +592,7 @@ fn parse_process_names(value: *const c_char) -> Result<Vec<String>, ProxyResult>
 }
 
 struct StartOptions {
+    negotiate_upstream: bool,
     local_only: bool,
     enable_udp: bool,
     enable_tun: bool,
@@ -599,6 +609,7 @@ fn proxy_start_inner(
     options: StartOptions,
 ) -> ProxyResult {
     let StartOptions {
+        negotiate_upstream,
         local_only,
         enable_udp,
         enable_tun,
@@ -751,6 +762,9 @@ fn proxy_start_inner(
         reverse_geo,
         session_key.clone(),
     );
+    if let Some(rules) = &site_rules {
+        rules.set_default_negotiation(negotiate_upstream && !local_only);
+    }
 
     let dns_server = match handle.tun_dns_server.lock() {
         Ok(server) => *server,

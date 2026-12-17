@@ -74,6 +74,76 @@ fn observe(rules: &Arc<Store>, path: &Arc<Candidate>, target: u64) -> Observatio
 }
 
 #[tokio::test(start_paused = true)]
+async fn automatic_ties_prefer_quic_but_version_quality_and_explicit_order_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = open(&dir.path().join("rules.json"));
+    let mut graph = graph();
+    graph.chain.reverse();
+    let mut policy = update().policy.graphs.remove(0);
+    policy.min_wire = Some(WireProtocol::Legacy);
+    policy.legacy_baseline = vec![0, 1];
+    let group = Group::new(
+        Some(graph.id.clone()),
+        graph.chain.clone(),
+        None,
+        Some(&policy),
+    );
+    let paths = group.candidates.read().clone();
+    let choice = || {
+        let (order, reason) = group.order(&rules, &paths, Class::Tcp, rules.now());
+        (order[0], reason)
+    };
+    assert_eq!(choice(), (1, Reason::PreferredQuic));
+    group.selected(Class::Tcp, 0, Reason::FasterResponse, rules.now());
+    assert_eq!(choice(), (0, Reason::FasterResponse));
+    let mut legacy = verified(&rules, &paths[0]);
+    legacy.data.fill(Some(WireProtocol::Legacy));
+    paths[0].info.lock().proof = Some(Arc::new(legacy));
+    for target in [1, 2] {
+        ObservationGuard::reserve(
+            &rules,
+            &paths[0],
+            Class::Tcp,
+            WireProtocol::Legacy,
+            Some(target),
+            true,
+        )
+        .unwrap()
+        .unwrap()
+        .success(25);
+        advance(Duration::from_secs(2)).await;
+    }
+    assert_eq!(
+        paths[0].snapshot(Class::Tcp, rules.now()).quality.quality,
+        Quality::Healthy
+    );
+    verified(&rules, &paths[1]);
+    assert_eq!(choice(), (1, Reason::HigherVersion));
+    observe(&rules, &paths[1], 3).timeout(false);
+    advance(Duration::from_secs(1)).await;
+    observe(&rules, &paths[1], 4).timeout(false);
+    assert_eq!(
+        paths[1].snapshot(Class::Tcp, rules.now()).quality.quality,
+        Quality::Degraded
+    );
+    assert_eq!(choice().0, 0);
+
+    policy.tiers.clear();
+    let ordered = Group::new(
+        Some(graph.id.clone()),
+        graph.chain.clone(),
+        None,
+        Some(&policy),
+    );
+    let paths = ordered.candidates.read();
+    verified(&rules, &paths[1]);
+    assert_eq!(
+        ordered.order(&rules, &paths, Class::Tcp, rules.now()).0[0],
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn ping_and_late_success_cannot_rescue_an_isolated_graph_pin() {
     let dir = tempfile::tempdir().unwrap();
     let rules = open(&dir.path().join("rules.json"));
@@ -242,7 +312,7 @@ async fn response_optimization_needs_two_complete_windows_and_respects_identity(
 
 #[tokio::test(start_paused = true)]
 async fn graphs_sharing_a_link_wake_at_its_actual_report_deadline() {
-    let checks = checks::Checks::new(&Policy::default(), &[], 1);
+    let checks = checks::Checks::new(None, &[], 1);
     let mut first = Info::default();
     let mut second = Info::default();
     let slot = first.sampling_window(&checks, 7).unwrap();

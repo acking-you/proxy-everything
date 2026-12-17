@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use proxy_core::ProxyTransport;
 use proxy_core::control::ControlClient;
-use proxy_core::control::access::{Feature, Offer, Query, Reply, Role, Service, Stamp};
+use proxy_core::control::access::{
+    Feature, Offer, Query, RELAY_RECHECK_DELAYS, Reply, Role, Service, Stamp,
+};
 use proxy_core::quic::ConnectionRef;
 use proxy_core::relay::{ExternalProxyKind, RelayRoute, ResolvedTarget};
 use proxy_core::secure_transport::WireProtocol;
@@ -161,7 +163,16 @@ pub async fn verify(addr: &str) -> Option<Peer> {
     let mut client = ControlClient::discover_at(&endpoint, WireProtocol::V3, key)
         .await
         .ok()?;
-    let reply = client.access(Query::discover()).await.ok()??;
+    let mut reply = client.access(Query::discover()).await.ok()??;
+    // Keep a pending inner relay from costing a maintenance interval per
+    // hop. Follow-ups reuse this authenticated stream inside the worker's timeout.
+    for wait in RELAY_RECHECK_DELAYS {
+        if !reply.relay_pending(&endpoint) {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        reply = client.access(Query::discover()).await.ok()??;
+    }
     Peer::from_reply(&endpoint, &reply, start)
 }
 

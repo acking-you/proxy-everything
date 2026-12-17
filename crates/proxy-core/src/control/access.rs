@@ -2,6 +2,7 @@
 //! Keep public ControlRequest/ControlResponse literals and old codecs intact.
 use std::borrow::Cow;
 use std::num::NonZeroU16;
+use std::time::Duration;
 
 pub use proxy_path_quality::Downlink;
 pub use proxy_wire::Service;
@@ -22,6 +23,14 @@ const DISCOVERY_FRAME: usize = 8192;
 const REQUEST_LIMIT: usize = 512;
 const REPLY_LIMIT: usize = 4096;
 const VERSION: u16 = 1;
+
+/// Space discovery retries across a cold downstream check. Each caller
+/// bounds the entire exchange, including these waits, by its own deadline.
+pub const RELAY_RECHECK_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(450),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
@@ -171,6 +180,18 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// A cold relay publishes its own control plane before its worker has
+    /// verified the exits. Offers on another socket do not cover this one.
+    pub fn relay_pending(&self, endpoint: &UpstreamAddress) -> bool {
+        self.role == Role::Relay
+            && self
+                .offer(endpoint, WireProtocol::V3)
+                .is_some_and(|offer| offer.services == [Service::Control])
+            && self
+                .offer(endpoint, WireProtocol::Legacy)
+                .is_none_or(|offer| offer.services == [Service::Control])
+    }
+
     pub fn offer(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> Option<&Offer> {
         self.offers
             .as_ref()?
@@ -570,6 +591,34 @@ impl ControlClient {
             .await
             .context(TransportSnafu)?;
         Self::from_stream(stream, header.key.as_deref(), limit)
+    }
+
+    /// Distinguish a listener closing an unread discovery request from a
+    /// partial or invalid reply. V3 may have received salt or ciphertext
+    /// without delivering any plaintext to the frame reader yet.
+    pub fn closed_without_response(&self, wire: WireProtocol, error: &ControlError) -> bool {
+        use std::io::ErrorKind;
+
+        let ControlError::Protocol {
+            source: crate::ProxyError::ProtocolIo { source, .. },
+        } = error
+        else {
+            return matches!(error, ControlError::AccessClosed);
+        };
+        match wire {
+            WireProtocol::V3 => source
+                .get_ref()
+                .is_some_and(|e| e.is::<proxy_crypto::v3::NoResponse>()),
+            WireProtocol::Legacy => {
+                !self.codec.reader.frame_started()
+                    && matches!(
+                        source.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    )
+            }
+        }
     }
 
     /// A plain Pong from an old peer returns None, never a negative offer.

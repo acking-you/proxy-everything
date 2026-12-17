@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use proxy_core::config::{DEFAULT_SECRET_KEY, runtime};
-use proxy_core::control::access::{Feature, Query, Reply, Role, Service, Stamp};
+use proxy_core::control::access::{
+    Feature, Query, RELAY_RECHECK_DELAYS, Reply, Role, Service, Stamp,
+};
 use proxy_core::control::{ControlClient, ControlError, ControlResult};
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
@@ -136,6 +138,7 @@ async fn ping(
     wire: WireProtocol,
     hints: bool,
     deadline: Instant,
+    previous: Option<Stamp>,
     authorize: impl Fn() -> Result<(), AccessError>,
 ) -> Result<(Option<Reply>, Option<u16>), AccessError> {
     let connect = || async {
@@ -144,8 +147,15 @@ async fn ping(
             .await
             .map_err(|source| AccessError::Control { source })
     };
+    let failed = |client: &ControlClient, source| AccessError::Control {
+        source: if client.closed_without_response(wire, &source) {
+            ControlError::AccessClosed
+        } else {
+            source
+        },
+    };
     let mut client = connect().await?;
-    let reply = match client.access(Query::discover()).await {
+    let mut reply = match client.access(Query::discover()).await {
         Ok(reply) => reply,
         Err(ControlError::AccessClosed) => {
             // Some historical parsers close on an unfamiliar field. Verify
@@ -154,14 +164,49 @@ async fn ping(
             let response = client
                 .ping(None)
                 .await
-                .map_err(|source| AccessError::Control { source })?;
+                .map_err(|source| failed(&client, source))?;
             if !response.ok || !matches!(response.result, Some(ControlResult::Pong)) {
                 return Err(AccessError::Identity);
             }
             None
         }
-        Err(source) => return Err(AccessError::Control { source }),
+        Err(source) => return Err(failed(&client, source)),
     };
+    // A burst of cold requests shares this authenticated stream through
+    // the candidate lock. Recheck only on a new relay revision and leave
+    // time for the actual setup. A timed-out stream is never reused.
+    if wire == WireProtocol::V3
+        && reply
+            .as_ref()
+            .is_some_and(|r| Some(r.revision) != previous && r.relay_pending(endpoint))
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let until = Instant::now() + (left - left / 8).min(Duration::from_millis(1500));
+        for wait in RELAY_RECHECK_DELAYS {
+            if until.saturating_duration_since(Instant::now()) <= wait {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            authorize()?;
+            match timeout_at(until, client.access(Query::discover())).await {
+                Ok(Ok(Some(updated))) => {
+                    let pending = updated.relay_pending(endpoint);
+                    reply = Some(updated);
+                    if !pending {
+                        break;
+                    }
+                }
+                Ok(Err(source)) => {
+                    let error = AccessError::Control { source };
+                    if error.hard() {
+                        return Err(error);
+                    }
+                    break;
+                }
+                Ok(Ok(None)) | Err(_) => break,
+            }
+        }
+    }
     let hint = if hints && reply.is_none() {
         // This optional hint cannot consume the whole discovery deadline.
         let budget = deadline.saturating_duration_since(Instant::now()) / 2;
@@ -199,6 +244,17 @@ impl Candidate {
             || (group.dedicated
                 && wire == WireProtocol::V3
                 && runtime::with_secret_key(|key, _| key != DEFAULT_SECRET_KEY.as_bytes()))
+    }
+
+    // Ordinary connections already had an encrypted data path before
+    // discovery was enabled by default. Keep only that exact configured
+    // socket. No graph, explicit profile or sibling inherits this permission.
+    fn has_data_baseline(&self, plan: &Plan, group: &Group) -> bool {
+        group.id.is_none()
+            && plan.uses_default_upstream()
+            && group.initial.first() == Some(&self.hop)
+            && self.strategy.baseline
+            && !self.info.lock().hard_failure
     }
 
     pub(super) fn legacy_allowed(&self, store: &Store, class: Class) -> bool {
@@ -274,6 +330,7 @@ impl Candidate {
 
         let left = check.deadline.saturating_duration_since(Instant::now());
         let probe_deadline = check.deadline - left / 8;
+        let previous = self.info.lock().proof.as_ref().and_then(|p| p.revision);
         let request = |wire| async move {
             let limit = if legacy
                 && fixed.is_none()
@@ -292,6 +349,7 @@ impl Candidate {
                     wire,
                     group.advertise && self.trust_ports(group, wire),
                     limit,
+                    previous,
                     || self.authorize_probe(store, plan, Class::Control, wire),
                 ),
             )
@@ -333,6 +391,20 @@ impl Candidate {
                     (Err(error), _) if error.hard() => return Err(error),
                     (Err(_), Ok((r, h))) => (WireProtocol::Legacy, r, h, true),
                     (Err(_), Err(e)) if e.hard() => return Err(e),
+                    (
+                        Err(AccessError::Control {
+                            source: ControlError::AccessClosed,
+                        }),
+                        Err(AccessError::Control {
+                            source: ControlError::AccessClosed,
+                        }),
+                    ) if self.has_data_baseline(plan, group) => {
+                        // Neither probe produced a reply. Grant no control
+                        // version, address or v3 capability. verify() applies
+                        // all per-service floors before publishing this result.
+                        proof.data = [Some(WireProtocol::Legacy); 3];
+                        return Ok(proof);
+                    }
                     (Err(e), Err(_)) => return Err(e),
                 }
             }
@@ -346,7 +418,15 @@ impl Candidate {
             proof.revision = Some(body.revision);
             let ttl = u64::from(body.ttl_s).min(300) * 1000;
             proof.expires = now + ttl;
-            proof.refresh = now + ttl * rand::random_range(80..=90) / 100;
+            // Revisit a cold snapshot promptly even without a scheduler.
+            // Stable unverified exits then resume the relay's normal TTL.
+            if wire == WireProtocol::V3
+                && previous != Some(body.revision)
+                && body.relay_pending(endpoint)
+            {
+                proof.expires = proof.expires.min(store.now() + 2_000);
+            }
+            proof.refresh = now + (proof.expires - now) * rand::random_range(80..=90) / 100;
             if let Some(offer) = body.offer(endpoint, wire) {
                 if !offer.services.contains(&Service::Control) {
                     proof.control = None;

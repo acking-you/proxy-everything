@@ -9,13 +9,13 @@ use proxy_core::control::ControlError;
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::session::NativeSession;
 use proxy_core::transport::TransportError;
-use proxy_core::upstream::{UpstreamAddress, UpstreamIo};
+use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
 use proxy_path_quality::Quality;
 use smallvec::SmallVec;
 use snafu::Snafu;
 use tokio::time::{Instant, timeout_at};
 
-use super::discovery::Check;
+use super::discovery::{Check, Proof};
 use super::{
     Candidate, Class, GraphId, GraphRoute, Group, Hop, ObservationGuard, Outcome, Plan,
     PolicyError, ProbeMode, Reason, Store, UpstreamSession, WireChoice,
@@ -176,6 +176,44 @@ impl Candidate {
         }
     }
 
+    /// An optional check cannot consume the whole budget or disqualify
+    /// a backup just because its shorter discovery deadline expired.
+    async fn offers_upgrade(
+        &self,
+        store: &Arc<Store>,
+        plan: &Plan,
+        group: &Group,
+        class: Class,
+        deadline: Instant,
+    ) -> Result<bool, AccessError> {
+        let now = store.now();
+        {
+            let info = self.info.lock();
+            if let Some(proof) = info.proof.as_ref().filter(|p| p.expires > now) {
+                if proof.wire(class) != Some(WireProtocol::V3) {
+                    return Ok(false);
+                }
+            } else if info.upgrade_retry > now {
+                return Ok(false);
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let check = Check::for_dial(ProbeMode::Native, left / 2, true);
+        match self.verify(store, plan, group, check).await {
+            Ok(proof) => Ok(proof.wire(class) == Some(WireProtocol::V3)
+                && self.rank(store, class, store.now(), true).priority < Priority::Degraded),
+            Err(error @ (AccessError::Stale | AccessError::Policy { .. })) => Err(error),
+            Err(error) if error.hard() => {
+                self.failed(&error, store.now());
+                Err(error)
+            }
+            Err(_) => {
+                self.info.lock().upgrade_retry = store.now() + 10_000;
+                Ok(false)
+            }
+        }
+    }
+
     pub(super) fn failed(&self, error: &AccessError, now: u64) {
         if matches!(
             error,
@@ -241,9 +279,43 @@ impl Group {
                 ranks[i].identity_failure || !rejected.contains(&&paths[i].hop.node_id)
             });
         }
+        // The catalogue lists TCP first. On an automatic tier that is
+        // neither a quality measurement nor a request to pin TCP. Retain a
+        // working incumbent until evidence justifies changing it.
+        let prefer_quic =
+            |i: usize| self.failover && paths[i].hop.endpoint.carrier == Carrier::Quic;
+        // A tier can contain unrelated nodes. A transport tie-breaker
+        // belongs to the node that supplied both sockets.
+        let position = |i: usize| {
+            if !prefer_quic(i) {
+                return i;
+            }
+            let path = &paths[i];
+            paths[..i]
+                .iter()
+                .position(|p| p.tier == path.tier && p.hop.node_id == path.hop.node_id)
+                .unwrap_or(i)
+        };
         order.sort_unstable_by_key(|&i| {
             let prefer = current.is_some_and(|(n, _)| n == i);
-            (paths[i].tier, ranks[i].priority, !ranks[i].v3, !prefer, i)
+            let rank = ranks[i];
+            // A newly verified v3 path does not yet have traffic samples.
+            // Let it upgrade a healthy legacy path, but never resurrect a
+            // degraded one ahead of an available alternative.
+            let band = match rank.priority {
+                Priority::Unknown => Priority::Healthy,
+                other => other,
+            };
+            (
+                paths[i].tier,
+                band,
+                !rank.v3,
+                rank.priority,
+                !prefer,
+                position(i),
+                !prefer_quic(i),
+                i,
+            )
         });
         let Some(&first) = order.first() else {
             return (order, Reason::NoCandidate);
@@ -257,6 +329,7 @@ impl Group {
                 Some(_) if !order.contains(&old) => Reason::AlternativeUnavailable,
                 Some(rank) if rank.priority == Priority::Degraded => Reason::AlternativeDegraded,
                 Some(rank) if !rank.v3 && ranks[first].v3 => Reason::HigherVersion,
+                Some(_) if prefer_quic(first) && !prefer_quic(old) => Reason::PreferredQuic,
                 _ => Reason::SavedOrder,
             }
         };
@@ -356,7 +429,7 @@ impl Store {
         endpoint: &UpstreamAddress,
         class: Class,
     ) -> Option<AccessError> {
-        let up = plan.policy.upstream.as_ref()?;
+        let up = plan.upstream.as_ref()?;
         let index = up.endpoints.iter().position(|ep| ep == endpoint)?;
         let first = plan.ordinary.as_ref()?.candidates.read();
         let anchor = first.first()?;
@@ -380,7 +453,7 @@ impl Store {
     ) -> Option<Result<Selected, AccessError>> {
         let plan = self.current();
         let group = plan.ordinary.as_ref()?;
-        let up = plan.policy.upstream.as_ref()?;
+        let up = plan.upstream.as_ref()?;
         if class == Class::Control {
             return Some(Err(AccessError::Identity));
         }
@@ -426,7 +499,8 @@ impl Store {
     }
 
     pub fn has_access_upstream(&self) -> bool {
-        self.plan.load().ordinary.is_some()
+        let plan = self.plan.load();
+        plan.auto_default || plan.ordinary.is_some() || !plan.policy.auto_nodes.is_empty()
     }
 }
 
@@ -439,7 +513,7 @@ impl Store {
         begin: impl Fn(usize) -> Option<Finish>,
     ) -> Result<Selected, AccessError> {
         let now = self.now();
-        let (paths, order, reason) = {
+        let (paths, mut order, mut reason) = {
             let paths = group.candidates.read();
             let (order, reason) = group.order(self, &paths, request.class, now);
             (Arc::clone(&paths), order, reason)
@@ -461,7 +535,10 @@ impl Store {
         let mut current_tier = None;
         let mut deadline = Instant::now();
         let mut rejected = SmallVec::<_, { super::MAX_HOPS }>::new();
-        for (pos, &index) in order.iter().enumerate() {
+        let mut next = 0;
+        while let Some(&index) = order.get(next) {
+            let pos = next;
+            next += 1;
             let path = &paths[index];
             if rejected.contains(&&path.hop.node_id) || !path.available(self.now()) {
                 continue;
@@ -484,12 +561,48 @@ impl Store {
                 share = share.min(Duration::from_millis(1500));
             }
             let check = Check::for_dial(request.mode, share, has_alternative);
-            let result = timeout_at(
-                start + share,
-                self.dial(plan, group, path, &request, start + share, check),
-            )
-            .await
-            .unwrap_or(Err(AccessError::Deadline));
+            let proof = path.verify(self, plan, group, check).await;
+            // Version discovery precedes the first application header. A
+            // different node or tier never participates in this comparison.
+            if group.failover
+                && request.mode == ProbeMode::Native
+                && path.strategy.choice == Some(WireChoice::Auto)
+                && proof
+                    .as_ref()
+                    .is_ok_and(|p| p.wire(request.class) == Some(WireProtocol::Legacy))
+                && let Some(peer) = order.get(next).map(|&i| &paths[i])
+                && peer.tier == path.tier
+                && peer.hop.node_id == path.hop.node_id
+                && peer.canonical_host == path.canonical_host
+            {
+                match peer
+                    .offers_upgrade(self, plan, group, request.class, start + share)
+                    .await
+                {
+                    Ok(true) => {
+                        order.swap(pos, next);
+                        next = pos;
+                        reason = Reason::HigherVersion;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) if error.hard() => {
+                        rejected.push(&path.hop.node_id);
+                        last = error;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let result = match proof {
+                Ok(proof) => timeout_at(
+                    start + share,
+                    self.dial(plan, group, path, &request, start + share, &proof),
+                )
+                .await
+                .unwrap_or(Err(AccessError::Deadline)),
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(connected) => {
                     tracing::info!(
@@ -549,9 +662,8 @@ impl Store {
         path: &Arc<Candidate>,
         request: &Request<'_>,
         deadline: Instant,
-        check: Check,
+        proof: &Proof,
     ) -> Result<Selected, AccessError> {
-        let proof = path.verify(self, plan, group, check).await?;
         let class = request.class;
         let wire = proof.wire(class).ok_or(AccessError::Minimum)?;
         if wire == WireProtocol::V3 && path.strategy.choice == Some(WireChoice::Auto) {
