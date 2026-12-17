@@ -3,7 +3,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use proxy_core::config::{DEFAULT_SECRET_KEY, runtime};
-use proxy_core::control::access::{Feature, Query, Reply, Role, Service, Stamp};
+use proxy_core::control::access::{
+    Feature, Query, RELAY_RECHECK_DELAYS, Reply, Role, Service, Stamp,
+};
 use proxy_core::control::{ControlClient, ControlError, ControlResult};
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
@@ -172,9 +174,8 @@ async fn ping(
             .is_some_and(|r| Some(r.revision) != previous && r.relay_pending(endpoint))
     {
         let left = deadline.saturating_duration_since(Instant::now());
-        let until = Instant::now() + (left - left / 8).min(Duration::from_millis(900));
-        for delay in [100, 300] {
-            let wait = Duration::from_millis(delay);
+        let until = Instant::now() + (left - left / 8).min(Duration::from_millis(1500));
+        for wait in RELAY_RECHECK_DELAYS {
             if until.saturating_duration_since(Instant::now()) <= wait {
                 break;
             }

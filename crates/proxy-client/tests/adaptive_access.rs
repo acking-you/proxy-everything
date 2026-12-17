@@ -396,7 +396,23 @@ async fn cold_relay(exit: u16, tasks: &TaskTracker, cancel: &CancellationToken) 
         let dir = tempfile::tempdir().unwrap();
         let inner = tempfile::tempdir().unwrap();
         let downstream = if strict {
-            start_relay(exit, inner.path(), None, tasks, cancel).await
+            // Bind the exit now, but hold the first reply past the inner
+            // relay's initial recheck. Both cold hops need fresh evidence.
+            let late = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = late.local_addr().unwrap().port();
+            let stop = cancel.clone();
+            tasks.spawn(async move {
+                let state = tempfile::tempdir().unwrap();
+                let nodes = Arc::new(NodeStore::new(state.path().join("nodes.json")));
+                let config = ServerConfig {
+                    relay: Arc::new(RelayManager::new(nodes.clone(), state.path())),
+                    nodes,
+                    ..Default::default()
+                };
+                tokio::time::sleep(Duration::from_millis(230)).await;
+                run_server_with_listener(late, config, stop, None).await;
+            });
+            start_relay(port, inner.path(), None, tasks, cancel).await
         } else {
             exit
         };

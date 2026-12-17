@@ -2,6 +2,7 @@
 //! Keep public ControlRequest/ControlResponse literals and old codecs intact.
 use std::borrow::Cow;
 use std::num::NonZeroU16;
+use std::time::Duration;
 
 pub use proxy_path_quality::Downlink;
 pub use proxy_wire::Service;
@@ -22,6 +23,14 @@ const DISCOVERY_FRAME: usize = 8192;
 const REQUEST_LIMIT: usize = 512;
 const REPLY_LIMIT: usize = 4096;
 const VERSION: u16 = 1;
+
+/// Space discovery retries across a cold downstream check. Each caller
+/// bounds the entire exchange, including these waits, by its own deadline.
+pub const RELAY_RECHECK_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(450),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "String")]
