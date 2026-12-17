@@ -159,6 +159,7 @@ impl ForwarderProvider for SocksProxierProvider {
                     need_proxy,
                     msg_key,
                     observation,
+                    session,
                     meter,
                 } = match proxy_context.connect(host.as_str(), port).await {
                     Ok(connection) => connection,
@@ -177,13 +178,13 @@ impl ForwarderProvider for SocksProxierProvider {
                 let (client_reader, client_writer) = split_and_wrap(proxy_context.stream);
                 let (server_reader, server_writer) = split_and_wrap(server_stream);
                 Ok(SocksForwarder::Tcp(TcpForwardImpl {
-                    initial_request: Vec::new(),
                     context: ForwardContext {
                         host,
                         port,
                         need_proxy,
                         msg_key,
                         observation,
+                        session,
                         http_request: false,
                         meter,
                     },

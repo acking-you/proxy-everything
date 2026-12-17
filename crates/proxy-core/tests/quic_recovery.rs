@@ -96,10 +96,12 @@ async fn scenario() {
         cancel.clone(),
     ));
     let mut original = quic::connect("127.0.0.1", relay_port).await.unwrap();
+    let link = original.connection_ref();
     let old_server = connections_rx.recv().await.unwrap();
     original.write_u8(1).await.unwrap();
     assert_eq!(original.read_u8().await.unwrap(), 1);
     assert_eq!(received_rx.recv().await, Some(1));
+    assert!(!link.ack_delayed());
 
     // Exhaust stream credit without sending application data. Admission must
     // wake even when open_bi is pending on the old connection's stream limit.
@@ -130,6 +132,13 @@ async fn scenario() {
     // Start waiters after the stall begins so isolation fits inside their
     // original 10-second deadline, without restarting that deadline on retry.
     tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !link.ack_delayed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("route verification should be requested before hard isolation");
     let mut concurrent = JoinSet::new();
     for _ in 0..16 {
         concurrent.spawn(async move { quic::connect("127.0.0.1", relay_port).await.unwrap() });
@@ -142,6 +151,8 @@ async fn scenario() {
     );
     let mut replacement = concurrent.join_next().await.unwrap().unwrap();
     assert_ne!(replacement.connection_id(), original.connection_id());
+    assert!(!link.ack_delayed());
+    assert!(!replacement.connection_ref().ack_delayed());
     assert!(started.elapsed() < Duration::from_secs(20));
     println!("isolated connection replaced after {:?}", started.elapsed());
     let new_server = connections_rx.recv().await.unwrap();

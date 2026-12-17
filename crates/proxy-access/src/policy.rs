@@ -18,6 +18,9 @@ use super::{
     WireChoice,
 };
 
+mod graph;
+pub use graph::GraphWrite;
+
 #[derive(Debug, Snafu)]
 pub enum OpenError {
     #[snafu(display("Could not read access policy from {}", path.display()))]
@@ -112,6 +115,8 @@ pub(super) struct Saved {
     pub bindings: Vec<Vec<Hop>>,
     #[serde(default)]
     floors: Floors,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_graph: Option<graph::Pending>,
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -133,6 +138,9 @@ impl Saved {
             let count = up.endpoints.len();
             if !(1..=MAX_HOPS).contains(&count)
                 || !(100..=10_000).contains(&up.setup_budget_ms)
+                || up
+                    .pinned_endpoint
+                    .is_some_and(|i| up.mode != Mode::Auto || i >= count)
                 || (up.mode == Mode::Fixed
                     && (count != 1 || up.allow_advertised_ports || up.wire == WireChoice::Auto))
                 || !valid_baseline(
@@ -318,10 +326,15 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub fn open(path: &Path, destination: &Path, limit: usize) -> Result<(Self, Plan), OpenError> {
+    pub fn open(
+        path: &Path,
+        destination: &Path,
+        limit: usize,
+        committed: Option<&str>,
+    ) -> Result<(Self, Plan), OpenError> {
         use std::io::Read;
         let path = path.with_extension("access.json");
-        let saved: Saved = match std::fs::File::open(&path) {
+        let mut saved: Saved = match std::fs::File::open(&path) {
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(FILE_LIMIT as u64 + 1)
@@ -342,7 +355,8 @@ impl Journal {
             Err(source) => return Err(OpenError::Read { path, source }),
         };
         let plan = saved
-            .validate()
+            .recover_graph(committed)
+            .and_then(|()| saved.validate())
             .and_then(|()| Plan::compile(&saved, limit))
             .map_err(|e| OpenError::Read {
                 path: path.clone(),
@@ -377,19 +391,22 @@ impl Journal {
     }
 
     fn persist(&self, next: &Saved) -> Result<(), PolicyError> {
+        self.write(next, next.floors.len())?;
+        self.floors.store(Arc::new(next.floors.clone()));
+        Ok(())
+    }
+
+    fn write(&self, next: &impl Serialize, floor_count: usize) -> Result<(), PolicyError> {
         let bytes = serde_json::to_vec_pretty(next).map_err(|source| PolicyError::Storage {
             source: source.into(),
         })?;
-        if bytes.len() > FILE_LIMIT || next.floors.len() > FLOOR_LIMIT {
+        if bytes.len() > FILE_LIMIT || floor_count > FLOOR_LIMIT {
             return InvalidSnafu {
                 reason: "access profile too large",
             }
             .fail();
         }
-        proxy_state::replace(&self.path, &bytes)
-            .map_err(|source| PolicyError::Storage { source })?;
-        self.floors.store(Arc::new(next.floors.clone()));
-        Ok(())
+        proxy_state::replace(&self.path, &bytes).map_err(|source| PolicyError::Storage { source })
     }
 }
 

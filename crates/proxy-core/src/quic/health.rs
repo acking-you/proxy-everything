@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_LEN: usize = 6;
+const ACK_RECHECK_AFTER: Duration = Duration::from_secs(2);
 const ACK_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -52,6 +53,7 @@ pub(super) struct Health {
     pub isolated: CancellationToken,
     pub released: CancellationToken,
     pub faulted: AtomicBool,
+    ack_delayed: AtomicBool,
     side: Side,
     local_addr: Option<SocketAddr>,
     started: Instant,
@@ -183,8 +185,8 @@ impl Progress {
         }
     }
 
-    fn stalled(&self, now: Instant, stats: &ConnectionStats) -> bool {
-        let budget = ACK_STALL_TIMEOUT.max(stats.path.rtt.saturating_mul(8));
+    fn ack_overdue(&self, now: Instant, minimum: Duration) -> bool {
+        let budget = minimum.max(self.previous.path.rtt.saturating_mul(8));
         self.awaiting_ack
             .is_some_and(|since| now.duration_since(since) >= budget)
     }
@@ -218,6 +220,7 @@ impl Health {
             isolated: CancellationToken::new(),
             released: CancellationToken::new(),
             faulted: AtomicBool::new(false),
+            ack_delayed: AtomicBool::new(false),
             side,
             local_addr,
             started: now,
@@ -239,6 +242,16 @@ impl Health {
             return None;
         }
         self.progress.lock().window.report(now, path, stats)
+    }
+
+    pub(super) fn ack_delayed(&self, connection: &Connection) -> bool {
+        // Healthy dials need neither monitor nor Quinn locks. A completed
+        // check can deliver an ACK before the next one-second sample.
+        if !self.ack_delayed.load(Ordering::Relaxed) || self.isolated.is_cancelled() {
+            return false;
+        }
+        let previous = self.progress.lock().previous.frame_rx.acks;
+        connection.stats().frame_rx.acks == previous
     }
 
     async fn monitor(self: Arc<Self>, connection: Connection) {
@@ -277,8 +290,10 @@ impl Health {
                                         connection_id = self.id, congested, ?sample, "QUIC send quality changed");
                                 }
                             }
+                        } else {
+                            self.ack_delayed.store(progress.ack_overdue(now, ACK_RECHECK_AFTER), Ordering::Relaxed);
                         }
-                        progress.stalled(now, &stats)
+                        progress.ack_overdue(now, ACK_STALL_TIMEOUT)
                     };
                     if self.side == Side::Client && stalled && !self.isolated.is_cancelled() {
                         // Publish faulted before waking waiters parked on `isolated`.
@@ -463,14 +478,17 @@ mod tests {
         let mut progress = Progress::new(start, stats);
         stats.frame_tx.immediate_ack += 1;
         progress.observe(start, stats);
+        assert!(!progress.ack_overdue(start + SAMPLE_INTERVAL, ACK_RECHECK_AFTER));
+        assert!(progress.ack_overdue(start + ACK_RECHECK_AFTER, ACK_RECHECK_AFTER));
+        assert!(!progress.ack_overdue(start + ACK_RECHECK_AFTER, ACK_STALL_TIMEOUT));
         let deadline = start + ACK_STALL_TIMEOUT;
         stats.frame_tx.stream += 8;
         stats.udp_rx.datagrams += 20;
         progress.observe(deadline, stats);
-        assert!(progress.stalled(deadline, &stats));
+        assert!(progress.ack_overdue(deadline, ACK_STALL_TIMEOUT));
         stats.frame_rx.acks += 1;
         progress.observe(deadline, stats);
-        assert!(!progress.stalled(deadline, &stats));
+        assert!(!progress.ack_overdue(deadline, ACK_RECHECK_AFTER));
     }
 
     #[test]
@@ -481,15 +499,15 @@ mod tests {
         stats.frame_tx.acks += 100;
         stats.frame_rx.stream += 100;
         progress.observe(start, stats);
-        assert!(!progress.stalled(start + ACK_STALL_TIMEOUT * 2, &stats));
+        assert!(!progress.ack_overdue(start + ACK_STALL_TIMEOUT * 2, ACK_RECHECK_AFTER));
         stats.frame_tx.ping += 1;
         progress.observe(start, stats);
         stats.frame_rx.acks += 1;
         progress.observe(start + Duration::from_secs(1), stats);
-        assert!(!progress.stalled(start + ACK_STALL_TIMEOUT * 2, &stats));
+        assert!(!progress.ack_overdue(start + ACK_STALL_TIMEOUT * 2, ACK_RECHECK_AFTER));
         stats.path.rtt = Duration::from_secs(2);
         stats.frame_tx.stream += 1;
         progress.observe(start + ACK_STALL_TIMEOUT, stats);
-        assert!(!progress.stalled(start + ACK_STALL_TIMEOUT * 2, &stats));
+        assert!(!progress.ack_overdue(start + ACK_STALL_TIMEOUT * 2, ACK_RECHECK_AFTER));
     }
 }

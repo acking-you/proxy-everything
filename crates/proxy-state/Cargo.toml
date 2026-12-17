@@ -8,3 +8,6 @@ repository.workspace = true
 [dependencies]
 dirs.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+tracing.workspace = true

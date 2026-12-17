@@ -218,6 +218,7 @@ impl ProxyContext<'_> {
                 need_proxy: false,
                 msg_key: None,
                 observation: None,
+                session: None,
                 meter: None,
             })),
             Decision::Node(hop) => connect_pinned(host, port, &hop, self.usage).await.map(Some),
@@ -248,7 +249,7 @@ impl ProxyContext<'_> {
                         Ok(Ok(mut connection)) => {
                             connection.observation =
                                 rules.observe_fixed(&attempt, host, port, &connection.stream);
-                            attempt.finish(Outcome::Reachable);
+                            attempt.connected(connection.native_wire());
                             return Ok(Some(connection));
                         }
                         Ok(Err(error)) => {
@@ -298,6 +299,7 @@ impl ProxyContext<'_> {
                 need_proxy: false,
                 msg_key: None,
                 observation: None,
+                session: None,
                 meter: None,
             });
         }

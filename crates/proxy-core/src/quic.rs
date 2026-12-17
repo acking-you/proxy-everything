@@ -375,6 +375,14 @@ impl ConnectionRef {
         self.id
     }
 
+    /// A hint for the route verifier. A delayed ACK alone must not
+    /// evict this connection or fail any stream on it.
+    pub fn ack_delayed(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.health.ack_delayed(&shared.connection))
+    }
+
     pub fn downlink(&self) -> Option<proxy_path_quality::Downlink> {
         let shared = self.shared.upgrade()?;
         shared.health.downlink(&shared.connection)

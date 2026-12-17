@@ -23,7 +23,8 @@ pub fn default_state_dir() -> PathBuf {
     })
 }
 
-/// Leave the previous file intact if writing or syncing its replacement fails.
+/// Leave the previous file intact on any error before the atomic rename.
+/// On Unix, also request persistence of the new directory entry.
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace_with(path, |file| file.write_all(bytes))
 }
@@ -42,5 +43,12 @@ pub fn replace_with(
     write(file.as_file_mut())?;
     file.as_file().sync_all()?;
     file.persist(path).map_err(|e| e.error)?;
+    // Syncing the temporary inode alone can leave the old name in place
+    // after a restart. A successful rename is already visible to readers,
+    // so returning an error here would split the disk and in-memory states.
+    #[cfg(unix)]
+    if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+        tracing::warn!(%error, "state file replaced but directory sync failed");
+    }
     Ok(())
 }

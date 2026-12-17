@@ -3,7 +3,7 @@ use std::borrow::Cow;
 
 use proxy_core::ProxyTransport;
 use proxy_core::relay::ExternalProxyTarget;
-use proxy_core::secure_transport::ProxyStream;
+use proxy_core::secure_transport::{ProxyStream, WireProtocol};
 use proxy_core::session::NativeSession;
 #[cfg(feature = "auto-proxy")]
 use proxy_core::util::error_report;
@@ -25,6 +25,7 @@ pub struct ServerConnection {
     /// Optional session encryption key.
     pub msg_key: Option<Cow<'static, str>>,
     pub(super) observation: Option<proxy_routing::access::ObservationGuard>,
+    pub(super) session: Option<proxy_routing::access::UpstreamSession>,
     pub(super) meter: Option<proxy_usage::Meter>,
 }
 
@@ -95,6 +96,7 @@ pub(super) async fn resolve_with_usage(
             need_proxy: false,
             msg_key: None,
             observation: None,
+            session: None,
             meter: None,
         });
     }
@@ -121,6 +123,7 @@ pub(super) async fn resolve_with_usage(
             need_proxy: true,
             msg_key: None,
             observation: None,
+            session: None,
             meter: super::usage::meter(usage, &upstream_proxy.host, upstream_proxy.port),
         });
     }
@@ -147,6 +150,7 @@ pub(super) async fn resolve_with_usage(
                     need_proxy: false,
                     msg_key: None,
                     observation: None,
+                    session: None,
                     meter: None,
                 });
             }
@@ -156,6 +160,7 @@ pub(super) async fn resolve_with_usage(
                     need_proxy: false,
                     msg_key: None,
                     observation: None,
+                    session: None,
                     meter: None,
                 });
             }
@@ -387,7 +392,11 @@ pub(super) async fn connect_ordinary(
     if let Some(selected) = adaptive(rules, node, node_port, host, port, class).await? {
         return Ok(ServerConnection::selected(selected, usage));
     }
-    connect_native(host, port, node, node_port, usage).await
+    let mut connection = connect_native(host, port, node, node_port, usage).await?;
+    if let Some(rules) = rules {
+        connection.session = rules.fixed_session(node, node_port, connection.native_wire());
+    }
+    Ok(connection)
 }
 
 pub(super) async fn connect_native(
@@ -433,6 +442,14 @@ impl From<NativeSession> for ServerConnection {
 }
 
 impl ServerConnection {
+    pub(super) fn native_wire(&self) -> WireProtocol {
+        if self.stream.is_secure() {
+            WireProtocol::V3
+        } else {
+            WireProtocol::Legacy
+        }
+    }
+
     pub(super) fn selected(
         chosen: proxy_routing::access::Selected,
         usage: super::usage::HistoryRef<'_>,
@@ -443,6 +460,7 @@ impl ServerConnection {
             msg_key: chosen.legacy_key,
             need_proxy: true,
             observation: chosen.observation,
+            session: chosen.session,
             meter: usage.map(|h| h.meter(hop.endpoint, Some(hop.node_id))),
         }
     }
@@ -454,6 +472,7 @@ impl ServerConnection {
             need_proxy: true,
             msg_key,
             observation: None,
+            session: None,
             meter,
         }
     }

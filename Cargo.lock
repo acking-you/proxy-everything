@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "galaxy-geometry"
-version = "0.13.2"
+version = "0.13.3"
 
 [[package]]
 name = "generator"
@@ -2906,7 +2906,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-access"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "arc-swap",
  "futures",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-access-model"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "proxy-path-quality",
  "proxy-route-policy",
@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-client"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-controller"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-controller-client"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "proxy-access-model",
  "proxy-http-client",
@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-core"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-crypto"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "futures",
  "ring",
@@ -3090,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ffi"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-http-client"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "reqwest",
  "rustls",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-metrics"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "parking_lot",
  "serde",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-nodes"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "parking_lot",
  "proxy-state",
@@ -3145,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-path-quality"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "schemars",
  "serde",
@@ -3153,7 +3153,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-relay"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "parking_lot",
  "rand 0.10.3",
@@ -3165,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-relay-access"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "proxy-core",
  "tokio",
@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-route-policy"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "idna",
  "percent-encoding",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-routing"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "arc-swap",
  "futures",
@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-server"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3239,19 +3239,20 @@ dependencies = [
 
 [[package]]
 name = "proxy-state"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "dirs",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
 name = "proxy-timing-wheel"
-version = "0.13.2"
+version = "0.13.3"
 
 [[package]]
 name = "proxy-tui"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "chrono",
  "clap",
@@ -3266,7 +3267,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-ui-services"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3291,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-updater"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3309,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-usage"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -3325,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "proxy-wire"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "percent-encoding",
  "schemars",

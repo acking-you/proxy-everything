@@ -12,9 +12,16 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::{AccessError, Candidate, Class, Group, Plan, ProbeMode, Store, WireChoice};
 
 #[derive(Clone, Copy)]
+enum Cache {
+    Use,
+    IfResponsive,
+    Refresh,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Check {
-    pub mode: ProbeMode,
-    pub force: bool,
+    mode: ProbeMode,
+    cache: Cache,
     deadline: Instant,
 }
 
@@ -22,17 +29,21 @@ impl Check {
     pub(super) fn new(mode: ProbeMode, force: bool) -> Self {
         Self {
             mode,
-            force,
+            cache: if force { Cache::Refresh } else { Cache::Use },
             deadline: Instant::now() + Duration::from_secs(3),
         }
     }
 
-    pub(super) fn for_dial(mode: ProbeMode, share: Duration) -> Self {
+    pub(super) fn for_dial(mode: ProbeMode, share: Duration, has_alternative: bool) -> Self {
         // Keep time for the actual session, including UDP readiness. A stalled
         // v3 check must not consume the whole share of an approved old peer.
         Self {
             mode,
-            force: false,
+            cache: if has_alternative && mode == ProbeMode::Native {
+                Cache::IfResponsive
+            } else {
+                Cache::Use
+            },
             deadline: Instant::now() + (share - share / 5).min(Duration::from_secs(3)),
         }
     }
@@ -49,9 +60,23 @@ pub(super) struct Proof {
     pub advertised: Vec<UpstreamAddress>,
     pub management: Vec<UpstreamAddress>,
     pub(super) data: [Option<WireProtocol>; 3],
+    v3: [Option<bool>; 3],
 }
 
 impl Proof {
+    pub fn v3_supported(&self, class: Class) -> Option<bool> {
+        match class {
+            Class::Control => (self.control == Some(WireProtocol::V3)).then_some(true),
+            Class::Tcp | Class::Dns => self.v3[0],
+            Class::Udp => self.v3[1],
+            Class::Icmp => self.v3[2],
+        }
+    }
+
+    pub fn unavailable(&self, class: Class) -> bool {
+        self.refresh != 0 && self.wire(class).is_none()
+    }
+
     pub fn wire(&self, class: Class) -> Option<WireProtocol> {
         match class {
             Class::Control => self.control,
@@ -93,6 +118,7 @@ impl Proof {
             advertised: Vec::new(),
             management: Vec::new(),
             data: [None; 3],
+            v3: [None; 3],
         }
     }
 }
@@ -240,6 +266,7 @@ impl Candidate {
                     && source.validate(self, WireProtocol::V3, store, plan).await
                 {
                     proof.data[idx] = Some(WireProtocol::V3);
+                    proof.v3[idx] = Some(true);
                 }
             }
             return Ok(proof);
@@ -361,6 +388,11 @@ impl Candidate {
                             .is_some_and(|o| o.services.contains(&class.service()))
                 })
             };
+            // A relay initially advertises control only while its own worker
+            // verifies the exit. That is not evidence against either wire.
+            let v3 = supports(WireProtocol::V3);
+            let old = supports(WireProtocol::Legacy);
+            proof.v3[idx] = (v3 || old).then_some(v3);
             let baseline = old_verified || store.journal.requires_v3(self, Class::Control);
             let selected = if fixed.is_some() && reply.is_none() || supports(wire) {
                 Some(wire)
@@ -374,10 +406,10 @@ impl Candidate {
                     .unwrap_or(false)
             {
                 Some(wire)
-            } else if fixed.is_none()
+            } else if fixed != Some(WireProtocol::V3)
                 && self.legacy_allowed(store, class)
                 && baseline
-                && (supports(WireProtocol::Legacy)
+                && (old
                     || reply.as_ref().is_none_or(|r| {
                         r.role == Role::Relay
                             && r.offer(endpoint, WireProtocol::Legacy)
@@ -389,6 +421,9 @@ impl Candidate {
                 None
             };
             proof.data[idx] = selected;
+            if selected == Some(WireProtocol::V3) && fixed.is_none() {
+                proof.v3[idx] = Some(true);
+            }
         }
         if wire == WireProtocol::V3 && fixed.is_none() {
             store
@@ -408,20 +443,25 @@ impl Candidate {
     ) -> Result<Arc<Proof>, AccessError> {
         let Check {
             mode,
-            force,
+            cache,
             deadline,
         } = check;
+        let force = matches!(cache, Cache::Refresh);
         if !store.valid(plan) {
             return Err(AccessError::Stale);
         }
-        let before = {
+        let (before, refresh) = {
             let info = self.info.lock();
-            // A slow proactive refresh must not serialize new streams behind
-            // a network round trip while a usable proof is still current.
-            if !force && let Some(proof) = info.cached(mode, store.now()) {
+            // QUIC can open a stream locally while packets are being lost.
+            // Revalidate that link within its share of the setup deadline.
+            // Healthy cached dials need not wait behind background checks.
+            let refresh = force
+                || (matches!(cache, Cache::IfResponsive)
+                    && info.link.as_ref().is_some_and(|link| link.ack_delayed()));
+            if !refresh && let Some(proof) = info.cached(mode, store.now()) {
                 return Ok(proof);
             }
-            info.checked_ms
+            (info.checked_ms, refresh)
         };
         // Waiting on another caller is not a failed network check.
         let _permit = timeout_at(deadline, self.checking.lock())
@@ -446,7 +486,7 @@ impl Candidate {
                     AccessError::Unavailable
                 });
             }
-            if (!force || before != info.checked_ms)
+            if (!refresh || before != info.checked_ms)
                 && let Some(proof) = info.cached(mode, now)
             {
                 return Ok(proof);

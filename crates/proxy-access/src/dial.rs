@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use proxy_core::ProxyError;
 use proxy_core::control::ControlError;
-use proxy_core::secure_transport::WireProtocol;
+use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
 use proxy_core::session::NativeSession;
 use proxy_core::transport::TransportError;
 use proxy_core::upstream::{UpstreamAddress, UpstreamIo};
@@ -17,19 +17,22 @@ use tokio::time::{Instant, timeout_at};
 
 use super::discovery::Check;
 use super::{
-    Candidate, Class, GraphRoute, Group, Hop, ObservationGuard, Outcome, Plan, PolicyError,
-    ProbeMode, Reason, Store, WireChoice,
+    Candidate, Class, GraphId, GraphRoute, Group, Hop, ObservationGuard, Outcome, Plan,
+    PolicyError, ProbeMode, Reason, Store, UpstreamSession, WireChoice,
 };
 
 #[derive(Debug, Snafu)]
 pub enum AccessError {
-    #[snafu(display("Configured adaptive paths are unavailable"))]
+    #[snafu(display("No eligible route (unreachable, cooling down or awaiting verification)"))]
     Unavailable,
     #[snafu(display("Access verification or setup timed out"))]
     Deadline,
     #[snafu(display("Server identity or authorization could not be verified"))]
     Identity,
-    #[snafu(display("No compatible access version for this service"))]
+    #[snafu(display(
+        "No verified forwarding version matches the saved route. A control Ping alone does not \
+         confirm forwarding support."
+    ))]
     Minimum,
     #[snafu(display("The bound route changed during access selection"))]
     Stale,
@@ -109,6 +112,7 @@ pub struct Selected {
     pub stream: proxy_core::secure_transport::ProxyStream,
     pub legacy_key: Option<std::borrow::Cow<'static, str>>,
     pub observation: Option<ObservationGuard>,
+    pub session: Option<UpstreamSession>,
 }
 
 pub(super) struct Choice {
@@ -149,7 +153,7 @@ impl Candidate {
         let priority = if self.advertised_until.load(Ordering::Acquire) <= now
             || info.unavailable_until > now
             || class == Class::Udp && info.udp_retry > now
-            || proof.is_some_and(|p| p.refresh != 0) && wire.is_none()
+            || proof.is_some_and(|p| p.unavailable(class))
             || wire == Some(WireProtocol::Legacy) && !self.legacy_allowed(store, class)
         {
             Priority::Unavailable
@@ -314,6 +318,26 @@ impl Group {
     }
 }
 
+fn exhausted(paths: &[Arc<Candidate>], class: Class, now: u64) -> AccessError {
+    let mut incompatible = false;
+    for path in paths {
+        let info = path.info.lock();
+        if info.hard_failure {
+            return AccessError::Identity;
+        }
+        incompatible |= info.unavailable_until <= now
+            && info
+                .proof
+                .as_ref()
+                .is_some_and(|p| p.expires > now && p.unavailable(class));
+    }
+    if incompatible {
+        AccessError::Minimum
+    } else {
+        AccessError::Unavailable
+    }
+}
+
 struct Request<'a> {
     host: &'a str,
     port: u16,
@@ -323,6 +347,27 @@ struct Request<'a> {
 }
 
 impl Store {
+    // The runtime address and the pin can change in separate operations.
+    // A saved sibling must not use a weaker process default between writes.
+    // Policy validation guarantees a single identity and host for all pins.
+    pub(super) fn unbound_error(
+        &self,
+        plan: &Plan,
+        endpoint: &UpstreamAddress,
+        class: Class,
+    ) -> Option<AccessError> {
+        let up = plan.policy.upstream.as_ref()?;
+        let index = up.endpoints.iter().position(|ep| ep == endpoint)?;
+        let first = plan.ordinary.as_ref()?.candidates.read();
+        let anchor = first.first()?;
+        let restricted = up.wire == WireChoice::V3
+            || up.min_wire == WireProtocol::V3
+            || up.wire == WireChoice::Auto && !up.legacy_baseline.contains(&index)
+            || self.journal.requires_v3(anchor, class);
+        (restricted && !matches!(WireProtocol::configured(), Ok(WireProtocol::V3)))
+            .then_some(AccessError::Minimum)
+    }
+
     /// None means the original fixed policy applies. A selected automatic
     /// policy always returns its own result, including exhaustion.
     pub async fn access_upstream(
@@ -340,7 +385,7 @@ impl Store {
             return Some(Err(AccessError::Identity));
         }
         if group.initial.first()?.endpoint != *endpoint {
-            return None;
+            return self.unbound_error(&plan, endpoint, class).map(Err);
         }
         let request = Request {
             host,
@@ -349,7 +394,10 @@ impl Store {
             mode,
             budget: Duration::from_millis(up.setup_budget_ms),
         };
-        Some(self.connect(&plan, group, request, |_| Some(|_| {})).await)
+        Some(
+            self.connect(&plan, group, request, |_| Some(|_, _| {}))
+                .await,
+        )
     }
 
     pub async fn access_graph(
@@ -383,7 +431,7 @@ impl Store {
 }
 
 impl Store {
-    async fn connect<Finish: FnOnce(Outcome)>(
+    async fn connect<Finish: FnOnce(Outcome, Option<WireProtocol>)>(
         self: &Arc<Self>,
         plan: &Plan,
         group: &Group,
@@ -403,6 +451,11 @@ impl Store {
         }
         if wake {
             self.changed.notify_one();
+        }
+        if order.is_empty() {
+            // Preserve the cause on repeated DNS and web requests. A cached
+            // control-only reply must not turn into a generic network error.
+            return Err(exhausted(&paths, request.class, now));
         }
         let mut last = AccessError::Unavailable;
         let mut current_tier = None;
@@ -426,18 +479,26 @@ impl Store {
                 .take_while(|&&p| paths[p].tier == path.tier)
                 .count();
             let mut share = deadline.saturating_duration_since(start) / remaining as u32;
-            if request.class == Class::Dns && pos + 1 < order.len() {
+            let has_alternative = pos + 1 < order.len();
+            if request.class == Class::Dns && has_alternative {
                 share = share.min(Duration::from_millis(1500));
             }
+            let check = Check::for_dial(request.mode, share, has_alternative);
             let result = timeout_at(
                 start + share,
-                self.dial(plan, group, path, &request, start + share),
+                self.dial(plan, group, path, &request, start + share, check),
             )
             .await
             .unwrap_or(Err(AccessError::Deadline));
             match result {
                 Ok(connected) => {
-                    finish(Outcome::Reachable);
+                    tracing::info!(
+                        graph = group.id.as_ref().map(GraphId::as_str),
+                        node = %path.hop.node_id, carrier = ?path.hop.endpoint.carrier,
+                        port = path.hop.endpoint.port, service = ?request.class,
+                        wire = ?connected.wire, "route session established"
+                    );
+                    finish(Outcome::Reachable, Some(connected.wire));
                     // A concurrent announcement may have retired or moved a
                     // dynamic candidate while its stream was being opened.
                     let bound = group.candidates.read();
@@ -464,11 +525,14 @@ impl Store {
                     }
                     if !matches!(error, AccessError::Unavailable | AccessError::Minimum) {
                         path.failed(&error, self.now());
-                        finish(if matches!(error, AccessError::Deadline) {
-                            Outcome::Timeout
-                        } else {
-                            Outcome::ConnectionFailed
-                        });
+                        finish(
+                            if matches!(error, AccessError::Deadline) {
+                                Outcome::Timeout
+                            } else {
+                                Outcome::ConnectionFailed
+                            },
+                            None,
+                        );
                     }
                     tracing::debug!(node=%path.hop.node_id, carrier=?path.hop.endpoint.carrier, ?error, "adaptive setup failed");
                     last = error;
@@ -485,11 +549,9 @@ impl Store {
         path: &Arc<Candidate>,
         request: &Request<'_>,
         deadline: Instant,
+        check: Check,
     ) -> Result<Selected, AccessError> {
-        let share = deadline.saturating_duration_since(Instant::now());
-        let proof = path
-            .verify(self, plan, group, Check::for_dial(request.mode, share))
-            .await?;
+        let proof = path.verify(self, plan, group, check).await?;
         let class = request.class;
         let wire = proof.wire(class).ok_or(AccessError::Minimum)?;
         if wire == WireProtocol::V3 && path.strategy.choice == Some(WireChoice::Auto) {
@@ -573,6 +635,11 @@ impl Store {
             wire,
             hop: path.hop.clone(),
             observation,
+            session: if group.id.is_none() {
+                self.open_session(path, class, wire)
+            } else {
+                None
+            },
         })
     }
 }

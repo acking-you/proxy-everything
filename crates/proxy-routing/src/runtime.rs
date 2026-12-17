@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 pub use proxy_access_model::Outcome;
+use proxy_core::secure_transport::WireProtocol;
 use serde::Serialize;
 use snafu::Snafu;
 use tokio::sync::Notify;
@@ -365,7 +366,7 @@ pub enum Decision {
 
 /// Held by the local frontend for the complete stream, including cancellation.
 pub struct GraphSession {
-    selected: OnceLock<usize>,
+    selected: OnceLock<(usize, Option<WireProtocol>)>,
     graph: Arc<LiveGraph>,
     runtime: Arc<Runtime>,
     policy: ProbePolicy,
@@ -373,8 +374,8 @@ pub struct GraphSession {
 
 impl Drop for GraphSession {
     fn drop(&mut self) {
-        if let Some(&index) = self.selected.get() {
-            self.graph.chain[index].flow.close();
+        if let Some(&(index, wire)) = self.selected.get() {
+            self.graph.chain[index].flow.close(wire);
         }
         let usage = &self.graph.usage;
         usage.last.fetch_max(self.runtime.now(), Ordering::Release);
@@ -458,12 +459,20 @@ impl Attempt<'_> {
     }
 
     pub fn finish(self, outcome: Outcome) {
+        self.finish_with_wire(outcome, None);
+    }
+
+    pub fn connected(self, wire: WireProtocol) {
+        self.finish_with_wire(Outcome::Reachable, Some(wire));
+    }
+
+    pub(crate) fn finish_with_wire(self, outcome: Outcome, wire: Option<WireProtocol>) {
         // Count an established stream even if a newer measurement superseded
         // this attempt's health result. Checks themselves never call finish.
-        if outcome == Outcome::Reachable && self.session.selected.set(self.index).is_ok() {
+        if outcome == Outcome::Reachable && self.session.selected.set((self.index, wire)).is_ok() {
             self.session.graph.chain[self.index]
                 .flow
-                .open(self.session.runtime.now());
+                .open(self.session.runtime.now(), wire);
         }
         self.session.runtime.report(
             self.node,

@@ -100,16 +100,17 @@ graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
 
-On clients with native website routing, **Website rules → Access** separates
-entry Ping from forwarding quality. You can view route graphs while these
-readings load. Existing graphs initially observe only.
-Enable **Skip isolated paths** on a graph to avoid stalled paths on new
-streams. Group adjacent pins at the same priority to compare their quality.
-On the dashboard and node map, grouped graphs show the preferred carrier
-and port for the next connection. Open graph details to see the selection
-reason and how many connections still use each path.
-[Adaptive access](docs/adaptive-access.md) also supports verified alternatives
-for a single node. Existing streams stay pinned.
+In **Website rules → Route graphs**, add a node once to compare its known
+TCP and QUIC endpoints. To try QUIC first and TCP only if it fails, expand
+the node and add each carrier separately. Saved chains retain their order.
+The graph shows which paths carry open streams and which one will be tried
+next. Details distinguish entry Ping, forwarding quality and v3 support.
+
+If saving a preference in 2.8.0 stopped forwarding, open the affected graph
+and review **Restore automatic selection**. This lets an older relay keep
+forwarding on the listed addresses without clearing a verified v3 minimum.
+See [routing and recovery](docs/routing.md) and the
+[selection rules](docs/adaptive-access.md).
 
 Website rules support hostname globs such as `*media*` and subdomain
 rules such as `*.example.org`. Each profile starts with a 1024-rule limit.
