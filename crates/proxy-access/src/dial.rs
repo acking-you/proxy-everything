@@ -636,7 +636,7 @@ impl Store {
             hop: path.hop.clone(),
             observation,
             session: if group.id.is_none() {
-                path.open_session(class, wire)
+                self.open_session(path, class, wire)
             } else {
                 None
             },

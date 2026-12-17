@@ -135,7 +135,6 @@ async fn scenario() {
     exchange(&mut fixed, &mut fixed_peer, b"still manual").await;
     let view = rules.access_status();
     assert_eq!(view.fixed_streams[0].active.legacy, 1);
-    drop((fixed, fixed_peer));
     let selection = view
         .selections
         .iter()
@@ -150,6 +149,29 @@ async fn scenario() {
     assert!(selection.candidates[1].advertised);
     assert_eq!(selection.candidates[1].hop.endpoint.port, tcp_port);
     assert_eq!(WireProtocol::configured().unwrap(), WireProtocol::Legacy);
+
+    // Retiring a candidate changes admission only. The old QUIC session
+    // remains open alongside the fixed legacy one at that same address.
+    let mut pinned = update.clone();
+    let up = pinned.policy.upstream.as_mut().unwrap();
+    up.endpoints
+        .push(selection.candidates[1].hop.endpoint.clone());
+    up.pinned_endpoint = Some(1);
+    update.expected_generation = rules.apply_access(pinned).unwrap();
+    exchange(&mut first, &mut first_peer, b"while pinned").await;
+    let retired = rules.access_status();
+    let [open] = retired.fixed_streams.as_slice() else {
+        panic!("expected one combined row for the retired address")
+    };
+    assert_eq!(open.endpoint, anchor);
+    assert_eq!((open.active.legacy, open.active.v3), (1, 1));
+    assert!(retired.selections[0].candidates[0].active.is_none());
+    update.expected_generation = rules.apply_access(update.clone()).unwrap();
+    let restored = rules.access_status();
+    let active = restored.selections[0].candidates[0].active.unwrap();
+    assert_eq!((active.legacy, active.v3), (0, 1));
+    assert_eq!(restored.fixed_streams[0].active.v3, 0);
+    drop((fixed, fixed_peer));
 
     let mut control = rules
         .management_client(&anchor, &"a".repeat(32))

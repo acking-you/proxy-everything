@@ -33,8 +33,11 @@ version, and `legacy_locked` for a learned service minimum. A missing
 When present on an ordinary TCP or DNS candidate, `active` gives separate
 `v3` and `legacy` counts for actual open streams on the current binding.
 For fixed ordinary connections, `fixed_streams` lists the exact `endpoint`
-and `active` counts for each open address. Empty rows are omitted. These
-counts exclude graph streams, explicit site overrides and probes.
+and `active` counts for each open address. It also includes ordinary streams
+whose original candidate has left the policy. Reinstating the same node,
+endpoint and service moves their counts back to the matching candidate.
+Each stream contributes once until it closes. Empty rows, graph streams,
+explicit site overrides and probes are excluded.
 An automatic upstream can set `pinned_endpoint` to a zero-based index in
 `endpoints` to use only that address. Configure the matching ordinary
 endpoint. Omit the index and return to the first address to resume

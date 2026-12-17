@@ -237,7 +237,7 @@ impl Candidate {
             v3_supported: proof.and_then(|p| p.v3_supported(class)),
             service_unavailable: proof.is_some_and(|p| p.unavailable(class)),
             legacy_locked: false,
-            active: self.active(class),
+            active: None,
             downlink: proof.is_some_and(|p| p.downlink),
             advertised: until != u64::MAX,
             identity_failure: info.hard_failure,
@@ -499,7 +499,7 @@ impl Plan {
 /// Per-listener coordinator. Compiled policy and runtime state are published together.
 pub struct Store {
     journal: Journal,
-    fixed: session::FixedSessions,
+    sessions: session::Sessions,
     plan: ArcSwap<Plan>,
     origin: Instant,
     salt: RandomState,
@@ -541,7 +541,7 @@ impl Store {
         let (journal, plan) = Journal::open(path, destination, limit, committed)?;
         Ok(Arc::new(Self {
             journal,
-            fixed: session::FixedSessions::default(),
+            sessions: session::Sessions::default(),
             plan: ArcSwap::from_pointee(plan),
             origin: Instant::now(),
             salt: RandomState::new(),
@@ -673,7 +673,7 @@ impl Store {
             running: self.running.load(Ordering::Acquire),
             observations_skipped: self.skipped.load(Ordering::Relaxed),
             locked_nodes: self.journal.locked_nodes(),
-            fixed_streams: self.fixed_streams(),
+            fixed_streams: self.project_sessions(&mut selections),
             policy: plan.policy.clone(),
             selections,
         }

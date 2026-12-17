@@ -236,7 +236,7 @@ pub struct Status {
     pub running: bool,
     pub observations_skipped: u64,
     pub locked_nodes: Vec<NodeId>,
-    /// Open ordinary streams without an adaptive policy, by exact endpoint.
+    /// Fixed streams and streams outside the current ordinary policy, by exact endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_streams: Vec<FixedStreams>,
     pub policy: Policy,
