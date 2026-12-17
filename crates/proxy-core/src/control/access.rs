@@ -593,6 +593,34 @@ impl ControlClient {
         Self::from_stream(stream, header.key.as_deref(), limit)
     }
 
+    /// Distinguish a listener closing an unread discovery request from a
+    /// partial or invalid reply. V3 may have received salt or ciphertext
+    /// without delivering any plaintext to the frame reader yet.
+    pub fn closed_without_response(&self, wire: WireProtocol, error: &ControlError) -> bool {
+        use std::io::ErrorKind;
+
+        let ControlError::Protocol {
+            source: crate::ProxyError::ProtocolIo { source, .. },
+        } = error
+        else {
+            return matches!(error, ControlError::AccessClosed);
+        };
+        match wire {
+            WireProtocol::V3 => source
+                .get_ref()
+                .is_some_and(|e| e.is::<proxy_crypto::v3::NoResponse>()),
+            WireProtocol::Legacy => {
+                !self.codec.reader.frame_started()
+                    && matches!(
+                        source.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    )
+            }
+        }
+    }
+
     /// A plain Pong from an old peer returns None, never a negative offer.
     pub async fn access(&mut self, query: Query) -> Result<Option<Reply>> {
         let message = ControlRequest {

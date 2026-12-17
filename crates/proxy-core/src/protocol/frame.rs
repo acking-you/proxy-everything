@@ -51,6 +51,10 @@ impl<R: MyAsyncReadExt + Send + Unpin, D: Decryptor + Send + Unpin> FrameReader<
         self.limit = super::MAX_DATA_SIZE as usize;
     }
 
+    pub(crate) fn frame_started(&self) -> bool {
+        self.prefix_read != 0
+    }
+
     pub fn with_decryptor(reader: R, decryptor: Option<D>, limit: usize) -> Self {
         Self {
             reader,

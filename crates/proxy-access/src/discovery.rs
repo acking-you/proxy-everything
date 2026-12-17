@@ -147,6 +147,13 @@ async fn ping(
             .await
             .map_err(|source| AccessError::Control { source })
     };
+    let failed = |client: &ControlClient, source| AccessError::Control {
+        source: if client.closed_without_response(wire, &source) {
+            ControlError::AccessClosed
+        } else {
+            source
+        },
+    };
     let mut client = connect().await?;
     let mut reply = match client.access(Query::discover()).await {
         Ok(reply) => reply,
@@ -157,13 +164,13 @@ async fn ping(
             let response = client
                 .ping(None)
                 .await
-                .map_err(|source| AccessError::Control { source })?;
+                .map_err(|source| failed(&client, source))?;
             if !response.ok || !matches!(response.result, Some(ControlResult::Pong)) {
                 return Err(AccessError::Identity);
             }
             None
         }
-        Err(source) => return Err(AccessError::Control { source }),
+        Err(source) => return Err(failed(&client, source)),
     };
     // A burst of cold requests shares this authenticated stream through
     // the candidate lock. Recheck only on a new relay revision and leave
@@ -237,6 +244,17 @@ impl Candidate {
             || (group.dedicated
                 && wire == WireProtocol::V3
                 && runtime::with_secret_key(|key, _| key != DEFAULT_SECRET_KEY.as_bytes()))
+    }
+
+    // Ordinary connections already had an encrypted data path before
+    // discovery was enabled by default. Keep only that exact configured
+    // socket. No graph, explicit profile or sibling inherits this permission.
+    fn has_data_baseline(&self, plan: &Plan, group: &Group) -> bool {
+        group.id.is_none()
+            && plan.uses_default_upstream()
+            && group.initial.first() == Some(&self.hop)
+            && self.strategy.baseline
+            && !self.info.lock().hard_failure
     }
 
     pub(super) fn legacy_allowed(&self, store: &Store, class: Class) -> bool {
@@ -373,6 +391,20 @@ impl Candidate {
                     (Err(error), _) if error.hard() => return Err(error),
                     (Err(_), Ok((r, h))) => (WireProtocol::Legacy, r, h, true),
                     (Err(_), Err(e)) if e.hard() => return Err(e),
+                    (
+                        Err(AccessError::Control {
+                            source: ControlError::AccessClosed,
+                        }),
+                        Err(AccessError::Control {
+                            source: ControlError::AccessClosed,
+                        }),
+                    ) if self.has_data_baseline(plan, group) => {
+                        // Neither probe produced a reply. Grant no control
+                        // version, address or v3 capability. verify() applies
+                        // all per-service floors before publishing this result.
+                        proof.data = [Some(WireProtocol::Legacy); 3];
+                        return Ok(proof);
+                    }
                     (Err(e), Err(_)) => return Err(e),
                 }
             }

@@ -385,6 +385,12 @@ struct Plan {
 }
 
 impl Plan {
+    // An explicit upstream requires the configured checks even if all its
+    // fields happen to match the previously derived default.
+    fn uses_default_upstream(&self) -> bool {
+        self.auto_default && self.upstream != self.policy.upstream
+    }
+
     fn resolve_upstream(policy: &Policy, auto_default: bool) -> Option<UpstreamPolicy> {
         if !auto_default && policy.auto_nodes.is_empty() {
             return policy.upstream.clone();
@@ -502,6 +508,7 @@ impl Plan {
             return;
         }
         if self.upstream == old.upstream
+            && self.uses_default_upstream() == old.uses_default_upstream()
             && self
                 .upstream
                 .as_ref()

@@ -232,6 +232,7 @@ async fn scenario() {
     })
     .await
     .unwrap();
+    independent_control_key(&echo, &tracker, &cancel).await;
     catalogue_nodes(&anchor, tcp_port, &echo).await;
     cold_relay(tcp_port, &tracker, &cancel).await;
     control_only_relay(&rules, proxy, tcp_port, &tracker, &cancel).await;
@@ -255,6 +256,86 @@ async fn scenario() {
         .reset_minimum
         .push(serde_json::from_str("\"dual\"").unwrap());
     assert!(rules.apply_access(update).is_ok());
+}
+
+async fn independent_control_key(
+    echo: &TcpListener,
+    tasks: &TaskTracker,
+    cancel: &CancellationToken,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = Arc::new(NodeStore::new(dir.path().join("nodes.json")));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let quic = quinn::Endpoint::server(
+        server_config(CERT, KEY).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let host = "127.0.0.1";
+    let dest = echo.local_addr().unwrap().port();
+    let endpoints = [
+        UpstreamAddress::from_host(host, listener.local_addr().unwrap().port()).unwrap(),
+        UpstreamAddress::from_host("quic://127.0.0.1", quic.local_addr().unwrap().port()).unwrap(),
+    ];
+    let server = ServerConfig {
+        quic_endpoint: Some(Arc::new(EndpointOwner(quic))),
+        relay: Arc::new(RelayManager::new(nodes.clone(), dir.path())),
+        nodes,
+        control_session_key: Some("b".repeat(32)),
+        require_control_encryption: true,
+        ..Default::default()
+    };
+    tasks.spawn(run_server_with_listener(
+        listener,
+        server,
+        cancel.clone(),
+        None,
+    ));
+    for ep in endpoints {
+        runtime::set_server_endpoint(ep.qualified_host(), ep.port);
+        let rules =
+            SiteRules::open(dir.path().join(format!("rules-{:?}.json", ep.carrier))).unwrap();
+        rules.set_default_negotiation(true);
+        for class in [Class::Tcp, Class::Udp] {
+            let selected = rules
+                .access_upstream(&ep, host, dest, class)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.hop.endpoint, ep);
+            assert_eq!(selected.wire, WireProtocol::Legacy);
+            assert!(selected.legacy_key.is_some());
+            if class == Class::Tcp {
+                let _peer = echo.accept().await.unwrap();
+            }
+        }
+        let view = rules.access_status();
+        let tcp = view
+            .selections
+            .iter()
+            .find(|s| s.service == Class::Tcp)
+            .unwrap();
+        assert_eq!(tcp.candidates.len(), 1);
+        let pin = &tcp.candidates[0];
+        assert_eq!((pin.control_wire, pin.v3_supported), (None, None));
+
+        // Saving even the identical endpoint, node ID and budget as an
+        // explicit profile must discard a data-only compatibility result.
+        let policy = serde_json::from_value(json!({
+            "expected_generation":0,
+            "policy":{"version":1,"upstream":{"node_id":format!("{host}:{}", ep.port),"mode":"auto","wire":"auto",
+                "min_wire":"legacy","legacy_baseline":[0],"endpoints":[ep],"setup_budget_ms":3000}}
+        }))
+        .unwrap();
+        rules.apply_access(policy).unwrap();
+        assert!(
+            rules
+                .access_upstream(&ep, host, dest, Class::Tcp)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }
 
 // A previously registered node can be inactive, selected, pinned or

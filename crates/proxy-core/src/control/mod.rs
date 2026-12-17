@@ -67,7 +67,7 @@ pub enum ControlError {
     InvalidAccess,
     #[snafu(display("Discovery was rejected"))]
     AccessRejected,
-    #[snafu(display("Discovery stream closed before a response"))]
+    #[snafu(display("Control stream closed before a response"))]
     AccessClosed,
     #[snafu(display("Control IO error: {detail}"))]
     Io {
@@ -356,14 +356,10 @@ impl ControlClient {
 
     pub async fn request(&mut self, request: ControlRequest) -> Result<ControlResponse> {
         self.codec.write_request(&request).await?;
-        match self.codec.read_response().await? {
-            Some(resp) => Ok(resp),
-            None => Err(ControlError::Protocol {
-                source: ProxyError::Protocol {
-                    detail: "control response closed".to_string(),
-                },
-            }),
-        }
+        self.codec
+            .read_response()
+            .await?
+            .ok_or(ControlError::AccessClosed)
     }
 
     // Convenience methods

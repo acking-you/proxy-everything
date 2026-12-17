@@ -20,6 +20,12 @@ A saved upstream policy takes precedence. Discovery is read-only and finishes
 before the client sends a destination header. A confirmed v3 upgrade persists
 for that node, host and service. Protected DNS shares the TCP version minimum.
 
+Servers with a separate `CONTROL_SESSION_KEY` may close both discovery
+streams before replying. The default client can still use the original
+encrypted legacy data path on the configured socket when its version floor
+permits it. This grants no management access, alternate port or v3 capability.
+Explicit profiles and route graphs retain their verification requirements.
+
 Without an ordinary policy, set `PROXY_WIRE_PROTOCOL=legacy` or
 `PROXY_WIRE_PROTOCOL=v3` for a fixed version. A local-only run retains its
 existing snapshot behavior. External HTTP and SOCKS upstreams are unchanged.
