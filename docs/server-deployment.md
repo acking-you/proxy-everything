@@ -6,8 +6,28 @@ Optional QUIC runs alongside TCP on a separately configured UDP listener with
 verified TLS certificates and application authentication. See
 [QUIC deployment and compatibility](quic-transport.md).
 
+## Automatic v3 forwarding
+
+The default server accepts v3 and legacy on its configured listeners.
+With CipherRelay 2.8.2 or the 0.13.4 CLI, leave **Require v3** off and
+`PROXY_WIRE_PROTOCOL` unset to prefer verified v3 automatically. A manual
+TCP or QUIC selection still negotiates the session version.
+
+For a relay chain, upgrade the exits first, then the relays. Every eligible
+native target has to advertise the service before its relay can confirm v3.
+For example, 0.6.20 understands v3 but predates the forwarding capability
+reply. Even a successful v3 management Ping can leave the route on an
+approved legacy baseline or make a strict route unavailable. Check the
+**forwarding** version in route details on a new connection after upgrading.
+See [relay discovery](adaptive-access.md#经中继转发) and
+[version requirements](secure-transport-v3.md#configuration-and-ui).
+
+Docker users can pin `ackingliu/http2-server:0.13.4` on each hop. Check the
+[existing state volume](#data-persistence) before replacing a container.
+
 ## Table of Contents
 
+- [Automatic v3 forwarding](#automatic-v3-forwarding)
 - [Quick Start](#quick-start)
 - [Deployment Options](#deployment-options)
 - [Configuration](#configuration)
@@ -22,13 +42,20 @@ verified TLS certificates and application authentication. See
 
 ### One-Command Deploy (Docker)
 
+Use the same 32-byte `SECRET_KEY` on the proxy client and native servers.
+The quick start generates a key for a new deployment if none is set. Keep it
+in your secret store and export the existing key before upgrading or adding
+a relay. The later Docker examples inherit it from the environment.
+
 ```bash
+export SECRET_KEY="${SECRET_KEY:-$(openssl rand -hex 16)}"
 # Create data directory and start server
 mkdir -p /opt/proxy-data && \
 docker run -d --name proxy-server --restart=always \
   -p 1081:1081 \
   -v /opt/proxy-data:/root/.proxy-everything \
-  -e SECRET_KEY=$(head -c 32 /dev/urandom | base64 | head -c 32) \
+  -e PROXY_DATA_DIR=/root/.proxy-everything \
+  -e SECRET_KEY \
   ackingliu/http2-server:latest
 ```
 
@@ -54,7 +81,8 @@ proxy-ctl start   # Start container
 docker run -d --name proxy-server --restart=always \
   -p 1081:1081 \
   -v /opt/proxy-data:/root/.proxy-everything \
-  -e SECRET_KEY=your-32-character-secret-key!! \
+  -e PROXY_DATA_DIR=/root/.proxy-everything \
+  -e SECRET_KEY \
   ackingliu/http2-server:latest
 ```
 
@@ -63,7 +91,7 @@ docker run -d --name proxy-server --restart=always \
 Download from [releases](https://github.com/acking-you/proxy-everything/releases):
 
 ```bash
-export SECRET_KEY=your-32-character-secret-key!!
+export SECRET_KEY='<your-existing-32-byte-key>'
 ./http-proxy-server -H 0.0.0.0 -p 1081
 ```
 
@@ -91,8 +119,11 @@ For any custom `SERVICE_NAME`, it now assigns an isolated state directory under
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `SECRET_KEY` | Yes | - | 32-character encryption key |
+| `SECRET_KEY` | Yes | - | Shared 32-byte encryption key |
 | `SERVER_PORT` | No | 1081 | Listening port |
+| `PROXY_REQUIRE_V3` | No | Off | Set to `1` to reject legacy clients after migration |
+| `PROXY_ACCESS_TCP_PORT` | No | TCP listener port | TCP port advertised to clients when port mapping changes the external port |
+| `PROXY_ACCESS_QUIC_PORT` | No | QUIC listener port | External UDP port advertised for an enabled QUIC listener |
 | `PROXY_DATA_DIR` | No | `~/.proxy-everything` | Override persisted node/relay/SOCKS5 state directory |
 | `TURELY_PROXY_SERVER` | No | - | Initial upstream target (auto-added to relay) |
 | `CONTROL_SESSION_KEY` | No | - | 32-char key for control protocol encryption |
@@ -119,9 +150,14 @@ For the optional authenticated SOCKS5 listener, see
 [managed SOCKS5](managed-socks5.md). Its lifecycle and credentials can be changed
 without restarting the native proxy or changing its encryption key.
 
-**Always mount a volume** to preserve data:
+The Docker image sets `HOME=/http2-server/conf`. Without an override the
+server therefore stores its state in `/http2-server/conf/.proxy-everything`.
+A mount at `/root/.proxy-everything` alone leaves that state inside the
+container. For a new installation, point `PROXY_DATA_DIR` at the mount.
+
 ```bash
--v /opt/proxy-data:/root/.proxy-everything
+-v /opt/proxy-data:/root/.proxy-everything \
+-e PROXY_DATA_DIR=/root/.proxy-everything
 ```
 
 ---
@@ -137,7 +173,8 @@ The server supports runtime-configurable relay with load balancing.
 docker run -d --name proxy-server --restart=always \
   -p 1081:1081 \
   -v /opt/proxy-data:/root/.proxy-everything \
-  -e SECRET_KEY=your-key \
+  -e PROXY_DATA_DIR=/root/.proxy-everything \
+  -e SECRET_KEY \
   -e TURELY_PROXY_SERVER=upstream.server:1081 \
   ackingliu/http2-server:latest
 ```
@@ -195,7 +232,7 @@ AddRelayTarget { target: GroupRef { group_id: "asia" } }
       "weight": 1
     }
   ],
-  "algo": "Weighted",
+  "algo": "weighted",
   "health_check_interval_secs": 30
 }
 ```
@@ -280,6 +317,12 @@ AddRelayTarget { target: GroupRef { group_id: "asia" } }
 
 ## Operations
 
+Before any update that replaces a container, confirm the active state directory
+and its host volume. If the files are inside the old container, back them up
+and restore them to the intended persistent volume before replacement. Keep
+the existing keys, relay targets, port mappings and QUIC certificates. A pull
+alone leaves the running container on its original image.
+
 ### Container Management
 
 ```bash
@@ -296,14 +339,9 @@ proxy-ctl update          # Pull latest image and restart
 # Via SSH
 ssh user@server "proxy-ctl update"
 
-# Manual
-docker pull ackingliu/http2-server:latest && \
-docker stop proxy-server && docker rm proxy-server && \
-docker run -d --name proxy-server --restart=always \
-  -p 1081:1081 \
-  -v /opt/proxy-data:/root/.proxy-everything \
-  -e SECRET_KEY=your-key \
-  ackingliu/http2-server:latest
+# Manual deployment
+docker pull ackingliu/http2-server:0.13.4
+# Recreate each service with the updated image and its original configuration.
 ```
 
 ---
