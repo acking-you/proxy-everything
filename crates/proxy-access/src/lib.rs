@@ -79,6 +79,7 @@ struct Info {
     proof: Option<Arc<discovery::Proof>>,
     unavailable_until: u64,
     udp_retry: u64,
+    upgrade_retry: u64,
     hard_failure: bool,
     rejection: u64,
     checked_ms: u64,
@@ -103,6 +104,7 @@ impl Info {
         self.proof = None;
         self.channels.clear();
         self.udp_retry = 0;
+        self.upgrade_retry = 0;
         self.link = None;
         self.next_sample = None;
         self.last_sequence = 0;
@@ -274,10 +276,9 @@ impl Group {
     fn new(
         id: Option<GraphId>,
         pins: Vec<Hop>,
-        policy: &Policy,
+        upstream: Option<&UpstreamPolicy>,
         graph: Option<&GraphPolicy>,
     ) -> Self {
-        let upstream = policy.upstream.as_ref().filter(|_| id.is_none());
         let candidates = pins
             .iter()
             .enumerate()
@@ -376,13 +377,58 @@ struct Plan {
     generation: u64,
     epoch: u64,
     policy: Policy,
+    auto_default: bool,
+    upstream: Option<UpstreamPolicy>,
     ordinary: Option<Arc<Group>>,
     graphs: HashMap<GraphId, Arc<Group>>,
     source: Option<Arc<source::Source>>,
 }
 
 impl Plan {
-    fn compile(saved: &Saved, limit: usize) -> Result<Self, PolicyError> {
+    fn resolve_upstream(policy: &Policy, auto_default: bool) -> Option<UpstreamPolicy> {
+        if !auto_default && policy.auto_nodes.is_empty() {
+            return policy.upstream.clone();
+        }
+        let server = proxy_core::config::runtime::server_endpoint();
+        let Ok(endpoint) = UpstreamAddress::from_host(&server.host, server.port) else {
+            return policy.upstream.clone();
+        };
+        for up in &policy.auto_nodes {
+            if let Some(pin) = up.endpoints.iter().position(|ep| *ep == endpoint) {
+                // The endpoint and policy can arrive in separate edits.
+                // Keep the exact socket and its floors during the transition.
+                let mut active = up.clone();
+                if pin != up.pinned_endpoint.unwrap_or(0) {
+                    active.pinned_endpoint = Some(pin);
+                }
+                return Some(active);
+            }
+        }
+        if policy.upstream.is_some() || !auto_default {
+            return policy.upstream.clone();
+        }
+        // The CLI and the app can opt into discovery for a single typed
+        // address. Keep this derived policy out of user edits. Only confirmed
+        // version floors persist and no other port or carrier is authorized.
+        let host = policy::normalized(&endpoint);
+        let node_id = NodeId::try_from(format!("{host}:{}", endpoint.port))
+            .or_else(|_| NodeId::try_from(host))
+            .ok()?;
+        Some(UpstreamPolicy {
+            mode: Mode::Auto,
+            node_id,
+            endpoints: vec![endpoint],
+            pinned_endpoint: None,
+            allow_advertised_ports: false,
+            dedicated_key: false,
+            wire: WireChoice::Auto,
+            min_wire: WireProtocol::Legacy,
+            legacy_baseline: vec![0],
+            setup_budget_ms: 3000,
+        })
+    }
+
+    fn compile(saved: &Saved, limit: usize, auto_default: bool) -> Result<Self, PolicyError> {
         let policy = &saved.policy;
         let source = policy
             .test_source
@@ -395,6 +441,7 @@ impl Plan {
             &saved.bindings,
             source.map(Arc::new),
             limit,
+            auto_default,
         ))
     }
 
@@ -404,8 +451,14 @@ impl Plan {
         bindings: &[Vec<Hop>],
         source: Option<Arc<source::Source>>,
         limit: usize,
+        auto_default: bool,
     ) -> Self {
-        let ordinary = policy.upstream.as_ref().map(|up| {
+        // Resolve the catalogue once per runtime epoch, never on a packet.
+        // A queued switch can register the next node before publishing its
+        // endpoint without detaching the current node's version floors.
+        let epoch = proxy_core::config::runtime::access_epoch();
+        let upstream = Self::resolve_upstream(policy, auto_default);
+        let ordinary = upstream.as_ref().map(|up| {
             let pins = up
                 .endpoints
                 .iter()
@@ -416,7 +469,7 @@ impl Plan {
                     endpoint: ep.clone(),
                 })
                 .collect();
-            Arc::new(Group::new(None, pins, policy, None))
+            Arc::new(Group::new(None, pins, Some(up), None))
         });
         let graphs = policy
             .graphs
@@ -425,19 +478,16 @@ impl Plan {
             .map(|(g, pins)| {
                 (
                     g.id.clone(),
-                    Arc::new(Group::new(
-                        Some(g.id.clone()),
-                        pins.clone(),
-                        policy,
-                        Some(g),
-                    )),
+                    Arc::new(Group::new(Some(g.id.clone()), pins.clone(), None, Some(g))),
                 )
             })
             .collect();
         Self {
-            checks: checks::Checks::new(policy, bindings, limit),
+            checks: checks::Checks::new(upstream.as_ref(), bindings, limit),
             generation,
-            epoch: proxy_core::config::runtime::access_epoch(),
+            epoch,
+            auto_default,
+            upstream,
             policy: policy.clone(),
             ordinary,
             graphs,
@@ -451,9 +501,8 @@ impl Plan {
         if self.epoch != old.epoch || self.policy.test_source != old.policy.test_source {
             return;
         }
-        if self.policy.upstream == old.policy.upstream
+        if self.upstream == old.upstream
             && self
-                .policy
                 .upstream
                 .as_ref()
                 .is_some_and(|up| !resets.contains(&up.node_id))
@@ -476,6 +525,10 @@ impl Plan {
     }
 
     fn cold(&self, limit: usize) -> Self {
+        self.rebuild(limit, self.auto_default)
+    }
+
+    fn rebuild(&self, limit: usize, auto_default: bool) -> Self {
         let bindings = self
             .policy
             .graphs
@@ -488,6 +541,7 @@ impl Plan {
             &bindings,
             self.source.clone(),
             limit,
+            auto_default,
         )
     }
 
@@ -521,6 +575,17 @@ impl std::fmt::Debug for Store {
 impl Store {
     pub fn notified(&self) -> impl Future<Output = ()> + Send + '_ {
         self.changed.notified()
+    }
+
+    /// Listener startup only. Existing explicit profiles remain authoritative.
+    pub fn set_default_negotiation(&self, enabled: bool) {
+        self.plan.rcu(|old| {
+            if old.auto_default == enabled {
+                old.clone()
+            } else {
+                Arc::new(old.rebuild(old.checks.limit, enabled))
+            }
+        });
     }
 
     pub fn reset_checks(&self, limit: usize) {
@@ -558,7 +623,9 @@ impl Store {
     fn current(&self) -> Arc<Plan> {
         let plan = self.plan.load_full();
         if plan.epoch == proxy_core::config::runtime::access_epoch()
-            || plan.groups().next().is_none()
+            || (!plan.auto_default
+                && plan.policy.auto_nodes.is_empty()
+                && plan.groups().next().is_none())
         {
             return plan;
         }

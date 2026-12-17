@@ -136,6 +136,7 @@ async fn ping(
     wire: WireProtocol,
     hints: bool,
     deadline: Instant,
+    previous: Option<Stamp>,
     authorize: impl Fn() -> Result<(), AccessError>,
 ) -> Result<(Option<Reply>, Option<u16>), AccessError> {
     let connect = || async {
@@ -145,7 +146,7 @@ async fn ping(
             .map_err(|source| AccessError::Control { source })
     };
     let mut client = connect().await?;
-    let reply = match client.access(Query::discover()).await {
+    let mut reply = match client.access(Query::discover()).await {
         Ok(reply) => reply,
         Err(ControlError::AccessClosed) => {
             // Some historical parsers close on an unfamiliar field. Verify
@@ -162,6 +163,42 @@ async fn ping(
         }
         Err(source) => return Err(AccessError::Control { source }),
     };
+    // A burst of cold requests shares this authenticated stream through
+    // the candidate lock. Recheck only on a new relay revision and leave
+    // time for the actual setup. A timed-out stream is never reused.
+    if wire == WireProtocol::V3
+        && reply
+            .as_ref()
+            .is_some_and(|r| Some(r.revision) != previous && r.relay_pending(endpoint))
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let until = Instant::now() + (left - left / 8).min(Duration::from_millis(900));
+        for delay in [100, 300] {
+            let wait = Duration::from_millis(delay);
+            if until.saturating_duration_since(Instant::now()) <= wait {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            authorize()?;
+            match timeout_at(until, client.access(Query::discover())).await {
+                Ok(Ok(Some(updated))) => {
+                    let pending = updated.relay_pending(endpoint);
+                    reply = Some(updated);
+                    if !pending {
+                        break;
+                    }
+                }
+                Ok(Err(source)) => {
+                    let error = AccessError::Control { source };
+                    if error.hard() {
+                        return Err(error);
+                    }
+                    break;
+                }
+                Ok(Ok(None)) | Err(_) => break,
+            }
+        }
+    }
     let hint = if hints && reply.is_none() {
         // This optional hint cannot consume the whole discovery deadline.
         let budget = deadline.saturating_duration_since(Instant::now()) / 2;
@@ -274,6 +311,7 @@ impl Candidate {
 
         let left = check.deadline.saturating_duration_since(Instant::now());
         let probe_deadline = check.deadline - left / 8;
+        let previous = self.info.lock().proof.as_ref().and_then(|p| p.revision);
         let request = |wire| async move {
             let limit = if legacy
                 && fixed.is_none()
@@ -292,6 +330,7 @@ impl Candidate {
                     wire,
                     group.advertise && self.trust_ports(group, wire),
                     limit,
+                    previous,
                     || self.authorize_probe(store, plan, Class::Control, wire),
                 ),
             )
@@ -346,7 +385,15 @@ impl Candidate {
             proof.revision = Some(body.revision);
             let ttl = u64::from(body.ttl_s).min(300) * 1000;
             proof.expires = now + ttl;
-            proof.refresh = now + ttl * rand::random_range(80..=90) / 100;
+            // Revisit a cold snapshot promptly even without a scheduler.
+            // Stable unverified exits then resume the relay's normal TTL.
+            if wire == WireProtocol::V3
+                && previous != Some(body.revision)
+                && body.relay_pending(endpoint)
+            {
+                proof.expires = proof.expires.min(store.now() + 2_000);
+            }
+            proof.refresh = now + (proof.expires - now) * rand::random_range(80..=90) / 100;
             if let Some(offer) = body.offer(endpoint, wire) {
                 if !offer.services.contains(&Service::Control) {
                     proof.control = None;

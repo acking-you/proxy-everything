@@ -144,7 +144,11 @@ impl Store {
             },
             config,
         )?;
-        let plan = Plan::compile(&next, config.scheduler().max_concurrency)?;
+        let plan = Plan::compile(
+            &next,
+            config.scheduler().max_concurrency,
+            self.plan.load().auto_default,
+        )?;
         #[derive(Serialize)]
         struct Staged<'a> {
             #[serde(flatten)]

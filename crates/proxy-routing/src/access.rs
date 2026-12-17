@@ -142,6 +142,13 @@ impl SiteRules {
             .refresh_access(self.current.load().as_ref(), node_id)
     }
 
+    /// At startup, negotiate the configured socket when there is no saved
+    /// ordinary upstream. The transient choice never edits the access policy.
+    pub fn set_default_negotiation(&self, enabled: bool) {
+        let _edit = self.edits.lock();
+        self.access.set_default_negotiation(enabled);
+    }
+
     pub fn has_access_upstream(&self) -> bool {
         self.access.has_access_upstream()
     }

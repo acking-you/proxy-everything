@@ -171,6 +171,18 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// A cold relay publishes its own control plane before its worker has
+    /// verified the exits. Offers on another socket do not cover this one.
+    pub fn relay_pending(&self, endpoint: &UpstreamAddress) -> bool {
+        self.role == Role::Relay
+            && self
+                .offer(endpoint, WireProtocol::V3)
+                .is_some_and(|offer| offer.services == [Service::Control])
+            && self
+                .offer(endpoint, WireProtocol::Legacy)
+                .is_none_or(|offer| offer.services == [Service::Control])
+    }
+
     pub fn offer(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> Option<&Offer> {
         self.offers
             .as_ref()?

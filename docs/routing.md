@@ -13,6 +13,19 @@ prediction for a new stream. The two can differ while existing connections
 finish. Open **Route details** to see the selection reason, forwarding
 quality, the entry check, DNS choice and per-endpoint counts.
 
+In 2.8.2 with native 0.13.4, a catalogue node defaults to **Automatic**.
+The client compares its saved addresses within each priority. A newly verified
+v3 path can replace a healthy legacy path before the v3 path has traffic
+samples. Degraded paths still rank behind healthy alternatives. On a cold
+tie the same node's QUIC address goes first. A working incumbent remains in
+use until version or quality evidence justifies a switch. Pinning a carrier
+keeps version negotiation on the selected socket.
+
+Leave **Require v3** off to negotiate the best allowed version. An automatic
+route rechecks a cold relay on the same authenticated stream within the
+original timeout. A confirmed upgrade survives a restart or node switch.
+Enabling the switch disallows legacy, including while verification is pending.
+
 A reply to a management Ping proves only that the entry answered. A relay
 can manage its entry using v3 and still use the older encrypted session
 format to forward traffic. A verified legacy-only forwarding offer is

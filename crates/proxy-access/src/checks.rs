@@ -14,7 +14,7 @@ use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::discovery::session_key;
-use super::{AccessError, Hop, MAX_GRAPHS, MAX_HOPS, NodeId, Policy};
+use super::{AccessError, Hop, MAX_GRAPHS, MAX_HOPS, NodeId, UpstreamPolicy};
 
 pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -38,11 +38,10 @@ pub(super) struct Checks {
 }
 
 impl Checks {
-    pub fn new(policy: &Policy, bindings: &[Vec<Hop>], limit: usize) -> Self {
+    pub fn new(upstream: Option<&UpstreamPolicy>, bindings: &[Vec<Hop>], limit: usize) -> Self {
         let mut nodes = HashMap::new();
-        for id in policy
-            .upstream
-            .iter()
+        for id in upstream
+            .into_iter()
             .map(|up| &up.node_id)
             .chain(bindings.iter().flatten().map(|hop| &hop.node_id))
         {

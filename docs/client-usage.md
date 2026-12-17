@@ -12,6 +12,19 @@ On the Windows, Linux and standalone macOS dashboards, open **Local proxy â†’ â‹
 
 After an interrupted system-proxy session, run `http-proxy-cli --restore-system-settings` as the user who started it. This command exits after recovery. If another client still owns the settings, stop that client first. A failed restore keeps its record for retry. On macOS, the desktop app can request administrator access to restore TUN DNS and the IPv4 forwarding setting. For a standalone CLI session started with `sudo`, use `sudo http-proxy-cli --restore-system-settings` to replay its record.
 
+## Automatic session versions
+
+Starting in 0.13.4, a normal CLI listener with a native upstream checks the
+configured TCP or QUIC socket for v3 forwarding. No other port is inferred.
+A saved upstream policy takes precedence. Discovery is read-only and finishes
+before the client sends a destination header. A confirmed v3 upgrade persists
+for that node, host and service. Protected DNS shares the TCP version minimum.
+
+Without an ordinary policy, set `PROXY_WIRE_PROTOCOL=legacy` or
+`PROXY_WIRE_PROTOCOL=v3` for a fixed version. A local-only run retains its
+existing snapshot behavior. External HTTP and SOCKS upstreams are unchanged.
+See [automatic access](adaptive-access.md) and [v3](secure-transport-v3.md).
+
 ## CLI Options
 
 | Option | Description |

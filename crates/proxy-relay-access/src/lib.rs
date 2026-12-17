@@ -161,7 +161,14 @@ pub async fn verify(addr: &str) -> Option<Peer> {
     let mut client = ControlClient::discover_at(&endpoint, WireProtocol::V3, key)
         .await
         .ok()?;
-    let reply = client.access(Query::discover()).await.ok()??;
+    let mut reply = client.access(Query::discover()).await.ok()??;
+    // An intermediate relay also refreshes its exits asynchronously. One
+    // follow-up on this worker's stream avoids a full maintenance interval
+    // for every cold hop. The caller bounds the entire check, including I/O.
+    if reply.relay_pending(&endpoint) {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        reply = client.access(Query::discover()).await.ok()??;
+    }
     Peer::from_reply(&endpoint, &reply, start)
 }
 

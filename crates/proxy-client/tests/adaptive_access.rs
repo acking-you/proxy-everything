@@ -232,6 +232,8 @@ async fn scenario() {
     })
     .await
     .unwrap();
+    catalogue_nodes(&anchor, tcp_port, &echo).await;
+    cold_relay(tcp_port, &tracker, &cancel).await;
     control_only_relay(&rules, proxy, tcp_port, &tracker, &cancel).await;
     update.expected_generation = rules.access_policy().0;
     cancel.cancel();
@@ -253,6 +255,200 @@ async fn scenario() {
         .reset_minimum
         .push(serde_json::from_str("\"dual\"").unwrap());
     assert!(rules.apply_access(update).is_ok());
+}
+
+// A previously registered node can be inactive, selected, pinned or
+// reselected after restart. Only the current node may provide addresses.
+async fn catalogue_nodes(quic: &UpstreamAddress, port: u16, echo: &TcpListener) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("nodes.json");
+    let rules = SiteRules::open(file.clone()).unwrap();
+    let host = "127.0.0.1";
+    let tcp = UpstreamAddress::from_host(host, port).unwrap();
+    let dest = echo.local_addr().unwrap().port();
+    rules.set_default_negotiation(true);
+    for ep in [quic, &tcp] {
+        runtime::set_server_endpoint(ep.qualified_host(), ep.port);
+        let selected = rules
+            .access_upstream(ep, host, dest, Class::Tcp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.hop.endpoint, *ep);
+        assert_eq!(selected.wire, WireProtocol::V3);
+        let _peer = echo.accept().await.unwrap();
+    }
+    // A typed address is a listener preference, never a saved carrier grant.
+    let (generation, original) = rules.access_policy();
+    assert_eq!(generation, 0);
+    assert!(original.auto_nodes.is_empty() && original.upstream.is_none());
+    rules.set_default_negotiation(false);
+    assert!(!rules.has_access_upstream());
+    let mut update: Apply = serde_json::from_value(json!({
+        "expected_generation":0, "policy":{"version":1,"auto_nodes":[
+            {"node_id":"edge","mode":"auto","wire":"auto","min_wire":"legacy",
+             "endpoints":[quic, tcp],"legacy_baseline":[0,1],"setup_budget_ms":3000},
+            {"node_id":"other","mode":"auto","wire":"auto","min_wire":"legacy",
+             "endpoints":[{"host":"other.example","port":1081}],"legacy_baseline":[0],"setup_budget_ms":3000}
+        ]}
+    }))
+    .unwrap();
+    runtime::set_server_endpoint("unused.example".into(), 1081);
+    update.expected_generation = rules.apply_access(update.clone()).unwrap();
+    assert!(rules.access_status().selections.is_empty());
+
+    runtime::set_server_endpoint("quic://127.0.0.1".into(), quic.port);
+    for class in [Class::Tcp, Class::Dns, Class::Udp, Class::Icmp] {
+        let selected = rules
+            .access_upstream(quic, host, dest, class)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.wire, WireProtocol::V3);
+        assert_eq!(selected.hop.endpoint, *quic);
+        if matches!(class, Class::Tcp | Class::Dns) {
+            let (mut peer, _) = echo.accept().await.unwrap();
+            let mut stream = selected.stream;
+            stream.write_all(b"v3").await.unwrap();
+            let mut data = [0; 2];
+            peer.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"v3");
+        }
+    }
+    // Even while a manual switch and its policy update are separated, the
+    // TCP sibling must use this identity's automatic negotiation and floors.
+    runtime::set_server_endpoint(host.into(), port);
+    let selected = rules
+        .access_upstream(&tcp, host, dest, Class::Tcp)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.wire, WireProtocol::V3);
+    assert_eq!(selected.hop.endpoint, tcp);
+    let _peer = echo.accept().await.unwrap();
+    update.policy.auto_nodes[0].pinned_endpoint = Some(1);
+    update.expected_generation = rules.apply_access(update.clone()).unwrap();
+    runtime::set_server_endpoint("other.example".into(), 1081);
+    let view = rules.access_status();
+    assert_eq!(
+        view.selections[0].candidates[0].hop.node_id.as_str(),
+        "other"
+    );
+    let mut overlap = update.clone();
+    overlap.policy.auto_nodes[1].endpoints = vec![tcp.clone()];
+    assert!(matches!(
+        rules.apply_access(overlap),
+        Err(PolicyError::Invalid { .. })
+    ));
+    update.policy.auto_nodes.remove(0);
+    assert!(matches!(
+        rules.apply_access(update),
+        Err(PolicyError::Minimum)
+    ));
+    runtime::set_server_endpoint(host.into(), port);
+    let reopened = SiteRules::open(file).unwrap();
+    for selection in reopened.access_status().selections {
+        assert!(selection.bound);
+        assert_eq!(selection.candidates.len(), 1);
+        let pin = &selection.candidates[0];
+        assert_eq!(pin.hop.endpoint, tcp);
+        assert!(pin.legacy_locked);
+    }
+    runtime::set_server_endpoint("quic://127.0.0.1".into(), quic.port);
+}
+
+async fn start_relay(
+    exit: u16,
+    dir: &std::path::Path,
+    quic: Option<Arc<EndpointOwner>>,
+    tasks: &TaskTracker,
+    cancel: &CancellationToken,
+) -> u16 {
+    let nodes = Arc::new(NodeStore::new(dir.join("nodes.json")));
+    let relay = Arc::new(RelayManager::new(nodes.clone(), dir));
+    relay.set_config(proxy_core::relay::RelayConfig {
+        enabled: true,
+        targets: vec![proxy_core::relay::UpstreamTarget::node(format!(
+            "127.0.0.1:{exit}"
+        ))],
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tasks.spawn(run_server_with_listener(
+        listener,
+        ServerConfig {
+            nodes,
+            relay,
+            quic_endpoint: quic,
+            ..Default::default()
+        },
+        cancel.clone(),
+        None,
+    ));
+    port
+}
+
+// No scheduler or manual probe. The first user request alone must discover
+// both the relay and its exit, even with TCP first in a saved dual node.
+async fn cold_relay(exit: u16, tasks: &TaskTracker, cancel: &CancellationToken) {
+    for strict in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = tempfile::tempdir().unwrap();
+        let downstream = if strict {
+            start_relay(exit, inner.path(), None, tasks, cancel).await
+        } else {
+            exit
+        };
+        let quic = quinn::Endpoint::server(
+            server_config(CERT, KEY).unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let quic_port = quic.local_addr().unwrap().port();
+        let port = start_relay(
+            downstream,
+            dir.path(),
+            Some(Arc::new(EndpointOwner(quic))),
+            tasks,
+            cancel,
+        )
+        .await;
+
+        let rules = SiteRules::open(dir.path().join("rules.json")).unwrap();
+        let graph: Graph = serde_json::from_value(json!({
+            "id":"home","name":"Home","connect_timeout_ms":3000,
+            "chain":[{"node_id":"relay","host":"127.0.0.1","port":port},
+                     {"node_id":"relay","host":"127.0.0.1","port":quic_port,"transport":"quic"}]
+        }))
+        .unwrap();
+        let edit = serde_json::from_value(json!({
+            "expected_generation":0, "make_default":true,
+            "policy":{"id":"home","quality_failover":true,"tiers":[[0,1]],"wire":"auto",
+                "min_wire":if strict {"v3"} else {"legacy"},
+                "legacy_baseline":if strict {vec![]} else {vec![0,1]}}
+        }))
+        .unwrap();
+        rules.save_graph(graph.clone(), edit).unwrap();
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let Decision::Graph(graph_session) = rules.decide("127.0.0.1", port) else {
+            panic!("default graph");
+        };
+        let mut selected = rules
+            .access_graph(&graph_session, "127.0.0.1", port)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.hop, graph.chain[1]);
+        assert_eq!(selected.wire, WireProtocol::V3);
+        let (mut peer, _) = echo.accept().await.unwrap();
+        selected.stream.write_all(b"once").await.unwrap();
+        let mut payload = [0; 4];
+        peer.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"once");
+        assert_eq!(rules.activity()[0].flows[0].routes_60s, 1);
+    }
 }
 
 // An upgraded relay can authenticate management while its original exit
@@ -294,27 +490,7 @@ async fn control_only_relay(
         }
     });
     let dir = tempfile::tempdir().unwrap();
-    let nodes = Arc::new(NodeStore::new(dir.path().join("nodes.json")));
-    let relay = Arc::new(RelayManager::new(nodes.clone(), dir.path()));
-    relay.set_config(proxy_core::relay::RelayConfig {
-        enabled: true,
-        targets: vec![proxy_core::relay::UpstreamTarget::node(
-            old_addr.to_string(),
-        )],
-        ..Default::default()
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tasks.spawn(run_server_with_listener(
-        listener,
-        ServerConfig {
-            nodes,
-            relay,
-            ..Default::default()
-        },
-        cancel.clone(),
-        None,
-    ));
+    let port = start_relay(old_addr.port(), dir.path(), None, tasks, cancel).await;
     let mut graph: Graph = serde_json::from_value(json!({
         "id":"compat", "name":"Home", "connect_timeout_ms":3000,
         "chain":[{"node_id":"relay","host":"127.0.0.1","port":port}]
@@ -392,6 +568,42 @@ async fn control_only_relay(
     rules
         .delete_reviewed_graph(graph, current.generation)
         .unwrap();
+
+    // The same node can have an older endpoint and a verified v3 sibling.
+    // Confirm the latter before committing to any legacy forwarding stream.
+    let mixed = SiteRules::open(dir.path().join("mixed.json")).unwrap();
+    let graph: Graph = serde_json::from_value(json!({
+        "id":"mixed","name":"Mixed","connect_timeout_ms":3000,
+        "chain":[{"node_id":"dual","host":"127.0.0.1","port":port},
+                 {"node_id":"dual","host":"127.0.0.1","port":exit}]
+    }))
+    .unwrap();
+    let edit = serde_json::from_value(json!({
+        "expected_generation":0, "make_default":true,
+        "policy":{"id":"mixed","quality_failover":true,"wire":"auto",
+            "tiers":[[0,1]],"min_wire":"legacy","legacy_baseline":[0,1]}
+    }))
+    .unwrap();
+    mixed.save_graph(graph.clone(), edit).unwrap();
+    let Decision::Graph(session) = mixed.decide("127.0.0.1", address.port()) else {
+        panic!("default graph");
+    };
+    let selected = mixed
+        .access_graph(&session, "127.0.0.1", address.port())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.hop, graph.chain[1]);
+    assert_eq!(selected.wire, WireProtocol::V3);
+    let flow = &mixed.activity()[0].flows;
+    assert_eq!(flow.len(), 1);
+    assert_eq!(flow[0].routes_60s, 1);
+    let _peer = echo.accept().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), echo.accept())
+            .await
+            .is_err()
+    );
 }
 
 async fn stalled_http(

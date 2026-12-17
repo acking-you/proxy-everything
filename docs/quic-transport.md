@@ -5,7 +5,7 @@ A native session makes three independent choices:
 | Choice | Options | Selected by |
 | --- | --- | --- |
 | Carrier | TCP (default) or QUIC | The node address: `host` or `quic://host` |
-| Wire protocol | legacy (default) or v3 | `PROXY_WIRE_PROTOCOL` or the app setting ([v3](secure-transport-v3.md)) |
+| Wire protocol | Automatic, verified v3 preferred | Fixed CLI version via `PROXY_WIRE_PROTOCOL` or **Require v3** in the app ([v3](secure-transport-v3.md)) |
 | Destination | TCP, UDP association or ICMP | The request (`ProxyHeader.transport`) |
 
 QUIC replaces only the carrier. Every session keeps its legacy or v3 framing

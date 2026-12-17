@@ -14,9 +14,11 @@ App ─► local client (HTTP · SOCKS5 · TUN) ══ encrypted, over TCP or QU
 
 - **Encrypted native sessions**: TCP, UDP and ICMP payloads are always
   encrypted (AES-256-GCM), node probes included.
-- **Wire protocols**: legacy, the default, works with every deployed node; v3
-  needs no extra round trip.
-- **Carriers**: TCP by default, or TLS 1.3 QUIC per node. A switch affects new
+- **Wire protocols**. Automatic native connections prefer verified v3
+  forwarding per service. The v3 data handshake adds no round trip.
+  Approved older endpoints retain encrypted legacy compatibility.
+- **Carriers**. A bare address selects TCP. A catalogue node can offer TCP
+  and TLS 1.3 QUIC together. A cold tie on one node favors QUIC. A switch affects new
   sessions only. QUIC pools isolate connections that stop acknowledging traffic
   and optionally switch new sessions to a per-node standby UDP port when the
   primary port is unreachable, without replaying existing requests or falling
@@ -77,7 +79,7 @@ SOCKS5). Options, TOML configuration, SOCKS5 UDP and TUN are covered in
 
 | Setting | Default | Alternative | Before switching |
 | --- | --- | --- | --- |
-| Wire protocol | legacy | v3: `PROXY_WIRE_PROTOCOL=v3` or the app toggle | Upgrade every relay and server; `PROXY_REQUIRE_V3=1` then rejects legacy ([v3](docs/secure-transport-v3.md)) |
+| Wire protocol | Automatic on ordinary app and CLI connections | Require v3 with `PROXY_WIRE_PROTOCOL=v3` or **Require v3** | Verify every relay and exit before enforcing [v3](docs/secure-transport-v3.md) |
 | Carrier | TCP: a bare `host` | QUIC: `quic://host:port` | Deploy a QUIC listener with a certificate ([QUIC](docs/quic-transport.md)) |
 | Endpoint DNS | `auto` (DoH first) | `encrypted`, custom `https://` / `udp://`, or `system` | `auto` resists pollution opportunistically; strict lists fail closed unless they end in `system` ([endpoint DNS](docs/endpoint-dns.md)) |
 
@@ -99,6 +101,11 @@ endpoint, use it on its own or move it to the front of a graph. Returning to
 graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
+
+With 2.8.2 and native 0.13.4, single nodes in the catalogue also default to
+**Automatic**. A typed server uses only its configured socket. Keep **Require v3**
+off for automatic upgrades with approved legacy compatibility. A relay can
+answer a management Ping while its exits are still being checked.
 
 In **Website rules → Route graphs**, add a node once to compare its known
 TCP and QUIC endpoints. To try QUIC first and TCP only if it fails, expand
