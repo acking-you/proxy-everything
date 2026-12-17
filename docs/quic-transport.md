@@ -205,6 +205,13 @@ individual requests or a guarantee that every stream is making progress.
 Detection takes up to one sampling interval after the deadline; a fully idle
 connection first has to send its next keep-alive.
 
+With native route verification, the same samples request an earlier check
+after the greater of 2 seconds or 8 RTTs without a required ACK. Active
+routes use the existing probe scheduler. When another candidate is eligible,
+new sessions also recheck a suspect cached route within its existing setup
+budget. If verification fails, only an already authorized candidate can be
+tried, before forwarding. The hint leaves the connection and its streams open.
+
 **Server limits.** 64 concurrent handshakes, separate from 128 authenticated
 connections, so peers that never authenticate cannot displace clients. Streams
 are bounded per connection and by the header admission shared with TCP.

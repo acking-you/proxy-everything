@@ -174,7 +174,12 @@ impl Candidate {
         if !manual && info.unavailable_until > now {
             return (None, true);
         }
+        // Opening a stream on a pooled QUIC connection is local. Recheck
+        // delivery before the hard isolation timer, even with a fresh proof.
         let due = info.unavailable_until != 0
+            || (active
+                && policy.mode == ProbeMode::Native
+                && info.link.as_ref().is_some_and(|link| link.ack_delayed()))
             || info
                 .proof
                 .as_ref()

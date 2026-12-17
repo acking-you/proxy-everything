@@ -629,6 +629,11 @@ impl Store {
                     .iter()
                     .map(|p| {
                         let mut status = p.snapshot(class, now);
+                        // The graph's shared failure window can outlast a
+                        // candidate cooldown. Show what admission will use.
+                        if bound && group.id.is_some() && !eligible(&p.hop) {
+                            status.reachable = Some(false);
+                        }
                         status.legacy_locked = self.journal.requires_v3(p, class);
                         status
                     })
@@ -642,7 +647,7 @@ impl Store {
                     let selected = order
                         .iter()
                         .copied()
-                        .find(|&i| group.id.is_none() || eligible(&paths[i].hop));
+                        .find(|&i| candidates[i].reachable != Some(false));
                     let reason = if selected.is_none() {
                         Reason::NoCandidate
                     } else if order.first().copied() != selected {

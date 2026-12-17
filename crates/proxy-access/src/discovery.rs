@@ -12,9 +12,16 @@ use tokio::time::{Instant, timeout, timeout_at};
 use super::{AccessError, Candidate, Class, Group, Plan, ProbeMode, Store, WireChoice};
 
 #[derive(Clone, Copy)]
+enum Cache {
+    Use,
+    IfResponsive,
+    Refresh,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Check {
-    pub mode: ProbeMode,
-    pub force: bool,
+    mode: ProbeMode,
+    cache: Cache,
     deadline: Instant,
 }
 
@@ -22,17 +29,21 @@ impl Check {
     pub(super) fn new(mode: ProbeMode, force: bool) -> Self {
         Self {
             mode,
-            force,
+            cache: if force { Cache::Refresh } else { Cache::Use },
             deadline: Instant::now() + Duration::from_secs(3),
         }
     }
 
-    pub(super) fn for_dial(mode: ProbeMode, share: Duration) -> Self {
+    pub(super) fn for_dial(mode: ProbeMode, share: Duration, has_alternative: bool) -> Self {
         // Keep time for the actual session, including UDP readiness. A stalled
         // v3 check must not consume the whole share of an approved old peer.
         Self {
             mode,
-            force: false,
+            cache: if has_alternative && mode == ProbeMode::Native {
+                Cache::IfResponsive
+            } else {
+                Cache::Use
+            },
             deadline: Instant::now() + (share - share / 5).min(Duration::from_secs(3)),
         }
     }
@@ -432,20 +443,25 @@ impl Candidate {
     ) -> Result<Arc<Proof>, AccessError> {
         let Check {
             mode,
-            force,
+            cache,
             deadline,
         } = check;
+        let force = matches!(cache, Cache::Refresh);
         if !store.valid(plan) {
             return Err(AccessError::Stale);
         }
-        let before = {
+        let (before, refresh) = {
             let info = self.info.lock();
-            // A slow proactive refresh must not serialize new streams behind
-            // a network round trip while a usable proof is still current.
-            if !force && let Some(proof) = info.cached(mode, store.now()) {
+            // QUIC can open a stream locally while packets are being lost.
+            // Revalidate that link within its share of the setup deadline.
+            // Healthy cached dials need not wait behind background checks.
+            let refresh = force
+                || (matches!(cache, Cache::IfResponsive)
+                    && info.link.as_ref().is_some_and(|link| link.ack_delayed()));
+            if !refresh && let Some(proof) = info.cached(mode, store.now()) {
                 return Ok(proof);
             }
-            info.checked_ms
+            (info.checked_ms, refresh)
         };
         // Waiting on another caller is not a failed network check.
         let _permit = timeout_at(deadline, self.checking.lock())
@@ -470,7 +486,7 @@ impl Candidate {
                     AccessError::Unavailable
                 });
             }
-            if (!force || before != info.checked_ms)
+            if (!refresh || before != info.checked_ms)
                 && let Some(proof) = info.cached(mode, now)
             {
                 return Ok(proof);

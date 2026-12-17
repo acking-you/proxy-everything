@@ -96,6 +96,13 @@ async fn ping_and_late_success_cannot_rescue_an_isolated_graph_pin() {
             .clone()
     };
     let status = || rules.access_status(&profile, |_| true).selections.remove(0);
+    let blocked = rules.access_status(&profile, |hop| hop != &first.hop);
+    for selection in blocked.selections {
+        assert_eq!(selection.candidates[0].reachable, Some(false));
+        assert_eq!(selection.selected, Some(1));
+        assert_eq!(selection.reason, Reason::AlternativeUnavailable);
+    }
+    assert_eq!(status().selected, Some(0));
     let late = observe(&rules, first, 99);
     let tickets = [1, 2, 1].map(|target| observe(&rules, first, target));
     for (i, ticket) in tickets.into_iter().enumerate() {
@@ -276,7 +283,7 @@ async fn local_contention_and_stale_results_cannot_disqualify_a_current_pin() {
             &rules,
             &plan,
             group,
-            discovery::Check::for_dial(ProbeMode::Native, Duration::from_millis(250)),
+            discovery::Check::for_dial(ProbeMode::Native, Duration::from_millis(250), true),
         )
         .await
         .unwrap();

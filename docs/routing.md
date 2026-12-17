@@ -163,6 +163,10 @@ Older native libraries do not expose the new graph actions.
   required verification. Failures and timeouts advance to the next candidate.
   All unavailable or failed candidates produce a connection error. An exhausted
   graph never switches to direct access or another graph.
+- If a pooled QUIC link stops acknowledging data, native verification
+  [rechecks it early](quic-transport.md). A new request with an eligible
+  alternative can then use the next address in the graph. This works for
+  same-priority addresses and explicit QUIC → TCP chains.
 - A successful selection pins that stream. No application request is replayed,
   existing connections cannot migrate, and SOCKS5 UDP associations keep
   their existing lifetime and transport. The proxy header has no destination

@@ -479,12 +479,14 @@ impl Store {
                 .take_while(|&&p| paths[p].tier == path.tier)
                 .count();
             let mut share = deadline.saturating_duration_since(start) / remaining as u32;
-            if request.class == Class::Dns && pos + 1 < order.len() {
+            let has_alternative = pos + 1 < order.len();
+            if request.class == Class::Dns && has_alternative {
                 share = share.min(Duration::from_millis(1500));
             }
+            let check = Check::for_dial(request.mode, share, has_alternative);
             let result = timeout_at(
                 start + share,
-                self.dial(plan, group, path, &request, start + share),
+                self.dial(plan, group, path, &request, start + share, check),
             )
             .await
             .unwrap_or(Err(AccessError::Deadline));
@@ -547,11 +549,9 @@ impl Store {
         path: &Arc<Candidate>,
         request: &Request<'_>,
         deadline: Instant,
+        check: Check,
     ) -> Result<Selected, AccessError> {
-        let share = deadline.saturating_duration_since(Instant::now());
-        let proof = path
-            .verify(self, plan, group, Check::for_dial(request.mode, share))
-            .await?;
+        let proof = path.verify(self, plan, group, check).await?;
         let class = request.class;
         let wire = proof.wire(class).ok_or(AccessError::Minimum)?;
         if wire == WireProtocol::V3 && path.strategy.choice == Some(WireChoice::Auto) {
