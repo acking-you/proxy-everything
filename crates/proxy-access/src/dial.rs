@@ -17,8 +17,8 @@ use tokio::time::{Instant, timeout_at};
 
 use super::discovery::{Check, Proof};
 use super::{
-    Candidate, Class, GraphId, GraphRoute, Group, Hop, ObservationGuard, Outcome, Plan,
-    PolicyError, ProbeMode, Reason, Store, UpstreamSession, WireChoice,
+    Candidate, Class, ForwardingCheck, GraphId, GraphRoute, Group, Hop, ObservationGuard, Outcome,
+    Plan, PolicyError, ProbeMode, Reason, Store, UpstreamSession, WireChoice,
 };
 
 #[derive(Debug, Snafu)]
@@ -473,10 +473,11 @@ fn exhausted(paths: &[Arc<Candidate>], class: Class, now: u64) -> AccessError {
             return AccessError::Identity;
         }
         incompatible |= info.unavailable_until <= now
-            && info
-                .proof
-                .as_ref()
-                .is_some_and(|p| p.expires > now && p.unavailable(class));
+            && info.proof.as_ref().is_some_and(|p| {
+                p.expires > now
+                    && p.unavailable(class)
+                    && p.forwarding_check(class) != Some(ForwardingCheck::NoExit)
+            });
     }
     if incompatible {
         AccessError::Minimum
@@ -744,6 +745,9 @@ impl Store {
         proof: &Proof,
     ) -> Result<Selected, AccessError> {
         let class = request.class;
+        if proof.forwarding_check(class) == Some(ForwardingCheck::NoExit) {
+            return Err(AccessError::Unavailable);
+        }
         let (wire, checked) = if proof.needs_check(class) {
             let checked = path
                 .check_forwarding(self, plan, proof, class, deadline)

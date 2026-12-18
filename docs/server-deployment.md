@@ -19,7 +19,9 @@ every eligible native target confirms the service. For an incomplete report,
 0.13.5 clients can also check the exit that actually accepted the data stream.
 This works through an older transparent relay with a 0.13.5 native exit.
 A fresh successful check also lets a relay recover a reachable downstream
-after a failed startup check.
+after a failed startup check. Upgraded relays can explicitly report when
+no healthy exit remains. Older relays cannot distinguish that case from
+an unverified exit in their management reply.
 
 Version 0.6.20 understands v3 but predates both confirmation methods. A primary
 with that exit can still use its approved legacy baseline ahead of a v3 backup.

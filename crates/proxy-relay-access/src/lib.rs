@@ -81,6 +81,7 @@ impl Listeners {
         let mut reply = query.answer(snapshot.revision, snapshot.role, offers, sample);
         reply.ttl_s = snapshot.ttl;
         reply.path_depth = snapshot.depth;
+        reply.no_healthy_exit = snapshot.no_healthy_exit;
         reply
     }
 }
@@ -139,10 +140,18 @@ pub struct Snapshot {
     revision: Stamp,
     depth: u8,
     ttl: u16,
+    no_healthy_exit: bool,
     services: Services,
 }
 
 impl Snapshot {
+    /// Health is short-lived and cannot replace or extend a capability grant.
+    pub fn withdraw_unavailable(&mut self) {
+        self.no_healthy_exit = true;
+        self.services = Services::UNKNOWN;
+        self.ttl = self.ttl.min(2);
+    }
+
     fn allows(&self, wire: WireProtocol, service: Service) -> bool {
         self.services.mask(wire) & bit(service) != 0
     }
@@ -184,6 +193,9 @@ impl Peer {
             return None;
         }
         let mask = |wire| {
+            if reply.no_healthy_exit {
+                return 0;
+            }
             if reply.unmatched_port(endpoint, wire) {
                 return Services::UNMATCHED_PORT;
             }
@@ -325,6 +337,7 @@ impl Catalog {
             revision: self.revision,
             role: Role::Exit,
             ttl: 300,
+            no_healthy_exit: false,
             services: Services::ALL,
             depth: 0,
         };

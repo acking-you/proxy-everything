@@ -37,7 +37,9 @@ an approved legacy session on the primary before moving to a v3 backup.
 The next priority is used when the primary cannot connect within its
 budget or no permitted path remains. A verified v3 minimum, an explicit
 restriction, a failed identity check or isolation can prevent a retry.
-Only an explicit legacy-only offer is shown as v3 unsupported.
+Only an explicit legacy-only offer is shown as v3 unsupported. When a
+relay reports no healthy exit, the client can move on before a header is
+sent. It will recheck that report within two seconds on renewed demand.
 
 New graphs avoid isolated alternatives. Existing ungrouped chains keep
 their saved order. A classic graph retains its original forwarding behavior

@@ -528,12 +528,20 @@ impl Candidate {
             .as_ref()
             .is_some_and(|r| r.unmatched_port(endpoint, wire));
         let relay_pending = reply.as_ref().is_some_and(|r| r.relay_pending(endpoint));
+        let no_exit = reply.as_ref().is_some_and(|r| r.no_healthy_exit);
         let pending = wire == WireProtocol::V3
             && fixed.is_none()
+            && !no_exit
             && (reply.is_none() || relay_pending || remapped);
         if pending {
             proof.expires = proof.expires.min(store.now() + 10_000);
             proof.refresh = proof.refresh.min(now + (proof.expires - now) * 8 / 10);
+        }
+        if no_exit {
+            // Silence is compatible with old exits. An authenticated report
+            // that every configured target is down is an actual failure.
+            proof.expires = proof.expires.min(store.now() + 2_000);
+            proof.refresh = proof.refresh.min(proof.expires);
         }
         let baseline = old_verified || store.journal.requires_v3(self, Class::Control);
         // The authenticated relay may already require v3 for management.
@@ -554,6 +562,10 @@ impl Candidate {
             .into_iter()
             .enumerate()
         {
+            if no_exit {
+                proof.checks[idx] = Some(ForwardingCheck::NoExit);
+                continue;
+            }
             let supports = |v| {
                 reply.as_ref().is_some_and(|r| {
                     r.role != Role::Unknown

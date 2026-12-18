@@ -236,6 +236,7 @@ async fn scenario() {
     catalogue_nodes(&anchor, tcp_port, &echo).await;
     cold_relay(tcp_port, &tracker, &cancel).await;
     control_only_relay(&rules, proxy, tcp_port, &tracker, &cancel).await;
+    failed_exit(&echo, tcp_port, &tracker, &cancel).await;
     update.expected_generation = rules.access_policy().0;
     cancel.cancel();
     tracker.close();
@@ -533,6 +534,71 @@ async fn pending_primary(exit: u16, backup: u16, tasks: &TaskTracker, cancel: &C
             .await
             .is_err()
     );
+}
+
+// A valid entry Ping can coexist with a real downstream connection
+// refusal. Writing a legacy header into that dead end would lose the payload.
+async fn failed_exit(
+    echo: &TcpListener,
+    backup: u16,
+    tasks: &TaskTracker,
+    cancel: &CancellationToken,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let down = tokio::net::TcpSocket::new_v4().unwrap();
+    down.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let relay = start_relay(
+        down.local_addr().unwrap().port(),
+        dir.path(),
+        None,
+        tasks,
+        cancel,
+    )
+    .await;
+    let rules = SiteRules::open(dir.path().join("offline.json")).unwrap();
+    let graph: Graph = serde_json::from_value(json!({
+        "id":"offline","name":"Offline","connect_timeout_ms":3000,
+        "chain":[{"node_id":"entry","host":"127.0.0.1","port":relay},
+                 {"node_id":"backup","host":"127.0.0.1","port":backup}]
+    }))
+    .unwrap();
+    let edit = serde_json::from_value(json!({
+        "expected_generation":0,"make_default":true,
+        "policy":{"id":"offline","quality_failover":true,"wire":"auto",
+            "min_wire":"legacy","legacy_baseline":[0,1]}
+    }))
+    .unwrap();
+    rules.save_graph(graph.clone(), edit).unwrap();
+    let port = echo.local_addr().unwrap().port();
+    let Decision::Graph(session) = rules.decide("127.0.0.1", port) else {
+        panic!("default graph")
+    };
+    let mut selected = rules
+        .access_graph(&session, "127.0.0.1", port)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(selected.hop, graph.chain[1]);
+    let (mut destination, _) = echo.accept().await.unwrap();
+    selected.stream.write_all(b"once").await.unwrap();
+    let mut payload = [0; 4];
+    destination.read_exact(&mut payload).await.unwrap();
+    assert_eq!(&payload, b"once");
+    let report = rules.access_status();
+    let first = &report
+        .selections
+        .iter()
+        .find(|s| s.service == Class::Tcp)
+        .unwrap()
+        .candidates[0];
+    // A bound non-listening socket either refuses the handshake or lets
+    // it time out, depending on the OS. Neither is a usable legacy path.
+    if first.reachable != Some(false) {
+        assert_eq!(first.control_wire, Some(WireProtocol::V3));
+        assert_eq!(first.forwarding_check, Some(ForwardingCheck::NoExit));
+        assert!(first.service_unavailable);
+    }
+    assert_eq!(rules.activity()[0].flows.len(), 1);
 }
 
 async fn start_relay(

@@ -135,6 +135,7 @@ impl Query {
             role,
             ttl_s: 300,
             path_depth: 0,
+            no_healthy_exit: false,
             offers: self.offers.then_some(offers),
             downlink: downlink.filter(|d| self.downlink && d.valid()),
         }
@@ -173,6 +174,10 @@ pub struct Reply {
     /// Longest native relay chain behind this listener. Saturation withdraws
     /// the data guarantee instead of recursively querying remote listeners.
     pub path_depth: u8,
+    /// The relay currently has no eligible downstream for either wire.
+    /// Missing on older peers and distinct from an incomplete offer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_healthy_exit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offers: Option<Vec<Offer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,6 +232,8 @@ struct RawReply {
     role: String,
     #[serde(default)]
     path_depth: u8,
+    #[serde(default)]
+    no_healthy_exit: bool,
     #[serde(default, deserialize_with = "present")]
     offers: Option<Vec<RawOffer>>,
     #[serde(default, deserialize_with = "present")]
@@ -465,6 +472,7 @@ fn reply(payload: &[u8], query: Query) -> Result<Option<Reply>> {
         id: body.id,
         role,
         path_depth: body.path_depth,
+        no_healthy_exit: body.no_healthy_exit && matches!(role, Role::Relay | Role::External),
         revision: body.revision,
         ttl_s: body.ttl_s.min(300),
         offers: body
@@ -699,7 +707,19 @@ mod tests {
         .unwrap();
         let legacy: ControlResponse = serde_json::from_slice(&bytes).unwrap();
         assert!(matches!(legacy.result, Some(ControlResult::Pong)));
-        assert_eq!(reply(&bytes, q).unwrap().unwrap().revision, access.revision);
+        let original = reply(&bytes, q).unwrap().unwrap();
+        assert_eq!(original.revision, access.revision);
+        assert!(!original.no_healthy_exit);
+        let mut offline = q.answer(Stamp::random(), Role::Relay, Vec::new(), None);
+        offline.no_healthy_exit = true;
+        let bytes = serde_json::to_vec(&Envelope {
+            message: &pong,
+            access: &offline,
+        })
+        .unwrap();
+        let legacy: ControlResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(legacy.result, Some(ControlResult::Pong)));
+        assert!(reply(&bytes, q).unwrap().unwrap().no_healthy_exit);
         assert!(matches!(
             reply(&bytes, Query::discover()),
             Err(ControlError::InvalidAccess)

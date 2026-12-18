@@ -26,6 +26,12 @@ pub(super) async fn handle_control_session(
 ) -> Result<()> {
     while let Some((request, query)) = codec.read_access_request().await.context(ControlSnafu)? {
         if encrypted && let Some(query) = query {
+            if query.offers {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => return Ok(()),
+                    () = ctx.relay.await_initial_health() => {}
+                }
+            }
             let answer = ctx.access.answer(
                 query,
                 ctx.relay.access_snapshot(query.offers),

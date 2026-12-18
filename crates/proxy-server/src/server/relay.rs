@@ -28,6 +28,7 @@ fn default_config_dir() -> PathBuf {
 pub struct RelayManager {
     access: RwLock<super::access::Catalog>,
     requested: tokio::sync::Notify,
+    initial_health: tokio::sync::watch::Sender<bool>,
     config: RwLock<RelayConfig>,
     balancer: RwLock<Balancer>,
     nodes: Arc<NodeStore>,
@@ -50,6 +51,7 @@ impl RelayManager {
         let manager = Self {
             access: RwLock::default(),
             requested: tokio::sync::Notify::new(),
+            initial_health: tokio::sync::watch::Sender::new(false),
             config: RwLock::new(config),
             balancer: RwLock::new(balancer),
             nodes,
@@ -89,10 +91,33 @@ impl RelayManager {
         self.balancer.read().select()
     }
 
+    /// Newly configured targets start optimistically healthy for fixed
+    /// traffic. An access query must not mistake that initial value for a
+    /// confirmed path. Join the worker once, without dialing from control.
+    pub(super) async fn await_initial_health(&self) {
+        if *self.initial_health.borrow() || !self.is_enabled() {
+            return;
+        }
+        let mut health = self.initial_health.subscribe();
+        let _ = tokio::time::timeout(PING_TIMEOUT, health.wait_for(|ready| *ready)).await;
+    }
+
     pub(super) fn access_snapshot(&self, request: bool) -> super::access::Snapshot {
         let mut catalog = self.access.write();
         let now = tokio::time::Instant::now();
-        let snapshot = catalog.snapshot(now, request);
+        let mut snapshot = catalog.snapshot(now, request);
+        // A control-only offer can still describe a healthy old exit. Only
+        // withdraw it when the same selection used for data has no route.
+        if request
+            && catalog.enabled()
+            && !self.balancer.read().has_eligible(|target| {
+                [WireProtocol::V3, WireProtocol::Legacy]
+                    .into_iter()
+                    .any(|wire| catalog.accepts(target, wire, None, now))
+            })
+        {
+            snapshot.withdraw_unavailable();
+        }
         if request && catalog.refresh_due(now) {
             self.requested.notify_one();
         }
@@ -122,60 +147,50 @@ impl RelayManager {
         else {
             return;
         };
-        // A relay can start just before its exit. Its first failed carrier
-        // check must not outlive a later successful discovery on that pin.
-        let mut unavailable = self
-            .balancer
-            .read()
-            .get_statuses()
-            .into_iter()
-            .filter(|target| !target.healthy)
-            .map(|target| (target.addr.clone(), target))
-            .collect::<HashMap<_, _>>();
-        let record = |addr: String, sample: Option<super::access::Peer>, recovered: bool| {
-            let mut catalog = self.access.write();
-            if !catalog.current(generation) {
-                return;
-            }
-            if recovered {
-                self.mark_healthy(&addr);
-            }
-            catalog.record(generation, &addr, sample);
-        };
+        let record =
+            |addr: String, sample: Option<super::access::Peer>, reachable: Option<bool>| {
+                let mut catalog = self.access.write();
+                if !catalog.current(generation) {
+                    return;
+                }
+                match reachable {
+                    Some(true) => self.mark_healthy(&addr),
+                    Some(false) => self.mark_unhealthy(&addr),
+                    None => {}
+                }
+                catalog.record(generation, &addr, sample);
+            };
         let mut tasks = tokio::task::JoinSet::new();
         for addr in targets {
             if !self.access.read().current(generation) {
                 return;
             }
-            let inactive = unavailable.remove(&addr);
             tasks.spawn(async move {
                 let deadline = tokio::time::Instant::now() + PING_TIMEOUT;
                 let sample = tokio::time::timeout_at(deadline, super::access::verify(&addr))
                     .await
                     .ok()
                     .flatten();
-                // Older exits send an ordinary Pong. Check reachability
-                // independently without granting any service or wire version.
-                let recovered = match inactive {
-                    None => false,
-                    Some(target) => {
-                        sample.is_some()
-                            || tokio::time::timeout_at(deadline, ping_target(&target))
-                                .await
-                                .unwrap_or(false)
-                    }
+                // A plain Pong or a separately keyed management endpoint
+                // can still carry data. Only change health on a real result.
+                let reachable = if sample.is_some() {
+                    Some(true)
+                } else {
+                    tokio::time::timeout_at(deadline, ping_target(&addr))
+                        .await
+                        .ok()
                 };
-                (addr, sample, recovered)
+                (addr, sample, reachable)
             });
             if tasks.len() >= 4
-                && let Some(Ok((addr, sample, recovered))) = tasks.join_next().await
+                && let Some(Ok((addr, sample, reachable))) = tasks.join_next().await
             {
-                record(addr, sample, recovered);
+                record(addr, sample, reachable);
             }
         }
         while let Some(result) = tasks.join_next().await {
-            if let Ok((addr, sample, recovered)) = result {
-                record(addr, sample, recovered);
+            if let Ok((addr, sample, reachable)) = result {
+                record(addr, sample, reachable);
             }
         }
     }
@@ -270,6 +285,12 @@ impl RelayManager {
     }
 
     async fn check_targets(&self) {
+        let mut initial = Some(&self.initial_health);
+        let mut finish_startup = || {
+            if let Some(ready) = initial.take() {
+                ready.send_replace(true);
+            }
+        };
         let mut last_check: HashMap<String, Instant> = HashMap::new();
         let mut ticker = tokio::time::interval(HEALTH_CHECK_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -277,6 +298,7 @@ impl RelayManager {
             ticker.tick().await;
 
             if !self.is_enabled() {
+                finish_startup();
                 continue;
             }
 
@@ -299,15 +321,17 @@ impl RelayManager {
                 }
                 *last = now;
 
-                let addr = target.addr.clone();
-                let ok = ping_target(&target).await;
+                let addr = target.addr;
+                let ok = ping_target(&addr).await;
                 if ok {
                     self.mark_healthy(&addr);
+                    finish_startup();
                 } else {
                     self.mark_unhealthy(&addr);
                 }
             }
 
+            finish_startup();
             last_check.retain(|addr, _| current.contains_key(addr));
         }
     }
@@ -423,15 +447,15 @@ async fn resolves(host: &str) -> bool {
         .is_ok()
 }
 
-async fn ping_target(target: &proxy_core::relay::TargetStatus) -> bool {
-    if let Ok(endpoint) = proxy_core::upstream::UpstreamAddress::parse(&target.addr) {
+async fn ping_target(addr: &str) -> bool {
+    if let Ok(endpoint) = proxy_core::upstream::UpstreamAddress::parse(addr) {
         return resolves(&endpoint.host).await
             && matches!(
                 tokio::time::timeout(PING_TIMEOUT, endpoint.probe()).await,
                 Ok(Ok(()))
             );
     }
-    let Ok(proxy) = ExternalProxyTarget::parse(&target.addr) else {
+    let Ok(proxy) = ExternalProxyTarget::parse(addr) else {
         return false;
     };
     if !resolves(&proxy.host).await {
@@ -468,7 +492,17 @@ mod tests {
         manager.set_enabled(true);
         manager.mark_unhealthy(&addr);
         assert!(manager.select().is_none());
-        manager.access_snapshot(true);
+        let unavailable = || {
+            super::super::access::Listeners::new(Some(1081), None)
+                .answer(
+                    proxy_core::control::access::Query::discover(),
+                    manager.access_snapshot(true),
+                    false,
+                    None,
+                )
+                .no_healthy_exit
+        };
+        assert!(unavailable());
         // Reproduce a data-only peer which closes management probes. A
         // successful carrier recheck restores eligibility, not capabilities.
         let reject = async {
@@ -476,6 +510,7 @@ mod tests {
             drop(stream);
         };
         tokio::join!(reject, manager.refresh_access());
+        assert!(!unavailable());
         assert_eq!(manager.select().unwrap().addr, addr);
         assert!(
             manager

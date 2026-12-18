@@ -201,6 +201,7 @@ pub enum ForwardingCheck {
     Pending,
     Confirmed,
     NoReply,
+    NoExit,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -214,7 +215,7 @@ pub struct CandidateStatus {
     /// Unknown while the downstream or its capabilities are unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_supported: Option<bool>,
-    /// Evidence from the selected exit on a v3 data stream, separate from Ping.
+    /// Per-service exit check or a verified report of no reachable relay target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarding_check: Option<ForwardingCheck>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
