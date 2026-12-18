@@ -12,7 +12,7 @@ use proxy_core::nodes::NodeStore;
 use proxy_core::quic::{EndpointOwner, configure_trust, server_config};
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol, set_wire_protocol};
 use proxy_core::upstream::UpstreamAddress;
-use proxy_routing::access::{AccessError, Apply, Class, PolicyError};
+use proxy_routing::access::{AccessError, Apply, Class, ForwardingCheck, PolicyError};
 use proxy_routing::{Decision, Graph, GraphEdit, SiteRules};
 use proxy_server::{RelayManager, ServerConfig, run_server_with_listener};
 use serde_json::json;
@@ -232,7 +232,7 @@ async fn scenario() {
     })
     .await
     .unwrap();
-    independent_control_key(&echo, &tracker, &cancel).await;
+    independent_control_key(&echo, tcp_port, &tracker, &cancel).await;
     catalogue_nodes(&anchor, tcp_port, &echo).await;
     cold_relay(tcp_port, &tracker, &cancel).await;
     control_only_relay(&rules, proxy, tcp_port, &tracker, &cancel).await;
@@ -260,6 +260,7 @@ async fn scenario() {
 
 async fn independent_control_key(
     echo: &TcpListener,
+    backup: u16,
     tasks: &TaskTracker,
     cancel: &CancellationToken,
 ) {
@@ -291,6 +292,7 @@ async fn independent_control_key(
         cancel.clone(),
         None,
     ));
+    pending_primary(endpoints[0].port, backup, tasks, cancel).await;
     for ep in endpoints {
         runtime::set_server_endpoint(ep.qualified_host(), ep.port);
         let rules =
@@ -438,6 +440,101 @@ async fn catalogue_nodes(quic: &UpstreamAddress, port: u16, echo: &TcpListener) 
     runtime::set_server_endpoint("quic://127.0.0.1".into(), quic.port);
 }
 
+// The relay can authenticate its own management traffic even when the
+// exit uses an independent control key. A second, fully advertised node
+// must not win merely because the first cannot publish a service list.
+async fn pending_primary(exit: u16, backup: u16, tasks: &TaskTracker, cancel: &CancellationToken) {
+    let dir = tempfile::tempdir().unwrap();
+    let quic = quinn::Endpoint::server(
+        server_config(CERT, KEY).unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let udp = quic.local_addr().unwrap().port();
+    let tcp = start_relay(
+        exit,
+        dir.path(),
+        Some(Arc::new(EndpointOwner(quic))),
+        tasks,
+        cancel,
+    )
+    .await;
+    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = echo.local_addr().unwrap().port();
+    for (index, transport) in ["tcp", "quic"].into_iter().enumerate() {
+        let rules = SiteRules::open(dir.path().join(format!("priority-{index}.json"))).unwrap();
+        let graph: Graph = serde_json::from_value(json!({
+            "id":"home","name":"Home","connect_timeout_ms":3000,
+            "chain":[{"node_id":"relay","host":"127.0.0.1","port":if index==0 {tcp} else {udp},"transport":transport},
+                     {"node_id":"backup","host":"127.0.0.1","port":backup}]
+        })).unwrap();
+        let edit = serde_json::from_value(json!({
+            "expected_generation":0,"make_default":true,
+            "policy":{"id":"home","quality_failover":true,"wire":"auto",
+              "min_wire":if index==0 {"legacy"} else {"v3"},
+              "legacy_baseline":if index==0 {vec![0,1]} else {vec![]}}
+        }))
+        .unwrap();
+        rules.save_graph(graph.clone(), edit).unwrap();
+        if index == 1 {
+            // A manual check must reach the exit without opening a destination,
+            // raising a data floor, or contributing any graph traffic.
+            tokio::select! {
+                biased;
+                () = rules.drive() => panic!("scheduler stopped"),
+                () = async {
+                    assert_eq!(rules.refresh_access(&graph.chain[0].node_id).unwrap(), 1);
+                    loop {
+                        let status = rules.access_status();
+                        let primary = &status.selections.iter().find(|s| s.service == Class::Tcp).unwrap().candidates[0];
+                        if primary.forwarding_check == Some(ForwardingCheck::Confirmed) {
+                            assert_eq!(primary.wire, Some(WireProtocol::V3));
+                            assert!(!primary.legacy_locked);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            assert!(rules.activity().iter().all(|g| g.flows.is_empty()));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), echo.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        for i in 1..=2 {
+            let Decision::Graph(session) = rules.decide("127.0.0.1", port) else {
+                panic!("default graph")
+            };
+            let mut selected = rules
+                .access_graph(&session, "127.0.0.1", port)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.hop, graph.chain[0]);
+            assert_eq!(selected.wire, WireProtocol::V3);
+            let (mut peer, _) = echo.accept().await.unwrap();
+            selected.stream.write_all(b"once").await.unwrap();
+            let mut payload = [0; 4];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"once");
+            let activity = rules.activity();
+            let [flow] = activity[0].flows.as_slice() else {
+                panic!("only the primary may carry traffic")
+            };
+            assert_eq!(flow.hop, graph.chain[0]);
+            assert_eq!(flow.routes_60s, i);
+            assert_eq!(flow.active_v3, 1);
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), echo.accept())
+            .await
+            .is_err()
+    );
+}
+
 async fn start_relay(
     exit: u16,
     dir: &std::path::Path,
@@ -560,6 +657,10 @@ async fn control_only_relay(
 ) {
     let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let old_addr = old.local_addr().unwrap();
+    // First close an unknown v3 request, then simulate a silent old
+    // exit. Neither case may send a destination to the backup first.
+    let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pending = stall.clone();
     let stop = cancel.clone();
     let copies = tasks.clone();
     tasks.spawn(async move {
@@ -570,12 +671,22 @@ async fn control_only_relay(
             };
             let (mut client, _) = incoming.unwrap();
             let stop = stop.clone();
+            let pending = pending.clone();
             copies.spawn(async move {
                 tokio::select! {
                     () = stop.cancelled() => (),
                     () = async {
                         let mut prefix = [0; 4];
-                        if client.read_exact(&mut prefix).await.is_err() || prefix == proxy_core::secure_transport::MAGIC {
+                        if client.read_exact(&mut prefix).await.is_err() {
+                            return;
+                        }
+                        if prefix == proxy_core::secure_transport::MAGIC {
+                            let mut flags = [0; 2];
+                            if client.read_exact(&mut flags).await.is_ok() && flags == [3, 0]
+                                && pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                let _ = tokio::io::copy(&mut client, &mut tokio::io::sink()).await;
+                            }
                             return;
                         }
                         let mut server = TcpStream::connect(("127.0.0.1", exit)).await.unwrap();
@@ -620,6 +731,7 @@ async fn control_only_relay(
         assert_eq!(status.selected, None);
         let pin = &status.candidates[0];
         assert!(pin.service_unavailable);
+        assert_eq!(pin.forwarding_check, Some(ForwardingCheck::NoReply));
         assert_eq!(pin.control_wire, Some(WireProtocol::V3));
         assert_eq!(pin.v3_supported, None);
     }
@@ -634,9 +746,19 @@ async fn control_only_relay(
         "min_wire":"legacy","legacy_baseline":[0]}
     }))
     .unwrap();
+    // Place a fully v3-capable backup after an older, usable relay.
+    // Automatic version selection may not change the priority order.
+    graph.chain.push(
+        serde_json::from_value(json!({
+            "node_id":"backup", "host":"127.0.0.1", "port":exit
+        }))
+        .unwrap(),
+    );
     graph.name = "Repaired".into();
+    stall.store(true, std::sync::atomic::Ordering::Release);
     rules.save_graph(graph.clone(), edit).unwrap();
     let mut stream = connect(proxy, address).await;
+    assert!(!stall.load(std::sync::atomic::Ordering::Acquire));
     let (mut peer, _) = echo.accept().await.unwrap();
     exchange(&mut stream, &mut peer, b"first and only payload").await;
     let current = rules.access_status();
@@ -649,13 +771,23 @@ async fn control_only_relay(
     assert_eq!(pin.control_wire, Some(WireProtocol::V3));
     assert_eq!(pin.wire, Some(WireProtocol::Legacy));
     assert!(!pin.service_unavailable);
-    assert_eq!(current.locked_nodes, view.locked_nodes);
+    assert_eq!(pin.forwarding_check, Some(ForwardingCheck::NoReply));
+    assert!(!pin.legacy_locked);
+    assert_eq!(
+        current
+            .locked_nodes
+            .iter()
+            .filter(|id| **id != graph.chain[1].node_id)
+            .collect::<Vec<_>>(),
+        view.locked_nodes.iter().collect::<Vec<_>>(),
+    );
     let activity = rules.activity();
     let flow = &activity
         .iter()
         .find(|g| g.graph_id == graph.id)
         .unwrap()
         .flows[0];
+    assert_eq!(flow.hop, graph.chain[0]);
     assert_eq!(
         (flow.active_legacy, flow.active_v3, flow.routes_60s),
         (1, 0, 1)

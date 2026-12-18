@@ -102,10 +102,13 @@ graph routing restores the saved website and default choices. See
 [route graphs and node health](docs/routing.md) for setup, recovery limits and
 a complete example.
 
-With 2.8.2 and native 0.13.4, single nodes in the catalogue also default to
+With 2.8.3 and native 0.13.5, single nodes in the catalogue also default to
 **Automatic**. A typed server uses only its configured socket. Keep **Require v3**
 off for automatic upgrades with approved legacy compatibility. A relay can
-answer a management Ping while its exits are still being checked.
+answer a management Ping while its exits are still being checked. The
+client checks the actual exit before it sends a destination. When an older
+exit gives no confirmation, the primary can still use its approved legacy
+session ahead of a v3 backup.
 
 In **Website rules → Route graphs**, add a node once to compare its known
 TCP and QUIC endpoints. To try QUIC first and TCP only if it fails, expand

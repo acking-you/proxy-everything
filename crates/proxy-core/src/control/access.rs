@@ -192,6 +192,24 @@ impl Reply {
                 .is_none_or(|offer| offer.services == [Service::Control])
     }
 
+    /// A listener behind port translation may list only its bound port.
+    /// This is grounds to check an already authorized pin, never to trust
+    /// another socket's services or invent an alternate address.
+    pub fn unmatched_port(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> bool {
+        let Some(offers) = self.offers.as_ref() else {
+            return false;
+        };
+        matches!(self.role, Role::Relay | Role::Exit)
+            && !offers
+                .iter()
+                .any(|o| o.carrier == endpoint.carrier && o.port.get() == endpoint.port)
+            && offers.iter().any(|o| {
+                o.carrier == endpoint.carrier
+                    && o.wire == wire
+                    && o.services.contains(&Service::Control)
+            })
+    }
+
     pub fn offer(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> Option<&Offer> {
         self.offers
             .as_ref()?

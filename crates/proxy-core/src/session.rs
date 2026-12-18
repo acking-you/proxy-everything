@@ -1,9 +1,12 @@
 //! Application sessions always protect native proxy payloads. Runtime protocol
 //! selection belongs here, not in HTTP, SOCKS, TUN, or the FFI probe.
 
+mod forwarding;
+
 use std::borrow::Cow;
 use std::time::Duration;
 
+pub use forwarding::{CheckedV3, FORWARD_READY_V1, ForwardRequest};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 

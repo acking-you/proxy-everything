@@ -8,10 +8,13 @@ use proxy_core::control::access::{
 };
 use proxy_core::control::{ControlClient, ControlError, ControlResult};
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
-use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
+use proxy_core::session::CheckedV3;
+use proxy_core::upstream::{Carrier, CarrierStream, UpstreamAddress, UpstreamIo};
 use tokio::time::{Instant, timeout, timeout_at};
 
-use super::{AccessError, Candidate, Class, Group, Plan, ProbeMode, Store, WireChoice};
+use super::{
+    AccessError, Candidate, Class, ForwardingCheck, Group, Plan, ProbeMode, Store, WireChoice,
+};
 
 #[derive(Clone, Copy)]
 enum Cache {
@@ -63,6 +66,7 @@ pub(super) struct Proof {
     pub management: Vec<UpstreamAddress>,
     pub(super) data: [Option<WireProtocol>; 3],
     v3: [Option<bool>; 3],
+    checks: [Option<ForwardingCheck>; 3],
 }
 
 impl Proof {
@@ -75,8 +79,39 @@ impl Proof {
         }
     }
 
+    fn slot(class: Class) -> Option<usize> {
+        match class {
+            Class::Control => None,
+            Class::Tcp | Class::Dns => Some(0),
+            Class::Udp => Some(1),
+            Class::Icmp => Some(2),
+        }
+    }
+
+    pub(super) fn forwarding_check(&self, class: Class) -> Option<ForwardingCheck> {
+        self.checks[Self::slot(class)?]
+    }
+
+    pub(super) fn needs_check(&self, class: Class) -> bool {
+        matches!(
+            self.forwarding_check(class),
+            Some(ForwardingCheck::Pending | ForwardingCheck::Confirmed)
+        )
+    }
+
+    pub(super) fn record_check(&mut self, class: Class, confirmed: bool) {
+        let Some(idx) = Self::slot(class) else { return };
+        if confirmed {
+            self.data[idx] = Some(WireProtocol::V3);
+            self.v3[idx] = Some(true);
+            self.checks[idx] = Some(ForwardingCheck::Confirmed);
+        } else {
+            self.checks[idx] = Some(ForwardingCheck::NoReply);
+        }
+    }
+
     pub fn unavailable(&self, class: Class) -> bool {
-        self.refresh != 0 && self.wire(class).is_none()
+        self.refresh != 0 && self.wire(class).is_none() && !self.needs_check(class)
     }
 
     pub fn wire(&self, class: Class) -> Option<WireProtocol> {
@@ -121,6 +156,7 @@ impl Proof {
             management: Vec::new(),
             data: [None; 3],
             v3: [None; 3],
+            checks: [None; 3],
         }
     }
 }
@@ -181,7 +217,9 @@ async fn ping(
             .is_some_and(|r| Some(r.revision) != previous && r.relay_pending(endpoint))
     {
         let left = deadline.saturating_duration_since(Instant::now());
-        let until = Instant::now() + (left - left / 8).min(Duration::from_millis(1500));
+        // Reserve the rest for an independent data check. Repeating a
+        // management question cannot confirm a permanently older exit.
+        let until = Instant::now() + (left / 2).min(Duration::from_millis(1000));
         for wait in RELAY_RECHECK_DELAYS {
             if until.saturating_duration_since(Instant::now()) <= wait {
                 break;
@@ -280,6 +318,23 @@ impl Candidate {
             return Err(AccessError::Minimum);
         }
         Ok(())
+    }
+
+    pub(super) async fn check_carrier(
+        &self,
+        store: &Store,
+        plan: &Plan,
+        class: Class,
+    ) -> Result<CarrierStream, AccessError> {
+        self.authorize_probe(store, plan, class, WireProtocol::V3)?;
+        let carrier = self
+            .hop
+            .endpoint
+            .connect()
+            .await
+            .map_err(|source| AccessError::Carrier { source })?;
+        self.authorize_probe(store, plan, class, WireProtocol::V3)?;
+        Ok(carrier)
     }
 
     async fn discover(
@@ -387,6 +442,15 @@ impl Candidate {
                     old = &mut old => (new.await, old),
                 };
                 match (new, old) {
+                    (Ok((r, _)), Err(error))
+                        if error.hard()
+                            && r.as_ref().is_none_or(|r| {
+                                r.relay_pending(endpoint)
+                                    || r.unmatched_port(endpoint, WireProtocol::V3)
+                            }) =>
+                    {
+                        return Err(error);
+                    }
                     (Ok((r, h)), old) => (WireProtocol::V3, r, h, old.is_ok()),
                     (Err(error), _) if error.hard() => return Err(error),
                     (Err(_), Ok((r, h))) => (WireProtocol::Legacy, r, h, true),
@@ -457,6 +521,35 @@ impl Candidate {
             });
         }
 
+        // Only an authenticated reply from this pinned socket can initiate
+        // an exit check. A public port may differ from the bound port. Do
+        // not import any service or address from a different socket.
+        let remapped = reply
+            .as_ref()
+            .is_some_and(|r| r.unmatched_port(endpoint, wire));
+        let relay_pending = reply.as_ref().is_some_and(|r| r.relay_pending(endpoint));
+        let pending = wire == WireProtocol::V3
+            && fixed.is_none()
+            && (reply.is_none() || relay_pending || remapped);
+        if pending {
+            proof.expires = proof.expires.min(store.now() + 10_000);
+            proof.refresh = proof.refresh.min(now + (proof.expires - now) * 8 / 10);
+        }
+        let baseline = old_verified || store.journal.requires_v3(self, Class::Control);
+        // The authenticated relay may already require v3 for management.
+        // The configured legacy data permission is independent of a second
+        // management Ping. A missing legacy offer is still a refusal.
+        let compatible = match &reply {
+            None => baseline,
+            Some(r) if remapped => baseline && r.unmatched_port(endpoint, WireProtocol::Legacy),
+            Some(r) => {
+                r.role == Role::Relay
+                    && r.offer(endpoint, WireProtocol::Legacy)
+                        .is_some_and(|o| o.services == [Service::Control])
+                    && (baseline || (pending && self.strategy.baseline))
+            }
+        };
+
         for (idx, class) in [Class::Tcp, Class::Udp, Class::Icmp]
             .into_iter()
             .enumerate()
@@ -473,12 +566,11 @@ impl Candidate {
             let v3 = supports(WireProtocol::V3);
             let old = supports(WireProtocol::Legacy);
             proof.v3[idx] = (v3 || old).then_some(v3);
-            let baseline = old_verified || store.journal.requires_v3(self, Class::Control);
             let selected = if fixed.is_some() && reply.is_none() || supports(wire) {
                 Some(wire)
             } else if wire == WireProtocol::V3
                 && class == Class::Tcp
-                && reply.is_none()
+                && pending
                 && let Some(source) = &plan.source
                 && let Ok(_permit) = plan.checks.enter(&self.hop.node_id, probe_deadline).await
                 && timeout_at(probe_deadline, source.validate(self, wire, store, plan))
@@ -488,21 +580,38 @@ impl Candidate {
                 Some(wire)
             } else if fixed != Some(WireProtocol::V3)
                 && self.legacy_allowed(store, class)
-                && baseline
-                && (old
-                    || reply.as_ref().is_none_or(|r| {
-                        r.role == Role::Relay
-                            && r.offer(endpoint, WireProtocol::Legacy)
-                                .is_some_and(|o| o.services == [Service::Control])
-                    }))
+                && ((old && baseline) || compatible)
             {
                 Some(WireProtocol::Legacy)
             } else {
                 None
             };
             proof.data[idx] = selected;
+            if pending && selected != Some(WireProtocol::V3) {
+                proof.checks[idx] = Some(ForwardingCheck::Pending);
+            }
             if selected == Some(WireProtocol::V3) && fixed.is_none() {
                 proof.v3[idx] = Some(true);
+            }
+        }
+        if matches!(check.cache, Cache::Refresh) && proof.needs_check(Class::Tcp) {
+            // Manual and scheduled checks must not open a destination or
+            // consume the stream reserved for a later application request.
+            let probe = async {
+                let _permit = plan.checks.enter(&self.hop.node_id, probe_deadline).await?;
+                let carrier = self.check_carrier(store, plan, Class::Tcp).await?;
+                CheckedV3::probe(carrier, probe_deadline)
+                    .await
+                    .map_err(|source| AccessError::Carrier { source })
+            };
+            match timeout_at(probe_deadline, probe).await {
+                Ok(Ok(confirmed)) => proof.record_check(Class::Tcp, confirmed),
+                Ok(Err(error)) if error.hard() || matches!(error, AccessError::Stale) => {
+                    return Err(error);
+                }
+                // Queue pressure, a timeout or a soft network error leaves a
+                // fresh attempt available for the user's next connection.
+                _ => {}
             }
         }
         if wire == WireProtocol::V3 && fixed.is_none() {

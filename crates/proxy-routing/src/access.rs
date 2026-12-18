@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 pub use proxy_access::{
-    AccessError, Apply, CandidateStatus, Class, GraphPolicy, Mode, ObservationGuard, Policy,
-    PolicyError, Reason, Selected, Selection, Status, TestSource, UpstreamPolicy, UpstreamSession,
+    AccessError, Apply, CandidateStatus, Class, ForwardingCheck, GraphPolicy, Mode,
+    ObservationGuard, Policy, PolicyError, Reason, Selected, Selection, Status, TestSource,
+    UpstreamPolicy, UpstreamSession,
 };
 use proxy_access::{GraphRoute, Job, OpenError, Routes};
 pub(crate) use proxy_access::{Passive, Store};
@@ -241,6 +242,7 @@ fn append_passive(
                     wire: quality.is_some().then_some(wire),
                     control_wire: None,
                     v3_supported: None,
+                    forwarding_check: None,
                     service_unavailable: false,
                     legacy_locked: false,
                     active: None,

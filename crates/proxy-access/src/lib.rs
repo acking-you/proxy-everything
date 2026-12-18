@@ -237,6 +237,7 @@ impl Candidate {
             expires_in_ms: proof.map(|p| p.expires.min(until) - now),
             control_wire: proof.and_then(|p| p.control),
             v3_supported: proof.and_then(|p| p.v3_supported(class)),
+            forwarding_check: proof.and_then(|p| p.forwarding_check(class)),
             service_unavailable: proof.is_some_and(|p| p.unavailable(class)),
             legacy_locked: false,
             active: None,

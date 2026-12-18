@@ -122,27 +122,60 @@ impl RelayManager {
         else {
             return;
         };
+        // A relay can start just before its exit. Its first failed carrier
+        // check must not outlive a later successful discovery on that pin.
+        let mut unavailable = self
+            .balancer
+            .read()
+            .get_statuses()
+            .into_iter()
+            .filter(|target| !target.healthy)
+            .map(|target| (target.addr.clone(), target))
+            .collect::<HashMap<_, _>>();
+        let record = |addr: String, sample: Option<super::access::Peer>, recovered: bool| {
+            let mut catalog = self.access.write();
+            if !catalog.current(generation) {
+                return;
+            }
+            if recovered {
+                self.mark_healthy(&addr);
+            }
+            catalog.record(generation, &addr, sample);
+        };
         let mut tasks = tokio::task::JoinSet::new();
         for addr in targets {
             if !self.access.read().current(generation) {
                 return;
             }
+            let inactive = unavailable.remove(&addr);
             tasks.spawn(async move {
-                let sample = tokio::time::timeout(PING_TIMEOUT, super::access::verify(&addr))
+                let deadline = tokio::time::Instant::now() + PING_TIMEOUT;
+                let sample = tokio::time::timeout_at(deadline, super::access::verify(&addr))
                     .await
                     .ok()
                     .flatten();
-                (addr, sample)
+                // Older exits send an ordinary Pong. Check reachability
+                // independently without granting any service or wire version.
+                let recovered = match inactive {
+                    None => false,
+                    Some(target) => {
+                        sample.is_some()
+                            || tokio::time::timeout_at(deadline, ping_target(&target))
+                                .await
+                                .unwrap_or(false)
+                    }
+                };
+                (addr, sample, recovered)
             });
             if tasks.len() >= 4
-                && let Some(Ok((addr, sample))) = tasks.join_next().await
+                && let Some(Ok((addr, sample, recovered))) = tasks.join_next().await
             {
-                self.access.write().record(generation, &addr, sample);
+                record(addr, sample, recovered);
             }
         }
         while let Some(result) = tasks.join_next().await {
-            if let Ok((addr, sample)) = result {
-                self.access.write().record(generation, &addr, sample);
+            if let Ok((addr, sample, recovered)) = result {
+                record(addr, sample, recovered);
             }
         }
     }
@@ -425,16 +458,37 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn health_probe_accepts_a_scheme_qualified_tcp_target() {
+    async fn discovery_recovers_a_reachable_exit_after_an_early_health_failure() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target = proxy_core::relay::TargetStatus {
-            addr: format!("TCP://{}", listener.local_addr().unwrap()),
-            healthy: false,
-            weight: 1,
-            connections: 0,
+        let addr = format!("TCP://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = Arc::new(NodeStore::new(dir.path().join("nodes.json")));
+        let manager = RelayManager::new(nodes, dir.path());
+        manager.add_target(UpstreamTarget::node(&addr));
+        manager.set_enabled(true);
+        manager.mark_unhealthy(&addr);
+        assert!(manager.select().is_none());
+        manager.access_snapshot(true);
+        // Reproduce a data-only peer which closes management probes. A
+        // successful carrier recheck restores eligibility, not capabilities.
+        let reject = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
         };
-        assert!(ping_target(&target).await);
-        drop(listener);
+        tokio::join!(reject, manager.refresh_access());
+        assert_eq!(manager.select().unwrap().addr, addr);
+        assert!(
+            manager
+                .acquire_data(WireProtocol::Legacy, None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            manager
+                .acquire_data(WireProtocol::V3, None)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

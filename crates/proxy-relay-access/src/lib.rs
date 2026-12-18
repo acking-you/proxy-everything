@@ -98,6 +98,8 @@ impl Services {
     };
     const DATA: u8 = bit(Service::Tcp) | bit(Service::UdpAssociate) | bit(Service::IcmpEcho);
     const UNKNOWN: Self = Self { legacy: 0, v3: 0 };
+    // No data bits: a mapped port cannot contribute to a relay guarantee.
+    const UNMATCHED_PORT: u8 = 1 << 4;
 
     fn mask(self, wire: WireProtocol) -> u8 {
         match wire {
@@ -182,6 +184,9 @@ impl Peer {
             return None;
         }
         let mask = |wire| {
+            if reply.unmatched_port(endpoint, wire) {
+                return Services::UNMATCHED_PORT;
+            }
             reply
                 .offer(endpoint, wire)
                 .map_or(0, |o| o.services.iter().fold(0, |bits, s| bits | bit(*s)))
@@ -385,7 +390,9 @@ impl Catalog {
                 // A control-only relay may have an unverified fixed route.
                 // Absence of this wire in an authenticated offer is different:
                 // a v3-only peer must never receive a legacy session.
-                if peer.role == Role::Relay && offered == bit(Service::Control) {
+                if offered == Services::UNMATCHED_PORT
+                    || peer.role == Role::Relay && offered == bit(Service::Control)
+                {
                     return true;
                 }
                 offered & Services::DATA
@@ -462,6 +469,40 @@ mod tests {
             );
             offers.push(offer(WireProtocol::Legacy, vec![Service::Control]));
         }
+    }
+
+    #[test]
+    fn a_mapped_port_allows_a_data_check_without_inheriting_another_sockets_services() {
+        let now = Instant::now();
+        let addr = "edge.example:11112";
+        let route = target(RelayRoute::ProxyServer { addr: addr.into() });
+        let mut catalog = Catalog::default();
+        catalog.replace(true, std::slice::from_ref(&route), true);
+        let endpoint = UpstreamAddress::parse(addr).unwrap();
+        let reply = Query::discover().answer(
+            Stamp::random(),
+            Role::Exit,
+            vec![Offer {
+                carrier: endpoint.carrier,
+                port: NonZeroU16::new(1081).unwrap(),
+                wire: WireProtocol::V3,
+                services: vec![Service::Control, Service::Tcp],
+                features: Vec::new(),
+            }],
+            None,
+        );
+        catalog.record(
+            catalog.generation,
+            addr,
+            Peer::from_reply(&endpoint, &reply, now),
+        );
+        assert!(
+            !catalog
+                .snapshot(now, true)
+                .allows(WireProtocol::V3, Service::Tcp)
+        );
+        assert!(catalog.accepts(&route, WireProtocol::V3, None, now));
+        assert!(!catalog.accepts(&route, WireProtocol::Legacy, None, now));
     }
 
     #[test]
