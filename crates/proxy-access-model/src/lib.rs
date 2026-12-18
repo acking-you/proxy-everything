@@ -195,16 +195,29 @@ pub struct FixedStreams {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardingCheck {
+    Pending,
+    Confirmed,
+    NoReply,
+    NoExit,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CandidateStatus {
     pub hop: Hop,
     pub tier: usize,
     pub wire: Option<WireProtocol>,
     pub control_wire: Option<WireProtocol>,
-    /// The advertised data service, independent of the active session.
+    /// The advertised or verified data service, independent of active sessions.
     /// Unknown while the downstream or its capabilities are unverified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3_supported: Option<bool>,
+    /// Per-service exit check or a verified report of no reachable relay target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarding_check: Option<ForwardingCheck>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub service_unavailable: bool,
     /// This service has already used v3 and cannot be downgraded.

@@ -161,6 +161,14 @@ impl<A: Copy + Into<LoadBalanceAlgo>> Balancer<A> {
         self.acquire_if(|_| true)
     }
 
+    /// Check availability without reserving a connection or advancing the cursor.
+    pub fn has_eligible(&self, eligible: impl Fn(&ResolvedTarget) -> bool) -> bool {
+        self.targets
+            .read()
+            .iter()
+            .any(|e| e.target.healthy && eligible(&e.target))
+    }
+
     /// Apply service eligibility before advancing any policy cursor or
     /// reserving a connection. No temporary list of targets is built.
     pub fn acquire_if(

@@ -1,9 +1,9 @@
 # Low-latency encrypted transport v3
 
-V3 adds **zero proxy-handshake round trips** beyond the underlying TCP setup.
+An ordinary v3 session adds **zero proxy-handshake round trips** beyond the underlying TCP setup.
 The client sends its hello, encrypted destination header, and application data
-without waiting for the server. The separate read-only capability check on a
-cold automatic route can add latency. Upgraded servers accept legacy clients
+without waiting for the server. Automatic discovery and an optional exit check
+on a route with incomplete evidence can add latency. Upgraded servers accept legacy clients
 unless explicitly configured otherwise.
 The unused challenge-based transport was removed, including its wire selector.
 
@@ -25,8 +25,8 @@ Each sender generates its 32-byte salt using the OS random source. The client
 hello and server salt are each coalesced with that sender's first encrypted
 record, including an EOF record if it sends no data. The server never needs to
 send a challenge before reading the request. A client can start uploading before
-reading any response. No probe connection, negotiation retry, timer, background
-worker, persistent replay database, or replay cache is added.
+reading any response. The record layer has no negotiation timers, persistent
+replay database or replay cache.
 
 Both directions use AES-256-GCM. HKDF-SHA256 runs once per direction per endpoint,
 not per record, with the configured 32-byte secret as input key material:
@@ -97,11 +97,37 @@ connections terminate at the chosen relay; the authenticated control flag must
 match the decoded destination. TCP_NODELAY is enabled on outgoing connections,
 accepted proxy sockets and relay hops to avoid small-write delays.
 
+## Optional exit check
+
+Since 0.13.5, an automatic client with an authenticated but incomplete v3
+report may verify the exit on the saved data path. A complete offer and a
+normal explicit v3 session keep the original first flight.
+
+- Use `control_flag=0` and the existing eight-byte checksummed length followed
+  by exactly 19 bytes of encrypted plaintext, either `{"forward_check":1}`
+  for a pending connection or `{"forward_probe":1}` for a standalone check.
+  Both forms omit the destination, port, control credentials and payload.
+  Neither is a valid `ProxyHeader` on an older reader.
+- Only a terminating native exit acknowledges this first frame with the
+  authenticated byte `0xa1`. Transparent relays keep forwarding opaque bytes.
+  Control streams and external upstreams cannot acknowledge a check.
+  A standalone check ends here and never raises the client's data minimum.
+- For a pending connection the client saves the applicable v3 minimum and sends
+  exactly one regular framed header on that same stream. The server keeps its
+  original header admission permit and deadline. A different stream might pick
+  another exit, so every stream on an unconfirmed route needs its own check.
+  This adds one application round trip. It proves a v3 data endpoint answered.
+  It cannot prove the destination is reachable.
+- On silence the client can spend the remaining setup budget on the already
+  authorized legacy path if no minimum prevents it. A partial or invalid
+  response and authentication failures block this fallback. No user bytes
+  are replayed. The ordinary header, v3 records and legacy framing are unchanged.
+
 ## Configuration and UI
 
 1. Install native **0.4.33** or later on servers and relays, retaining the existing
    secret and default legacy acceptance during mixed-version operation.
-2. With native 0.13.4 and app 2.8.2, leave **Require v3** off for automatic
+2. With native 0.13.5 and app 2.8.3, leave **Require v3** off for automatic
    selection. A normal CLI startup with no `PROXY_WIRE_PROTOCOL` also checks
    the exact configured socket. A successful management Ping alone cannot
    upgrade forwarding through a relay. Use **Require v3** or set

@@ -297,26 +297,48 @@ async fn handle_connect_inner(
         ProxyStream::legacy_with_prefix(conn, magic.to_vec())
     };
     let (r, w) = conn.into_split();
-    let (mut client_reader, client_writer) = (AsyncReader::new(r), AsyncWriter::new(w));
-    let (msg_len, mut header_buf) = tokio::time::timeout_at(deadline, async {
-        let msg_len = get_data_size(&mut client_reader)
-            .await
-            .context(ReadHeaderSnafu)?;
-        if msg_len > MAX_HEADER_SIZE {
-            return Err(ServerError::HeaderSize { size: msg_len });
-        }
+    let (mut client_reader, mut client_writer) = (AsyncReader::new(r), AsyncWriter::new(w));
+    let header_frame = tokio::time::timeout_at(deadline, async {
+        use proxy_core::session::{FORWARD_READY_V1, ForwardRequest};
 
         const STACK_SIZE: usize = MAX_HEADER_SIZE as usize / 2;
         let mut header_buf = SmallVec::<u8, STACK_SIZE>::new();
-        header_buf.resize(msg_len as usize, 0);
-        client_reader
-            .read_exact(&mut header_buf)
-            .await
-            .context(IoSnafu {
-                detail: "Read Header(addr,tag)",
-            })?;
-
-        Ok::<_, ServerError>((msg_len, header_buf))
+        // A native relay already passed this stream to its chosen exit. An
+        // external relay cannot acknowledge on behalf of its upstream.
+        let mut allow_check = secure && !control_hello && relay_target.is_none();
+        loop {
+            let msg_len = get_data_size(&mut client_reader)
+                .await
+                .context(ReadHeaderSnafu)?;
+            if msg_len > MAX_HEADER_SIZE {
+                return Err(ServerError::HeaderSize { size: msg_len });
+            }
+            header_buf.resize(msg_len as usize, 0);
+            client_reader
+                .read_exact(&mut header_buf)
+                .await
+                .context(IoSnafu {
+                    detail: "Read Header(addr,tag)",
+                })?;
+            let Some(check) = allow_check
+                .then(|| ForwardRequest::parse(&header_buf))
+                .flatten()
+            else {
+                break Ok::<_, ServerError>(Some((msg_len, header_buf)));
+            };
+            // At most one acknowledgement under the original admission
+            // permit and deadline. A second check is not a valid header.
+            allow_check = false;
+            client_writer
+                .write_all(&[FORWARD_READY_V1])
+                .await
+                .context(IoSnafu {
+                    detail: "acknowledge v3 forwarding check",
+                })?;
+            if check == ForwardRequest::Probe {
+                break Ok(None);
+            }
+        }
     })
     .await
     .map_err(|_| ServerError::Io {
@@ -324,6 +346,10 @@ async fn handle_connect_inner(
         source: std::io::Error::from(std::io::ErrorKind::TimedOut),
     })??;
     drop(_header_permit);
+
+    let Some((msg_len, mut header_buf)) = header_frame else {
+        return Ok(());
+    };
 
     // Decryption mutates the buffer. Retain the original legacy bytes until
     // a local control stream can be ruled out without consuming a relay turn.

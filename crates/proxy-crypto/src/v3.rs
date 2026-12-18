@@ -157,6 +157,12 @@ impl<T> SecureStream<T> {
         &self.inner
     }
 
+    /// True only on the client before the first byte of the response salt.
+    /// A timeout after this point cannot be treated as a silent peer.
+    pub fn awaiting_response_start(&self) -> bool {
+        self.response.as_ref().is_some_and(|r| r.position == 0)
+    }
+
     fn client(inner: T, key: &[u8], hello: &[u8; HELLO_LEN]) -> io::Result<Self> {
         let seal = derive(key, hello, None)?;
         let key = key
@@ -340,7 +346,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for SecureStream<T> {
         if let Poll::Ready(Err(error)) = result {
             this.failed = true;
             let kind = error.kind();
-            if this.response.as_ref().is_some_and(|r| r.position == 0)
+            if this.awaiting_response_start()
                 && matches!(
                     kind,
                     io::ErrorKind::UnexpectedEof

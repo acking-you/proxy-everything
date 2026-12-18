@@ -811,6 +811,55 @@ pub(crate) async fn get_proxy_stream(
     setup_proxy_stream(proxy_header, stream, uri, protocol).await
 }
 
+fn encode_header(
+    proxy_header: &ProxyHeader,
+    uri: &str,
+    checksum_key: u32,
+    legacy_key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>> {
+    let mut header = vec![0; 8];
+    serde_json::to_writer(&mut header, &proxy_header).with_context(|_| SerdeJsonSnafu {
+        uri: uri.to_string(),
+    })?;
+    if let Some(key) = legacy_key {
+        let mut cryption =
+            Aes256GcmCryption::try_new(key).map_err(|e| TransportError::Encryption {
+                uri: uri.to_string(),
+                detail: e.to_string(),
+            })?;
+        let tag = cryption
+            .encrypt(&mut header[8..])
+            .map_err(|e| TransportError::Encryption {
+                uri: uri.to_string(),
+                detail: e.to_string(),
+            })?;
+        header.extend_from_slice(tag.as_ref());
+    }
+    let len = (header.len() - 8) as u32;
+    header[..8].copy_from_slice(&crate::protocol::encode_data_size(len, checksum_key));
+    Ok(header)
+}
+
+pub(crate) async fn send_v3_header(
+    stream: &mut ProxyStream,
+    header: &ProxyHeader,
+    checksum_key: u32,
+) -> Result<()> {
+    let frame = encode_header(header, "v3 data", checksum_key, None)?;
+    crate::diagnostics::phase("proxy_header_write");
+    async {
+        stream.write_all(&frame).await?;
+        stream.flush().await
+    }
+    .await
+    .context(IoSnafu {
+        uri: None,
+        detail: "v3 header write",
+    })?;
+    crate::diagnostics::phase("proxy_header_written");
+    Ok(())
+}
+
 pub(crate) async fn setup_proxy_stream(
     proxy_header: &ProxyHeader,
     mut proxy_server_stream: crate::upstream::CarrierStream,
@@ -836,48 +885,28 @@ pub(crate) async fn setup_proxy_stream(
                 uri: uri.to_string(),
                 detail: error.to_string(),
             })?;
-    let mut header = vec![0; 8];
-    serde_json::to_writer(&mut header, &proxy_header).with_context(|_| SerdeJsonSnafu {
-        uri: uri.to_string(),
-    })?;
-    if protocol == WireProtocol::Legacy {
-        let mut cryption =
-            Aes256GcmCryption::try_new(&key).map_err(|e| TransportError::Encryption {
-                uri: uri.to_string(),
-                detail: e.to_string(),
-            })?;
-        let tag = cryption
-            .encrypt(&mut header[8..])
-            .map_err(|e| TransportError::Encryption {
-                uri: uri.to_string(),
-                detail: e.to_string(),
-            })?;
-        header.extend_from_slice(tag.as_ref());
-    }
-    let len = (header.len() - 8) as u32;
-    header[..4].copy_from_slice(&(len ^ checksum_key).to_be_bytes());
-    header[4..8].copy_from_slice(&len.to_be_bytes());
     if protocol == WireProtocol::V3 {
         let control = crate::control::is_control_target(&proxy_header.host, proxy_header.port);
-        let setup = async {
-            let mut stream = connect_v3(proxy_server_stream, &key, control)?;
-            crate::diagnostics::phase("proxy_header_write");
-            stream.write_all(&header).await?;
-            stream.flush().await?;
-            crate::diagnostics::phase("proxy_header_written");
-            Ok::<_, std::io::Error>(ProxyStream::Secure(Box::new(stream)))
-        };
-        return tokio::time::timeout(Duration::from_secs(10), setup)
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "v3 header write timed out")
-            })
-            .and_then(|result| result)
-            .context(IoSnafu {
+        let mut stream = ProxyStream::Secure(Box::new(
+            connect_v3(proxy_server_stream, &key, control).context(IoSnafu {
                 uri: None,
                 detail: "v3 setup",
-            });
+            })?,
+        ));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            send_v3_header(&mut stream, proxy_header, checksum_key),
+        )
+        .await
+        .map_err(|_| TransportError::Io {
+            uri: None,
+            detail: "v3 setup",
+            source: std::io::Error::new(std::io::ErrorKind::TimedOut, "v3 header write timed out"),
+        })??;
+        return Ok(stream);
     }
+    let header = encode_header(proxy_header, uri, checksum_key, Some(&key))?;
+    let len = header.len() - 8;
     crate::diagnostics::phase("proxy_header_write");
     let written = tokio::time::timeout(
         Duration::from_secs(10),

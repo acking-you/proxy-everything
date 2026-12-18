@@ -416,8 +416,18 @@ async fn local_contention_and_stale_results_cannot_disqualify_a_current_pin() {
     pin.advertised_until.store(now + 500, Ordering::Release);
     assert_eq!(pin.snapshot(Class::Tcp, now).expires_in_ms, Some(500));
     assert!(pin.snapshot(Class::Tcp, now + 500).wire.is_none());
+    let mut short = discovery::Proof::base(now, ProbeMode::Native);
+    short.expires = now + 2_000;
+    advance(Duration::from_secs(2)).await;
+    assert!(matches!(
+        short.validate(&rules, &plan),
+        Err(AccessError::Unavailable)
+    ));
     rules.reset_checks(plan.checks.limit);
-    assert!(!rules.valid(&plan));
+    assert!(matches!(
+        short.validate(&rules, &plan),
+        Err(AccessError::Stale)
+    ));
     assert!(
         rules.access_status(&profile, |_| true).selections[0].candidates[0]
             .wire

@@ -13,7 +13,7 @@ prediction for a new stream. The two can differ while existing connections
 finish. Open **Route details** to see the selection reason, forwarding
 quality, the entry check, DNS choice and per-endpoint counts.
 
-In 2.8.2 with native 0.13.4, a catalogue node defaults to **Automatic**.
+In 2.8.3 with native 0.13.5, a catalogue node defaults to **Automatic**.
 The client compares its saved addresses within each priority. A newly verified
 v3 path can replace a healthy legacy path before the v3 path has traffic
 samples. Degraded paths still rank behind healthy alternatives. On a cold
@@ -26,11 +26,20 @@ route rechecks a cold relay on the same authenticated stream within the
 original timeout. A confirmed upgrade survives a restart or node switch.
 Enabling the switch disallows legacy, including while verification is pending.
 
-A reply to a management Ping proves only that the entry answered. A relay
-can manage its entry using v3 and still use the older encrypted session
-format to forward traffic. A verified legacy-only forwarding offer is
-shown as v3 unsupported. A timeout, a plain Pong or a relay awaiting
-downstream verification leaves support unconfirmed.
+A management Ping only confirms the entry. A plain v3 Pong, a relay that
+announces only management, or a published port that differs from the saved
+one can trigger a [check on the data stream](secure-transport-v3.md#optional-exit-check).
+The client verifies the exit on the saved address before sending a destination.
+**Probe now** can also check it without opening a destination or counting a flow.
+
+Priority comes first. When an older exit gives no reply, Automatic can try
+an approved legacy session on the primary before moving to a v3 backup.
+The next priority is used when the primary cannot connect within its
+budget or no permitted path remains. A verified v3 minimum, an explicit
+restriction, a failed identity check or isolation can prevent a retry.
+Only an explicit legacy-only offer is shown as v3 unsupported. When a
+relay reports no healthy exit, the client can move on before a header is
+sent. It will recheck that report within two seconds on renewed demand.
 
 New graphs avoid isolated alternatives. Existing ungrouped chains keep
 their saved order. A classic graph retains its original forwarding behavior

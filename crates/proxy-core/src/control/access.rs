@@ -135,6 +135,7 @@ impl Query {
             role,
             ttl_s: 300,
             path_depth: 0,
+            no_healthy_exit: false,
             offers: self.offers.then_some(offers),
             downlink: downlink.filter(|d| self.downlink && d.valid()),
         }
@@ -173,6 +174,10 @@ pub struct Reply {
     /// Longest native relay chain behind this listener. Saturation withdraws
     /// the data guarantee instead of recursively querying remote listeners.
     pub path_depth: u8,
+    /// The relay currently has no eligible downstream for either wire.
+    /// Missing on older peers and distinct from an incomplete offer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_healthy_exit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offers: Option<Vec<Offer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +197,24 @@ impl Reply {
                 .is_none_or(|offer| offer.services == [Service::Control])
     }
 
+    /// A listener behind port translation may list only its bound port.
+    /// This is grounds to check an already authorized pin, never to trust
+    /// another socket's services or invent an alternate address.
+    pub fn unmatched_port(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> bool {
+        let Some(offers) = self.offers.as_ref() else {
+            return false;
+        };
+        matches!(self.role, Role::Relay | Role::Exit)
+            && !offers
+                .iter()
+                .any(|o| o.carrier == endpoint.carrier && o.port.get() == endpoint.port)
+            && offers.iter().any(|o| {
+                o.carrier == endpoint.carrier
+                    && o.wire == wire
+                    && o.services.contains(&Service::Control)
+            })
+    }
+
     pub fn offer(&self, endpoint: &UpstreamAddress, wire: WireProtocol) -> Option<&Offer> {
         self.offers
             .as_ref()?
@@ -209,6 +232,8 @@ struct RawReply {
     role: String,
     #[serde(default)]
     path_depth: u8,
+    #[serde(default)]
+    no_healthy_exit: bool,
     #[serde(default, deserialize_with = "present")]
     offers: Option<Vec<RawOffer>>,
     #[serde(default, deserialize_with = "present")]
@@ -447,6 +472,7 @@ fn reply(payload: &[u8], query: Query) -> Result<Option<Reply>> {
         id: body.id,
         role,
         path_depth: body.path_depth,
+        no_healthy_exit: body.no_healthy_exit && matches!(role, Role::Relay | Role::External),
         revision: body.revision,
         ttl_s: body.ttl_s.min(300),
         offers: body
@@ -681,7 +707,19 @@ mod tests {
         .unwrap();
         let legacy: ControlResponse = serde_json::from_slice(&bytes).unwrap();
         assert!(matches!(legacy.result, Some(ControlResult::Pong)));
-        assert_eq!(reply(&bytes, q).unwrap().unwrap().revision, access.revision);
+        let original = reply(&bytes, q).unwrap().unwrap();
+        assert_eq!(original.revision, access.revision);
+        assert!(!original.no_healthy_exit);
+        let mut offline = q.answer(Stamp::random(), Role::Relay, Vec::new(), None);
+        offline.no_healthy_exit = true;
+        let bytes = serde_json::to_vec(&Envelope {
+            message: &pong,
+            access: &offline,
+        })
+        .unwrap();
+        let legacy: ControlResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(legacy.result, Some(ControlResult::Pong)));
+        assert!(reply(&bytes, q).unwrap().unwrap().no_healthy_exit);
         assert!(matches!(
             reply(&bytes, Query::discover()),
             Err(ControlError::InvalidAccess)

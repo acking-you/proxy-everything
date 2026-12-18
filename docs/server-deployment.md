@@ -9,20 +9,28 @@ verified TLS certificates and application authentication. See
 ## Automatic v3 forwarding
 
 The default server accepts v3 and legacy on its configured listeners.
-With CipherRelay 2.8.2 or the 0.13.4 CLI, leave **Require v3** off and
+With CipherRelay 2.8.3 or the 0.13.5 CLI, leave **Require v3** off and
 `PROXY_WIRE_PROTOCOL` unset to prefer verified v3 automatically. A manual
 TCP or QUIC selection still negotiates the session version.
 
-For a relay chain, upgrade the exits first, then the relays. Every eligible
-native target has to advertise the service before its relay can confirm v3.
-For example, 0.6.20 understands v3 but predates the forwarding capability
-reply. Even a successful v3 management Ping can leave the route on an
-approved legacy baseline or make a strict route unavailable. Check the
-**forwarding** version in route details on a new connection after upgrading.
+Upgrade exits before relays and preserve their keys, state directories and
+configured listeners. A relay can advertise v3 for the whole group only when
+every eligible native target confirms the service. For an incomplete report,
+0.13.5 clients can also check the exit that actually accepted the data stream.
+This works through an older transparent relay with a 0.13.5 native exit.
+A fresh successful check also lets a relay recover a reachable downstream
+after a failed startup check. Upgraded relays can explicitly report when
+no healthy exit remains. Older relays cannot distinguish that case from
+an unverified exit in their management reply.
+
+Version 0.6.20 understands v3 but predates both confirmation methods. A primary
+with that exit can still use its approved legacy baseline ahead of a v3 backup.
+A strict route needs proof. Check the **forwarding** version in route details
+on a new connection after upgrading.
 See [relay discovery](adaptive-access.md#经中继转发) and
 [version requirements](secure-transport-v3.md#configuration-and-ui).
 
-Docker users can pin `ackingliu/http2-server:0.13.4` on each hop. Check the
+Docker users can pin `ackingliu/http2-server:0.13.5` on each hop. Check the
 [existing state volume](#data-persistence) before replacing a container.
 
 ## Table of Contents
@@ -340,7 +348,7 @@ proxy-ctl update          # Pull latest image and restart
 ssh user@server "proxy-ctl update"
 
 # Manual deployment
-docker pull ackingliu/http2-server:0.13.4
+docker pull ackingliu/http2-server:0.13.5
 # Recreate each service with the updated image and its original configuration.
 ```
 

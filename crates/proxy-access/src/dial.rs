@@ -7,9 +7,9 @@ use std::time::Duration;
 use proxy_core::ProxyError;
 use proxy_core::control::ControlError;
 use proxy_core::secure_transport::{ConfiguredWire, WireProtocol};
-use proxy_core::session::NativeSession;
+use proxy_core::session::{CheckedV3, NativeSession};
 use proxy_core::transport::TransportError;
-use proxy_core::upstream::{Carrier, UpstreamAddress, UpstreamIo};
+use proxy_core::upstream::{Carrier, CarrierStream, UpstreamAddress, UpstreamIo};
 use proxy_path_quality::Quality;
 use smallvec::SmallVec;
 use snafu::Snafu;
@@ -17,8 +17,8 @@ use tokio::time::{Instant, timeout_at};
 
 use super::discovery::{Check, Proof};
 use super::{
-    Candidate, Class, GraphId, GraphRoute, Group, Hop, ObservationGuard, Outcome, Plan,
-    PolicyError, ProbeMode, Reason, Store, UpstreamSession, WireChoice,
+    Candidate, Class, ForwardingCheck, GraphId, GraphRoute, Group, Hop, ObservationGuard, Outcome,
+    Plan, PolicyError, ProbeMode, Reason, Store, UpstreamSession, WireChoice,
 };
 
 #[derive(Debug, Snafu)]
@@ -214,6 +214,82 @@ impl Candidate {
         }
     }
 
+    // An incomplete relay report cannot speak for the selected exit. The
+    // first check shares the discovery lock so an old exit only sees one
+    // optional check per cache interval. A positive result stays attached to
+    // its stream: another connection may land on a different exit.
+    async fn check_forwarding(
+        &self,
+        store: &Store,
+        plan: &Plan,
+        proof: &Proof,
+        class: Class,
+        deadline: Instant,
+    ) -> Result<Option<CheckedV3>, AccessError> {
+        let can_use_legacy =
+            proof.wire(class) == Some(WireProtocol::Legacy) && self.legacy_allowed(store, class);
+        let limit = if can_use_legacy {
+            deadline - deadline.saturating_duration_since(Instant::now()) / 2
+        } else {
+            deadline
+        };
+        let mut first_check = None;
+        if proof.v3_supported(class) != Some(true) {
+            let guard = match timeout_at(limit, self.checking.lock()).await {
+                Ok(guard) => guard,
+                Err(_) if can_use_legacy => return Ok(None),
+                Err(_) => return Err(AccessError::Unavailable),
+            };
+            let state = self.info.lock();
+            let current = state
+                .proof
+                .as_ref()
+                .filter(|p| p.revision == proof.revision)
+                .ok_or(AccessError::Stale)?;
+            current.validate(store, plan)?;
+            if !current.needs_check(class) {
+                // Another task finished discovery while we waited. The
+                // caller re-reads the permitted version before committing.
+                return Ok(None);
+            }
+            if current.v3_supported(class) != Some(true) {
+                first_check = Some(guard);
+            }
+        }
+        let try_open = async {
+            let carrier = timeout_at(limit, self.check_carrier(store, plan, class))
+                .await
+                .map_err(|_| AccessError::Deadline)??;
+            CheckedV3::open(carrier, limit)
+                .await
+                .map_err(|source| AccessError::Carrier { source })
+        };
+        let ready = match try_open.await {
+            Ok(stream) => stream,
+            Err(error)
+                if error.hard() || matches!(error, AccessError::Stale) || !can_use_legacy =>
+            {
+                return Err(error);
+            }
+            Err(_) => None,
+        };
+        if first_check.is_some() {
+            let mut info = self.info.lock();
+            let current = info
+                .proof
+                .as_mut()
+                .filter(|p| p.revision == proof.revision)
+                .ok_or(AccessError::Stale)?;
+            current.validate(store, plan)?;
+            Arc::make_mut(current).record_check(class, ready.is_some());
+            store.seq.fetch_add(1, Ordering::Release);
+        }
+        if ready.is_none() && !can_use_legacy {
+            return Err(AccessError::Minimum);
+        }
+        Ok(ready)
+    }
+
     pub(super) fn failed(&self, error: &AccessError, now: u64) {
         if matches!(
             error,
@@ -399,16 +475,22 @@ fn exhausted(paths: &[Arc<Candidate>], class: Class, now: u64) -> AccessError {
             return AccessError::Identity;
         }
         incompatible |= info.unavailable_until <= now
-            && info
-                .proof
-                .as_ref()
-                .is_some_and(|p| p.expires > now && p.unavailable(class));
+            && info.proof.as_ref().is_some_and(|p| {
+                p.expires > now
+                    && p.unavailable(class)
+                    && p.forwarding_check(class) != Some(ForwardingCheck::NoExit)
+            });
     }
     if incompatible {
         AccessError::Minimum
     } else {
         AccessError::Unavailable
     }
+}
+
+enum Opening {
+    Carrier(CarrierStream),
+    Checked(CheckedV3),
 }
 
 struct Request<'a> {
@@ -665,7 +747,32 @@ impl Store {
         proof: &Proof,
     ) -> Result<Selected, AccessError> {
         let class = request.class;
-        let wire = proof.wire(class).ok_or(AccessError::Minimum)?;
+        if proof.forwarding_check(class) == Some(ForwardingCheck::NoExit) {
+            return Err(AccessError::Unavailable);
+        }
+        let (wire, checked) = if proof.needs_check(class) {
+            let checked = path
+                .check_forwarding(self, plan, proof, class, deadline)
+                .await?;
+            // Discovery, a competing dial or a policy change can replace
+            // this result. A checked stream may not authorize another one.
+            let info = path.info.lock();
+            let latest = info
+                .proof
+                .as_ref()
+                .filter(|p| p.revision == proof.revision)
+                .ok_or(AccessError::Stale)?;
+            latest.validate(self, plan)?;
+            let wire = latest.wire(class).ok_or(AccessError::Minimum)?;
+            if (checked.is_some() && wire != WireProtocol::V3)
+                || (checked.is_none() && wire == WireProtocol::V3 && latest.needs_check(class))
+            {
+                return Err(AccessError::Stale);
+            }
+            (wire, checked)
+        } else {
+            (proof.wire(class).ok_or(AccessError::Minimum)?, None)
+        };
         if wire == WireProtocol::V3 && path.strategy.choice == Some(WireChoice::Auto) {
             self.promote(plan, path, class).await?;
         }
@@ -678,30 +785,45 @@ impl Store {
         let target = self.target(request.host, request.port);
         let mut observation =
             ObservationGuard::reserve(self, path, class, wire, Some(target), group.failover)?;
-        let carrier = path
-            .hop
-            .endpoint
-            .connect()
-            .await
-            .map_err(|source| AccessError::Carrier { source })?;
+        let opening = match checked {
+            Some(ready) => Opening::Checked(ready),
+            None => Opening::Carrier(
+                path.hop
+                    .endpoint
+                    .connect()
+                    .await
+                    .map_err(|source| AccessError::Carrier { source })?,
+            ),
+        };
         if let Some(ref mut guard) = observation {
-            guard.bind(carrier.quic_connection());
+            guard.bind(match &opening {
+                Opening::Checked(ready) => ready.quic_connection(),
+                Opening::Carrier(stream) => stream.quic_connection(),
+            });
         }
-        if !self.valid(plan)
-            || !path.available(self.now())
-            || proof.expires <= self.now()
+        if !path.available(self.now())
             || (wire == WireProtocol::Legacy && !path.legacy_allowed(self, class))
         {
             return Err(AccessError::Stale);
         }
-        let session = NativeSession::from_stream_with_protocol(
-            request.host,
-            request.port,
-            class.transport(),
-            carrier,
-            wire,
-        )
-        .await
+        proof.validate(self, plan)?;
+        let session = match opening {
+            Opening::Checked(ready) => {
+                ready
+                    .start(request.host, request.port, class.transport())
+                    .await
+            }
+            Opening::Carrier(stream) => {
+                NativeSession::from_stream_with_protocol(
+                    request.host,
+                    request.port,
+                    class.transport(),
+                    stream,
+                    wire,
+                )
+                .await
+            }
+        }
         .map_err(|source| AccessError::Transport { source })?;
         let (stream, legacy_key) = if class == Class::Udp {
             let start = Instant::now();
@@ -725,21 +847,23 @@ impl Store {
         // Setup can outlive a policy change, capability revocation or a
         // concurrent identity failure. No caller has received the stream yet.
         let now = self.now();
-        let current = path.info.lock().proof.as_ref().is_some_and(|latest| {
-            latest.expires > now
-                && latest.revision == proof.revision
-                && latest.wire(class) == Some(wire)
-        });
-        if !current
-            || !self.valid(plan)
-            || !path.available(now)
-            || proof.expires <= now
+        if !path.available(now)
             || (wire == WireProtocol::Legacy && !path.legacy_allowed(self, class))
             || group.candidates.read().iter().any(|other| {
                 other.hop.node_id == path.hop.node_id && other.info.lock().hard_failure
             })
         {
             return Err(AccessError::Stale);
+        }
+        {
+            let info = path.info.lock();
+            let latest = info
+                .proof
+                .as_ref()
+                .filter(|p| p.revision == proof.revision && p.wire(class) == Some(wire))
+                .ok_or(AccessError::Stale)?;
+            latest.validate(self, plan)?;
+            proof.validate(self, plan)?;
         }
         Ok(Selected {
             stream,
