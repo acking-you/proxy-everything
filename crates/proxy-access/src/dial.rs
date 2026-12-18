@@ -244,8 +244,9 @@ impl Candidate {
             let current = state
                 .proof
                 .as_ref()
-                .filter(|p| p.revision == proof.revision && p.expires > store.now())
+                .filter(|p| p.revision == proof.revision)
                 .ok_or(AccessError::Stale)?;
+            current.validate(store, plan)?;
             if !current.needs_check(class) {
                 // Another task finished discovery while we waited. The
                 // caller re-reads the permitted version before committing.
@@ -277,8 +278,9 @@ impl Candidate {
             let current = info
                 .proof
                 .as_mut()
-                .filter(|p| p.revision == proof.revision && p.expires > store.now())
+                .filter(|p| p.revision == proof.revision)
                 .ok_or(AccessError::Stale)?;
+            current.validate(store, plan)?;
             Arc::make_mut(current).record_check(class, ready.is_some());
             store.seq.fetch_add(1, Ordering::Release);
         }
@@ -758,8 +760,9 @@ impl Store {
             let latest = info
                 .proof
                 .as_ref()
-                .filter(|p| p.revision == proof.revision && p.expires > self.now())
+                .filter(|p| p.revision == proof.revision)
                 .ok_or(AccessError::Stale)?;
+            latest.validate(self, plan)?;
             let wire = latest.wire(class).ok_or(AccessError::Minimum)?;
             if (checked.is_some() && wire != WireProtocol::V3)
                 || (checked.is_none() && wire == WireProtocol::V3 && latest.needs_check(class))
@@ -798,13 +801,12 @@ impl Store {
                 Opening::Carrier(stream) => stream.quic_connection(),
             });
         }
-        if !self.valid(plan)
-            || !path.available(self.now())
-            || proof.expires <= self.now()
+        if !path.available(self.now())
             || (wire == WireProtocol::Legacy && !path.legacy_allowed(self, class))
         {
             return Err(AccessError::Stale);
         }
+        proof.validate(self, plan)?;
         let session = match opening {
             Opening::Checked(ready) => {
                 ready
@@ -845,21 +847,23 @@ impl Store {
         // Setup can outlive a policy change, capability revocation or a
         // concurrent identity failure. No caller has received the stream yet.
         let now = self.now();
-        let current = path.info.lock().proof.as_ref().is_some_and(|latest| {
-            latest.expires > now
-                && latest.revision == proof.revision
-                && latest.wire(class) == Some(wire)
-        });
-        if !current
-            || !self.valid(plan)
-            || !path.available(now)
-            || proof.expires <= now
+        if !path.available(now)
             || (wire == WireProtocol::Legacy && !path.legacy_allowed(self, class))
             || group.candidates.read().iter().any(|other| {
                 other.hop.node_id == path.hop.node_id && other.info.lock().hard_failure
             })
         {
             return Err(AccessError::Stale);
+        }
+        {
+            let info = path.info.lock();
+            let latest = info
+                .proof
+                .as_ref()
+                .filter(|p| p.revision == proof.revision && p.wire(class) == Some(wire))
+                .ok_or(AccessError::Stale)?;
+            latest.validate(self, plan)?;
+            proof.validate(self, plan)?;
         }
         Ok(Selected {
             stream,

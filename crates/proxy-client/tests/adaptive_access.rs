@@ -570,33 +570,41 @@ async fn failed_exit(
     .unwrap();
     rules.save_graph(graph.clone(), edit).unwrap();
     let port = echo.local_addr().unwrap().port();
-    let Decision::Graph(session) = rules.decide("127.0.0.1", port) else {
-        panic!("default graph")
-    };
-    let mut selected = rules
-        .access_graph(&session, "127.0.0.1", port)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(selected.hop, graph.chain[1]);
-    let (mut destination, _) = echo.accept().await.unwrap();
-    selected.stream.write_all(b"once").await.unwrap();
-    let mut payload = [0; 4];
-    destination.read_exact(&mut payload).await.unwrap();
-    assert_eq!(&payload, b"once");
-    let report = rules.access_status();
-    let first = &report
-        .selections
-        .iter()
-        .find(|s| s.service == Class::Tcp)
-        .unwrap()
-        .candidates[0];
-    // A bound non-listening socket either refuses the handshake or lets
-    // it time out, depending on the OS. Neither is a usable legacy path.
-    if first.reachable != Some(false) {
-        assert_eq!(first.control_wire, Some(WireProtocol::V3));
-        assert_eq!(first.forwarding_check, Some(ForwardingCheck::NoExit));
-        assert!(first.service_unavailable);
+    for attempt in 0..2 {
+        let Decision::Graph(session) = rules.decide("127.0.0.1", port) else {
+            panic!("default graph")
+        };
+        let mut selected = rules
+            .access_graph(&session, "127.0.0.1", port)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.hop, graph.chain[1]);
+        let (mut destination, _) = echo.accept().await.unwrap();
+        selected.stream.write_all(b"once").await.unwrap();
+        let mut payload = [0; 4];
+        destination.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"once");
+        let report = rules.access_status();
+        let first = &report
+            .selections
+            .iter()
+            .find(|s| s.service == Class::Tcp)
+            .unwrap()
+            .candidates[0];
+        // A refusal can take longer than the relay's two-second negative
+        // TTL on Windows. Discard that expired reply, then recheck against
+        // the now-warm relay. Both calls must still reach the backup.
+        if first.reachable.is_none() && attempt == 0 {
+            assert!(first.wire.is_none());
+            continue;
+        }
+        if first.reachable != Some(false) {
+            assert_eq!(first.control_wire, Some(WireProtocol::V3));
+            assert_eq!(first.forwarding_check, Some(ForwardingCheck::NoExit));
+            assert!(first.service_unavailable);
+        }
+        break;
     }
     assert_eq!(rules.activity()[0].flows.len(), 1);
 }

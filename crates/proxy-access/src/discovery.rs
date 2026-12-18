@@ -70,6 +70,19 @@ pub(super) struct Proof {
 }
 
 impl Proof {
+    // A short-lived relay reply can expire before the handshake finishes.
+    // Only a changed binding invalidates the whole selection. An expired
+    // proof grants nothing and must not suppress the next configured pin.
+    pub(super) fn validate(&self, store: &Store, plan: &Plan) -> Result<(), AccessError> {
+        if !store.valid(plan) {
+            return Err(AccessError::Stale);
+        }
+        if store.now() >= self.expires {
+            return Err(AccessError::Unavailable);
+        }
+        Ok(())
+    }
+
     pub fn v3_supported(&self, class: Class) -> Option<bool> {
         match class {
             Class::Control => (self.control == Some(WireProtocol::V3)).then_some(true),
@@ -701,13 +714,11 @@ impl Candidate {
         let mut proof = timeout_at(deadline, discover)
             .await
             .map_err(|_| AccessError::Deadline)??;
-        if !store.valid(plan) || store.now() >= proof.expires {
-            return Err(AccessError::Stale);
-        }
         let mut info = self.info.lock();
         if info.rejection != rejection {
             return Err(AccessError::Stale);
         }
+        proof.validate(store, plan)?;
         if info
             .proof
             .as_ref()
